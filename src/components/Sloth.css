@@ -1,0 +1,40 @@
+/* ロゴマーク。線は文字色、右下のドットだけ状態の色 */
+
+.sloth {
+  display: block;
+  flex: none;
+  overflow: visible;
+  color: var(--fg);
+}
+
+.sloth__status {
+  fill: var(--fg-ghost);
+  stroke: var(--bg-app);
+  stroke-width: 1.6;
+  transition: fill 0.2s var(--ease);
+}
+
+.sloth--working .sloth__status {
+  fill: var(--st-running);
+  animation: sloth-pulse 1.6s ease-in-out infinite;
+}
+
+.sloth--alert .sloth__status {
+  fill: var(--st-needs);
+}
+
+.sloth--happy .sloth__status {
+  fill: var(--st-done);
+}
+
+@keyframes sloth-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sloth__status {
+    animation: none !important;
+  }
+}

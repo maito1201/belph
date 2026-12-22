@@ -1,0 +1,143 @@
+//! アプリ全体で共有する状態。Tauri の State と MCP サーバー・バックグラウンドループが同じ Arc<Core> を持つ。
+
+use crate::approvals::ApprovalBroker;
+use crate::desktop::DesktopTracker;
+use crate::env::ClaudeEnv;
+use crate::events::{self, EventSink};
+use crate::mcp::McpEndpoint;
+use crate::models::{ClaudeSession, EngineState, Toast};
+use crate::runner::RunRegistry;
+use crate::assistant::Secretary;
+use crate::store::Store;
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+pub type SharedCore = Arc<Core>;
+
+pub struct Core {
+    pub store: Store,
+    pub approvals: ApprovalBroker,
+    pub sink: Arc<dyn EventSink>,
+    /// claude の実行環境（PATH と実行ファイルの場所）
+    pub env: ClaudeEnv,
+    /// MCP サーバー起動後に設定される
+    pub mcp: OnceLock<McpEndpoint>,
+    pub engine: Mutex<EngineState>,
+    /// `claude agents --json` の最新結果
+    pub sessions: Mutex<Vec<ClaudeSession>>,
+    /// 実行中の worker / collector プロセス
+    pub runs: RunRegistry,
+    pub secretary: Secretary,
+    /// Claude Desktop に任せたタスクの送信・判定の状態
+    pub desktop: DesktopTracker,
+    /// AI エージェントごとにためた項目（オートメーションのノードの id ごと）
+    pub agent_queue: Mutex<std::collections::BTreeMap<String, Vec<crate::automaton::Item>>>,
+    /// 動いている AI エージェントに渡したチケット（ノードの id ごと）。終わったら、そのチケットをノードの出口「判断を終えたチケット」から流す
+    pub agent_given: Mutex<std::collections::BTreeMap<String, Vec<i64>>>,
+    /// アプリのデータディレクトリ（DB と作業ディレクトリを置く）
+    pub data_dir: PathBuf,
+    /// 自分自身（&Core しか持たない所から秘書を起こすため）
+    this: Weak<Core>,
+}
+
+impl Core {
+    pub fn new(store: Store, sink: Arc<dyn EventSink>, env: ClaudeEnv, data_dir: PathBuf) -> SharedCore {
+        Arc::new_cyclic(|this| Core {
+            store,
+            approvals: ApprovalBroker::new(),
+            sink,
+            env,
+            mcp: OnceLock::new(),
+            engine: Mutex::new(EngineState::default()),
+            sessions: Mutex::new(Vec::new()),
+            runs: RunRegistry::new(),
+            secretary: Secretary::new(),
+            desktop: DesktopTracker::new(),
+            agent_queue: Mutex::new(std::collections::BTreeMap::new()),
+            agent_given: Mutex::new(std::collections::BTreeMap::new()),
+            data_dir,
+            this: this.clone(),
+        })
+    }
+
+    /// 秘書・収集・既定の作業ディレクトリ
+    pub fn workspace_dir(&self) -> PathBuf {
+        self.data_dir.join("workspace")
+    }
+
+    pub fn emit_tasks(&self) {
+        match self.store.list_board_tasks() {
+            Ok(tasks) => self.sink.emit(events::TASKS_CHANGED, json!(tasks)),
+            Err(e) => log::error!("list_board_tasks: {e:#}"),
+        }
+    }
+
+    pub fn emit_approvals(&self) {
+        match self.store.pending_approvals() {
+            Ok(list) => self.sink.emit(events::APPROVALS_CHANGED, json!(list)),
+            Err(e) => log::error!("pending_approvals: {e:#}"),
+        }
+    }
+
+    pub fn emit_settings(&self) {
+        match self.store.get_settings() {
+            Ok(s) => self.sink.emit(events::SETTINGS_CHANGED, json!(s)),
+            Err(e) => log::error!("get_settings: {e:#}"),
+        }
+    }
+
+    pub fn emit_sessions(&self) {
+        let list = self.sessions.lock().unwrap().clone();
+        self.sink.emit(events::SESSIONS_CHANGED, json!(list));
+    }
+
+    /// EngineState を書き換えて通知する
+    pub fn update_engine(&self, f: impl FnOnce(&mut EngineState)) {
+        let snapshot = {
+            let mut e = self.engine.lock().unwrap();
+            f(&mut e);
+            e.clone()
+        };
+        self.sink.emit(events::ENGINE_CHANGED, json!(snapshot));
+    }
+
+    /// チケットの区切り（完了・要対応・ブロック・エラー）は、どの経路でも利用者への知らせとしてここを通る。
+    /// 止まったチケットは推進役に回し、秘書がチャットで結果を待たせているチケットなら、秘書にも知らせて回答させる
+    pub fn toast(&self, kind: &str, text: impl Into<String>, task_id: Option<i64>) {
+        let t = Toast { kind: kind.to_string(), text: text.into(), task_id };
+        self.sink.emit(events::TOAST, json!(t));
+        if let (Some(id), Some(core)) = (task_id, self.this.upgrade()) {
+            // 推進役は秘書が待っているかを見るので、秘書の待ちが外れる前に呼ぶ
+            crate::automaton::on_settled(&core, id, kind);
+            crate::assistant::on_task_settled(&core, id, kind);
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    //! 他モジュールのテストから使う Core の組み立て
+    use super::*;
+    use crate::events::RecordingSink;
+
+    pub fn core_with_sink() -> (SharedCore, Arc<RecordingSink>) {
+        let sink = Arc::new(RecordingSink::default());
+        let store = Store::open_in_memory().expect("store");
+        let dir = std::env::temp_dir().join(format!("belph-test-{}", uuid::Uuid::new_v4()));
+        let env = ClaudeEnv::for_tests();
+        let core = Core::new(store, sink.clone(), env, dir);
+        (core, sink)
+    }
+
+    /// dir/claude に body を実行する偽の claude を置き、home とデータディレクトリを dir にした Core。
+    /// 偽の claude はシェルスクリプトなので、これを使う試験は Windows では動かせない（ignore にしてある）
+    pub fn core_with_fake_claude(dir: &std::path::Path, body: &str) -> SharedCore {
+        let path = dir.join("claude");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let env = ClaudeEnv { claude_path: Some(path), path_var: std::env::var("PATH").unwrap_or_default(), home: dir.to_path_buf() };
+        Core::new(Store::open_in_memory().unwrap(), Arc::new(RecordingSink::default()), env, dir.to_path_buf())
+    }
+}

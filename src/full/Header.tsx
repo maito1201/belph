@@ -1,0 +1,191 @@
+import { GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
+import { useState } from "react";
+import type { BelphClient } from "../api/client";
+import type { Settings, Snapshot } from "../api/types";
+import belphMark from "../assets/belph-mark.png";
+import type { Overview } from "../lib/overview";
+import { formatTime } from "./board";
+import SettingsDialog from "./SettingsDialog";
+import { useAction } from "./useAction";
+
+export type FullView = "board" | "pr" | "dev" | "automation";
+
+export interface HeaderProps {
+  snapshot: Snapshot;
+  overview: Overview;
+  client: BelphClient;
+  view: FullView;
+  onViewChange(view: FullView): void;
+}
+
+const VIEWS: { key: FullView; label: string; icon: LucideIcon }[] = [
+  { key: "board", label: "ボード", icon: LayoutGrid },
+  { key: "dev", label: "開発", icon: Milestone },
+  { key: "pr", label: "PR", icon: GitPullRequest },
+  { key: "automation", label: "オートメーション", icon: Workflow },
+];
+
+export default function Header({ overview, client, view, onViewChange }: HeaderProps) {
+  const { run, error } = useAction();
+
+  return (
+    <header className="topbar">
+      <div className="topbar-brand">
+        <img className="topbar-mark" src={belphMark} width={20} height={20} alt="" />
+        <span className="logo">Belph</span>
+      </div>
+      <span className="topbar-divider" aria-hidden="true" />
+      <div className="view-switch" role="group" aria-label="表示の切り替え">
+        {VIEWS.map((v) => {
+          const Icon = v.icon;
+          return (
+            <button
+              key={v.key}
+              type="button"
+              className="view-btn"
+              aria-pressed={view === v.key}
+              onClick={() => onViewChange(v.key)}
+            >
+              <Icon width={14} height={14} aria-hidden="true" />
+              {v.label}
+            </button>
+          );
+        })}
+      </div>
+      {overview.headline && <span className="headline">{overview.headline}</span>}
+      <div className="topbar-right">
+        {error && (
+          <span className="inline-error" role="alert">
+            ミニ表示への切り替えに失敗しました: {error}
+          </span>
+        )}
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={() => void run(() => client.setMode("mini"))}
+          aria-label="ミニ表示にする"
+          title="ミニ表示"
+        >
+          <Minimize2 aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+  );
+}
+
+type ToggleKey = keyof Pick<Settings, "autopilot">;
+
+const TOGGLES: { key: ToggleKey; label: string; title: string }[] = [
+  {
+    key: "autopilot",
+    label: "自動実行",
+    title:
+      "オン: Automaton Engine が5分ごとに GitHub を見て、変化があった時と1時間 AI が起きなかった時だけ AI を起こし、タスクに自動で着手します。自分の open PR のレビューと修正もオートメーションの図のとおりに回ります（PR レビューだけを止めるのは図の「PR レビューを回す」）/ オフ: 依頼したときだけ動きます",
+  },
+];
+
+/** 直近7日の推進力。AI が自分で再開させた回数と、人に回した回数 */
+function DriveSummary({ drive }: { drive: Snapshot["engine"]["drive"] }) {
+  const byAi = drive.pushed + drive.unblocked + drive.retried;
+  const title =
+    `直近7日: 推進役が再開 ${drive.pushed}・見張りで再開 ${drive.unblocked}・エラーのやり直し ${drive.retried} / ` +
+    `推進役が人に回した ${drive.handedOff}・人の返事 ${drive.humanReplies}`;
+  return (
+    <span className="statusbar-item" title={title} aria-label={title}>
+      7日の推進
+      <span className="num">AI {byAi}</span>
+      <span className="num">人へ {drive.handedOff}</span>
+    </span>
+  );
+}
+
+export function StatusBar({ snapshot, client }: { snapshot: Snapshot; client: BelphClient }) {
+  const { run, pending, error } = useAction();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const { engine, settings } = snapshot;
+  const usage = engine.rateLimitUtilization;
+  const usagePct = usage != null ? Math.round(Math.min(Math.max(usage, 0), 1) * 100) : null;
+
+  return (
+    <footer className="statusbar">
+      <div className="statusbar-left">
+        <DriveSummary drive={engine.drive} />
+        {Object.keys(engine.agents).length > 0 ? (
+          <span className="statusbar-item" role="status">
+            <LoaderCircle className="spin" width={12} height={12} aria-hidden="true" />
+            {Object.values(engine.agents).join("・")}が動作中
+          </span>
+        ) : (
+          engine.lastBeatAt && (
+            <span className="statusbar-item">
+              タスク確認時刻 <span className="num">{formatTime(engine.lastBeatAt)}</span>
+            </span>
+          )
+        )}
+        {usagePct != null && (
+          <span className="statusbar-item" title="Claude の5時間枠の使用率">
+            5時間枠
+            <span
+              className="usage-bar"
+              role="meter"
+              aria-label="Claude の5時間枠の使用率"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={usagePct}
+            >
+              <span className={usagePct >= 80 ? "usage-fill usage-fill-high" : "usage-fill"} style={{ width: `${usagePct}%` }} />
+            </span>
+            <span className="num">{usagePct}%</span>
+          </span>
+        )}
+      </div>
+      <div className="statusbar-right">
+        {error && (
+          <span className="inline-error" role="alert">
+            設定の変更に失敗しました: {error}
+          </span>
+        )}
+        {TOGGLES.map((t) => {
+          const on = settings[t.key];
+          return (
+            <button
+              key={t.key}
+              type="button"
+              role="switch"
+              aria-checked={on}
+              aria-label={t.label}
+              className="switch"
+              disabled={pending}
+              title={t.title}
+              onClick={() => void run(() => client.updateSettings({ [t.key]: !on }))}
+            >
+              <span className="switch-track" aria-hidden="true">
+                <span className="switch-knob" />
+              </span>
+              {t.label}
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          className="icon-btn statusbar-settings"
+          aria-label="設定"
+          title="設定（pstack・Claude Desktop・自走時のプロンプト）"
+          aria-haspopup="dialog"
+          aria-expanded={settingsOpen}
+          onClick={() => setSettingsOpen(true)}
+        >
+          <Settings2 aria-hidden="true" />
+        </button>
+      </div>
+      {settingsOpen && (
+        <SettingsDialog
+          settings={settings}
+          defaults={snapshot.defaultAutoPrompts}
+          client={client}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </footer>
+  );
+}

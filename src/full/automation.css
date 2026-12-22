@@ -1,0 +1,712 @@
+/* オートメーションの図（AutomationView） */
+
+.board.board-flush {
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 設定のパネルは、ノードか線を選んだ時と説明を開いた時だけ出す（ふだんは図を広く見せる） */
+.automation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+
+.wf-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.wf-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.wf-toolbar .btn svg {
+  margin-right: 4px;
+}
+
+.wf-spacer {
+  flex: 1;
+}
+
+.wf-add {
+  position: relative;
+}
+
+.wf-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 10;
+  display: grid;
+  grid-template-columns: repeat(3, 160px);
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-m);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-pop);
+}
+
+.wf-menu-head {
+  margin: 0 0 4px;
+  color: var(--fg-faint);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.wf-menu-item {
+  display: block;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wf-menu-item:hover {
+  background: var(--bg-hover);
+}
+
+.wf-error {
+  margin: 8px 12px 0;
+}
+
+.wf-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background-image: radial-gradient(rgb(255 255 255 / 0.05) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.wf-canvas {
+  position: relative;
+}
+
+.wf-edges {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+.wf-edge-line {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+
+.wf-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 12;
+  cursor: pointer;
+}
+
+.wf-edge:hover .wf-edge-line {
+  stroke: var(--line-focus);
+}
+
+.wf-edge.is-selected .wf-edge-line {
+  stroke: var(--fg-muted);
+  stroke-width: 2;
+}
+
+.wf-edge.is-off .wf-edge-line {
+  stroke-dasharray: 4 4;
+}
+
+.wf-edge-draft {
+  stroke: var(--fg-muted);
+  stroke-dasharray: 4 4;
+}
+
+.wf-edge-label {
+  fill: var(--fg-faint);
+  font: 11px var(--font-ui);
+  paint-order: stroke;
+  stroke: var(--bg-app);
+  stroke-width: 4px;
+  pointer-events: none;
+}
+
+.wf-node {
+  position: absolute;
+  padding: 7px 10px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-m);
+  background: var(--bg-card);
+  background-image: var(--plate-face);
+  box-shadow: var(--shadow-card);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.wf-node:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.wf-node.is-selected {
+  border-color: var(--line-focus);
+  box-shadow: var(--shadow-card), 0 0 0 3px rgb(255 255 255 / 0.06);
+}
+
+.wf-node.is-off {
+  opacity: 0.45;
+}
+
+.wf-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wf-chip {
+  display: inline-block;
+  flex: none;
+  white-space: nowrap;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  color: var(--fg-faint);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.wf-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--fg-faint);
+  font-size: 10.5px;
+}
+
+.wf-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--st-done);
+}
+
+.wf-dot.is-running {
+  background: var(--st-running);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-running) 18%, transparent);
+}
+
+/* 名前は何をするかを文で書くので、2行まで出す */
+.wf-node-title {
+  display: -webkit-box;
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--fg-strong);
+  font-weight: 600;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.wf-node-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 1px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+}
+
+.wf-node-sub > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.wf-port {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border: 1.5px solid var(--fg-ghost);
+  border-radius: 50%;
+  background: var(--bg-app);
+}
+
+.wf-port-in {
+  top: 50%;
+  left: -6px;
+}
+
+.wf-port-out {
+  right: -6px;
+  cursor: crosshair;
+}
+
+.wf-port-out:hover {
+  border-color: var(--fg-muted);
+  background: var(--fg-muted);
+}
+
+.wf-inspector {
+  min-height: 0;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+
+.wf-insp {
+  padding: 14px 16px 24px;
+}
+
+.wf-insp h2 {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 14px;
+}
+
+.wf-insp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-help {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.wf-sec {
+  margin-top: 16px;
+}
+
+.wf-sec h3 {
+  margin: 0 0 8px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.wf-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+
+.wf-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-muted);
+}
+
+.wf-num input {
+  width: 76px;
+}
+
+.wf-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  font-size: 12.5px;
+}
+
+.wf-check input {
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.wf-choices {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.wf-choices legend {
+  margin-bottom: 4px;
+  font-size: 12.5px;
+}
+
+.wf-port-row {
+  margin-bottom: 12px;
+}
+
+.wf-port-name {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+}
+
+.wf-links {
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+}
+
+.wf-links li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wf-port-row select {
+  width: 100%;
+}
+
+.wf-remove {
+  color: var(--danger);
+}
+
+.wf-remove svg {
+  margin-right: 4px;
+}
+
+.wf-insp-kind {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 0;
+}
+
+.wf-kind {
+  overflow: hidden;
+  color: var(--fg-faint);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+
+/* 部品の種類の色。チケットの状態の色（要対応・実行中・ブロック・完了・情報）とは別の色にする */
+.automation {
+  --wf-trigger: #2dd4bf;
+  --wf-data: #a3e635;
+  --wf-condition: #a78bfa;
+  --wf-ai: #f472b6;
+  --wf-action: #a1a1aa;
+  --wf-structure: #e4e4e7;
+}
+
+.wf-node {
+  border-left-width: 3px;
+}
+
+.wf-node.wf-trigger {
+  border-left-color: var(--wf-trigger);
+}
+
+.wf-node.wf-data {
+  border-left-color: var(--wf-data);
+}
+
+.wf-node.wf-condition {
+  border-left-color: var(--wf-condition);
+}
+
+.wf-node.wf-action {
+  border-left-color: var(--wf-action);
+}
+
+/* トークンを使うのは AI エージェントだけなので、枠ごと色を変えて目立たせる */
+.wf-node.wf-ai {
+  border-color: color-mix(in srgb, var(--wf-ai) 55%, transparent);
+  border-left-color: var(--wf-ai);
+  background-color: color-mix(in srgb, var(--wf-ai) 6%, var(--bg-card));
+}
+
+.wf-chip.c-trigger {
+  border-color: color-mix(in srgb, var(--wf-trigger) 45%, transparent);
+  color: var(--wf-trigger);
+}
+
+.wf-chip.c-data {
+  border-color: color-mix(in srgb, var(--wf-data) 45%, transparent);
+  color: var(--wf-data);
+}
+
+.wf-chip.c-condition {
+  border-color: color-mix(in srgb, var(--wf-condition) 45%, transparent);
+  color: var(--wf-condition);
+}
+
+.wf-chip.c-ai {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--wf-ai) 22%, transparent);
+  color: var(--wf-ai);
+  font-weight: 600;
+}
+
+.wf-chip.c-action {
+  color: var(--fg-muted);
+}
+
+.wf-field-col {
+  flex-direction: column;
+  align-items: stretch;
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.wf-field-col > .wf-field-col {
+  margin-bottom: 0;
+}
+
+.wf-field select {
+  max-width: 60%;
+}
+
+.wf-text {
+  width: 100%;
+  height: auto;
+  min-height: 140px;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.wf-field-note {
+  margin: 0;
+  font-size: 11px;
+}
+
+.wf-flow {
+  margin-left: 8px;
+  color: var(--fg-faint);
+  font-weight: 400;
+}
+
+.wf-rules {
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+}
+
+.wf-rules legend {
+  margin-bottom: 6px;
+  font-size: 12.5px;
+}
+
+.wf-rule {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+}
+
+.wf-rule-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.wf-rule-row > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wf-rule-op {
+  margin-left: auto;
+}
+
+.wf-rule-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  width: 100%;
+}
+
+/* fieldset は既定で中身の幅まで広がるので、パネルの幅に収める */
+.wf-rules,
+.wf-choices {
+  min-width: 0;
+}
+
+.wf-rule select,
+.wf-rule input {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.wf-rule > select {
+  width: 100%;
+}
+
+/* 入口が2つ以上ある部品（数える）は、入口の名前を点の左（線が来る側）に出す */
+.wf-port-in-label {
+  position: absolute;
+  top: 50%;
+  right: 14px;
+  color: var(--fg-faint);
+  font-size: 10px;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+/* ---- 階層: ファンクションと、その入口・出口 ---- */
+
+.wf-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-faint);
+  font-size: 12.5px;
+}
+
+.wf-crumb {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--fg-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+button.wf-crumb:hover {
+  background: var(--bg-raised);
+  color: var(--fg-strong);
+}
+
+.wf-crumb.is-here {
+  color: var(--fg-strong);
+  font-weight: 600;
+  cursor: default;
+}
+
+/* ファンクションは中に図を持つので、カードを重ねた見た目にする */
+.wf-node.wf-kind-function {
+  border-color: color-mix(in srgb, var(--wf-structure) 45%, transparent);
+  border-left-color: var(--wf-structure);
+  box-shadow:
+    var(--shadow-card),
+    4px 4px 0 -1px var(--bg-card),
+    4px 4px 0 0 var(--line-strong);
+}
+
+.wf-node.wf-kind-function.is-selected {
+  border-color: var(--line-focus);
+}
+
+.wf-node.wf-kind-function .wf-node-title {
+  font-size: 14px;
+}
+
+/* 入口・出口は外とつながる端なので、破線の枠にする */
+.wf-node.wf-kind-fn_input,
+.wf-node.wf-kind-fn_output {
+  border-style: dashed;
+  border-left-style: solid;
+  border-left-color: var(--wf-structure);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+.wf-chip.c-structure {
+  border-color: color-mix(in srgb, var(--wf-structure) 40%, transparent);
+  color: var(--wf-structure);
+}
+
+.wf-enter {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.wf-enter:hover {
+  border-color: var(--fg-muted);
+  color: var(--fg-strong);
+}
+
+/* ファンクションの入口・出口の名前は、カードの中の点の横に出す */
+.wf-kind-function .wf-port-in-label {
+  right: auto;
+  left: 16px;
+  max-width: 96px;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+}
+
+.wf-port-out-label {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  max-width: 96px;
+  overflow: hidden;
+  color: var(--fg-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.wf-empty {
+  max-width: 420px;
+  margin: 48px 40px;
+  color: var(--fg-faint);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.wf-open {
+  margin-top: 8px;
+}
+
+.wf-open svg {
+  margin-right: 4px;
+}
+
+.automation.has-panel {
+  grid-template-columns: minmax(0, 1fr) 320px;
+}
+
+.wf-inspector[hidden] {
+  display: none;
+}

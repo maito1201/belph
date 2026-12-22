@@ -1,0 +1,15 @@
+import type { BelphClient } from "./client";
+import { createMockClient, demoFactoryTasks, demoSnapshot } from "./mockClient";
+import { tauriClient } from "./tauriClient";
+
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** Tauri 上なら本物、ブラウザ（vite dev 単体）ならデモデータで動くモック。?mode=mini でミニ表示 */
+export const client: BelphClient = inTauri ? tauriClient : createMockClient(browserDemo());
+
+/** ブラウザ単体の確認用: PR ビューにも PR が並ぶようにする */
+function browserDemo() {
+  const s = demoSnapshot();
+  s.tasks = [...s.tasks, ...demoFactoryTasks()];
+  return s;
+}

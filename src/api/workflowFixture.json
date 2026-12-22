@@ -1,0 +1,3263 @@
+{
+  "catalog": {
+    "fields": [
+      {
+        "flow": "tasks",
+        "key": "status",
+        "label": "状態",
+        "value": {
+          "options": [
+            [
+              "todo",
+              "新着"
+            ],
+            [
+              "running",
+              "実行中"
+            ],
+            [
+              "needs_you",
+              "要対応"
+            ],
+            [
+              "blocked",
+              "ブロック"
+            ],
+            [
+              "done",
+              "完了"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "executor",
+        "label": "担当",
+        "value": {
+          "options": [
+            [
+              "background",
+              "AI（バックグラウンド）"
+            ],
+            [
+              "desktop",
+              "Claude Desktop"
+            ],
+            [
+              "human",
+              "人"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "phase",
+        "label": "今の段階",
+        "value": {
+          "options": [
+            [
+              "none",
+              "段階なし"
+            ],
+            [
+              "requirements",
+              "要求整理"
+            ],
+            [
+              "spec",
+              "詳細要件"
+            ],
+            [
+              "design",
+              "UI/UX"
+            ],
+            [
+              "implementation",
+              "実装"
+            ],
+            [
+              "qa",
+              "QA"
+            ],
+            [
+              "review",
+              "レビュー"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "planned",
+        "label": "踏む段階が決まっている（段階を踏まないと決めたチケットも含む）",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "title",
+        "label": "タイトル",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "running",
+        "label": "AI が今このチケットの作業をしている",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "ai_waiting",
+        "label": "新着で担当が AI（10秒以内に実行役が着手する）",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "queued",
+        "label": "実行役に動かすと決まり、空き枠を待っている",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "pr_review",
+        "label": "PR レビューの仕組みが作ったチケット（レビュー・修正）",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "paused",
+        "label": "人が停止させた",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "watching",
+        "label": "PR・Issue がマージ・クローズ・CI 成功になるのを待っている（まだ起きていない）",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "watch_met",
+        "label": "チケットで待つと決めたこと（PR のマージ・Issue のクローズ・CI の成功のどれか）が起きた",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "waiting_for",
+        "label": "待っている PR・Issue とその状態",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "handed_off",
+        "label": "人に回したあと、人の書き込みも段階の進みもない",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "given_to_ai",
+        "label": "人の書き込みや段階の進みがないまま、もう AI エージェントに渡した",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "pushes",
+        "label": "人の書き込みや段階の進みがないまま、AI が再開させた回数",
+        "value": {
+          "type": "number",
+          "unit": "回"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "retries",
+        "label": "人の書き込みや段階の進みがないまま、エラーでやり直した回数",
+        "value": {
+          "type": "number",
+          "unit": "回"
+        }
+      },
+      {
+        "flow": "tasks",
+        "key": "idle_min",
+        "label": "最後に更新されてからの時間",
+        "value": {
+          "type": "number",
+          "unit": "分"
+        }
+      },
+      {
+        "event": "run_error",
+        "flow": "tasks",
+        "key": "error",
+        "label": "エラー文",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "event": "run_error",
+        "flow": "tasks",
+        "key": "transient",
+        "label": "混雑・通信・時間切れによる一時的なエラー",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "verdict",
+        "label": "レビューの結論",
+        "value": {
+          "options": [
+            [
+              "ok",
+              "マージしてよい"
+            ],
+            [
+              "fix",
+              "直す項目がある"
+            ],
+            [
+              "none",
+              "項目の結果を出さずに終わった"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "human_left",
+        "label": "人にしか確かめられない項目が残っている",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "new_push",
+        "label": "レビューを始めた後に新しい push があった",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "rounds",
+        "label": "マージしてよいと出るまでに直させた回数",
+        "value": {
+          "type": "number",
+          "unit": "回"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "ng_items",
+        "label": "直す項目",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "event": "review_done",
+        "flow": "tasks",
+        "key": "human_items",
+        "label": "人が確かめる項目",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "event": "fix_done",
+        "flow": "tasks",
+        "key": "fix_result",
+        "label": "修正のチケットの終わり方",
+        "value": {
+          "options": [
+            [
+              "done",
+              "完了"
+            ],
+            [
+              "dropped",
+              "取り下げ・削除"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "event": "fix_done",
+        "flow": "tasks",
+        "key": "fix_task",
+        "label": "修正のチケットの番号",
+        "value": {
+          "type": "number",
+          "unit": ""
+        }
+      },
+      {
+        "flow": "changes",
+        "key": "change",
+        "label": "変化の種類",
+        "value": {
+          "options": [
+            [
+              "pr_new_head",
+              "自分の PR に新しい push があった（PR を出した時を含む）"
+            ],
+            [
+              "ci_failed",
+              "PR の CI が落ちた"
+            ],
+            [
+              "ci_passed",
+              "PR の CI が通った"
+            ],
+            [
+              "conflict",
+              "PR がコンフリクトした"
+            ],
+            [
+              "mergeable",
+              "PR のコンフリクトが解けた"
+            ],
+            [
+              "changes_requested",
+              "PR に修正を求めるレビューが付いた"
+            ],
+            [
+              "approved",
+              "PR が承認された"
+            ],
+            [
+              "review_other",
+              "PR のレビューの状態が変わった（その他）"
+            ],
+            [
+              "pr_comment",
+              "PR に他人がコメントした"
+            ],
+            [
+              "pr_closed",
+              "PR がマージかクローズされた"
+            ],
+            [
+              "assigned",
+              "Issue が自分に割り当てられた"
+            ],
+            [
+              "unassigned",
+              "Issue の割り当てが外れたかクローズされた"
+            ],
+            [
+              "issue_state",
+              "チケットの Issue が開いた・閉じた"
+            ],
+            [
+              "issue_comment",
+              "チケットの Issue に他人がコメントした"
+            ]
+          ],
+          "type": "select"
+        }
+      },
+      {
+        "flow": "changes",
+        "key": "has_task",
+        "label": "この PR・Issue を扱うチケットがある（PR レビューのチケットを除く）",
+        "value": {
+          "type": "bool"
+        }
+      },
+      {
+        "flow": "changes",
+        "key": "text",
+        "label": "変化の内容",
+        "value": {
+          "type": "text"
+        }
+      },
+      {
+        "flow": null,
+        "key": "rate",
+        "label": "Claude の5時間枠の使用率",
+        "value": {
+          "type": "number",
+          "unit": "%"
+        }
+      },
+      {
+        "flow": null,
+        "key": "free_slots",
+        "label": "同時に動かせる AI の残り枠",
+        "value": {
+          "type": "number",
+          "unit": "件"
+        }
+      }
+    ],
+    "kinds": [
+      {
+        "category": "trigger",
+        "fields": [
+          {
+            "key": "every",
+            "kind": {
+              "default": 5.0,
+              "max": 86400.0,
+              "min": 1.0,
+              "type": "number",
+              "unit": ""
+            },
+            "label": "間隔"
+          },
+          {
+            "key": "unit",
+            "kind": {
+              "default": "min",
+              "options": [
+                [
+                  "sec",
+                  "秒"
+                ],
+                [
+                  "min",
+                  "分"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "単位"
+          },
+          {
+            "key": "note",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "後ろに渡す一言",
+            "note": "AI エージェントのプロンプトの {{notes}} に入る"
+          }
+        ],
+        "input": "none",
+        "inputs": [],
+        "kind": "schedule",
+        "label": "定期",
+        "ports": [
+          {
+            "id": "out",
+            "label": "合図",
+            "out": {
+              "flow": "tick",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "決めた間隔で合図を流す。"
+      },
+      {
+        "category": "trigger",
+        "fields": [
+          {
+            "key": "event",
+            "kind": {
+              "default": "settled",
+              "options": [
+                [
+                  "settled",
+                  "チケットが要対応・ブロックになった"
+                ],
+                [
+                  "run_error",
+                  "AI の作業がエラーで終わった"
+                ],
+                [
+                  "requested",
+                  "チャットで収集を頼まれた"
+                ],
+                [
+                  "review_done",
+                  "PR のレビューが終わった"
+                ],
+                [
+                  "fix_done",
+                  "PR の修正が終わった"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "出来事"
+          },
+          {
+            "key": "statuses",
+            "kind": {
+              "default": [
+                "needs_you",
+                "blocked",
+                "error"
+              ],
+              "options": [
+                [
+                  "needs_you",
+                  "要対応になった"
+                ],
+                [
+                  "blocked",
+                  "ブロックになった"
+                ],
+                [
+                  "error",
+                  "AI の作業がエラーで止まり、やり直さなかった"
+                ]
+              ],
+              "type": "choices"
+            },
+            "label": "どうなった時",
+            "when": {
+              "key": "event",
+              "values": [
+                "settled"
+              ]
+            }
+          },
+          {
+            "key": "note",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "後ろに渡す一言",
+            "note": "AI エージェントのプロンプトの {{notes}} に入る"
+          }
+        ],
+        "input": "none",
+        "inputs": [],
+        "kind": "event",
+        "label": "出来事",
+        "ports": [
+          {
+            "id": "out",
+            "label": "起きた",
+            "out": {
+              "type": "by_event"
+            }
+          }
+        ],
+        "summary": "選んだ出来事が起きた時に流す。チケットの出来事はそのチケットを、それ以外は合図を流す。"
+      },
+      {
+        "category": "data",
+        "fields": [
+          {
+            "key": "statuses",
+            "kind": {
+              "default": [
+                "needs_you",
+                "blocked"
+              ],
+              "options": [
+                [
+                  "todo",
+                  "新着"
+                ],
+                [
+                  "running",
+                  "実行中"
+                ],
+                [
+                  "needs_you",
+                  "要対応"
+                ],
+                [
+                  "blocked",
+                  "ブロック"
+                ]
+              ],
+              "type": "choices"
+            },
+            "label": "状態"
+          },
+          {
+            "key": "note",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "チケットに付ける一言",
+            "note": "AI エージェントに渡すチケットの why に入る（空ならきっかけの一言）"
+          }
+        ],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "find_tasks",
+        "label": "チケットを探す",
+        "ports": [
+          {
+            "id": "out",
+            "label": "チケット",
+            "out": {
+              "flow": "tasks",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "選んだ状態のチケットを流す。後ろの条件で、チケットの中身（動きがない時間・再開させた回数など）で絞る。"
+      },
+      {
+        "category": "data",
+        "fields": [
+          {
+            "key": "note",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "変化に付ける一言",
+            "note": "AI エージェントのプロンプトの {{notes}}・チケットの why に入る（空ならきっかけの一言）"
+          },
+          {
+            "key": "pr_head",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR への push"
+          },
+          {
+            "key": "pr_review",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR のレビュー"
+          },
+          {
+            "key": "pr_ci",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR の CI"
+          },
+          {
+            "key": "pr_mergeable",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR のコンフリクト"
+          },
+          {
+            "key": "pr_comments",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR への他人のコメント"
+          },
+          {
+            "key": "pr_closed",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分の PR のマージ・クローズ"
+          },
+          {
+            "key": "assigned",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "自分に割り当てられた Issue の増減"
+          },
+          {
+            "key": "issue_state",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "チケットの Issue の open / closed"
+          },
+          {
+            "key": "issue_comments",
+            "kind": {
+              "default": true,
+              "type": "bool"
+            },
+            "label": "チケットの Issue への他人のコメント"
+          }
+        ],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "github_changes",
+        "label": "GitHub の変化",
+        "ports": [
+          {
+            "id": "out",
+            "label": "変化があった",
+            "out": {
+              "flow": "changes",
+              "type": "fixed"
+            }
+          },
+          {
+            "id": "none",
+            "label": "変化がなかった",
+            "out": {
+              "flow": "tick",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "GitHub を1回見て（トークンは使わない）、前回からの変化を1件ずつ流す。変化が無ければ「変化がなかった」に合図を流す。CI の実行中など結果待ちの値は変化にしない。ブロックのチケットが待つ PR・Issue も同時に見る。"
+      },
+      {
+        "category": "condition",
+        "fields": [
+          {
+            "key": "match",
+            "kind": {
+              "default": "all",
+              "options": [
+                [
+                  "all",
+                  "すべて満たす"
+                ],
+                [
+                  "any",
+                  "どれかを満たす"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "ルールの合わせ方"
+          },
+          {
+            "key": "rules",
+            "kind": {
+              "type": "rules"
+            },
+            "label": "ルール"
+          }
+        ],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "filter",
+        "label": "条件",
+        "ports": [
+          {
+            "id": "yes",
+            "label": "はい",
+            "out": {
+              "type": "same"
+            }
+          },
+          {
+            "id": "no",
+            "label": "いいえ",
+            "out": {
+              "type": "same"
+            }
+          }
+        ],
+        "summary": "流れてきた項目をルールで分ける。"
+      },
+      {
+        "category": "condition",
+        "fields": [
+          {
+            "key": "times",
+            "kind": {
+              "default": 12.0,
+              "max": 1000.0,
+              "min": 1.0,
+              "type": "number",
+              "unit": "回"
+            },
+            "label": "回数"
+          },
+          {
+            "key": "note",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "後ろに渡す一言",
+            "note": "AI エージェントのプロンプトの {{notes}} に入る"
+          }
+        ],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "数える"
+          },
+          {
+            "id": "reset",
+            "label": "0に戻す"
+          }
+        ],
+        "kind": "counter",
+        "label": "数える",
+        "ports": [
+          {
+            "id": "reached",
+            "label": "回数に達した",
+            "out": {
+              "flow": "tick",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "「数える」に来た回数を数え、決めた回数に達したら合図を流して0に戻る。「0に戻す」に何か来たら数え直す。数えた回数は再起動しても残る。"
+      },
+      {
+        "category": "condition",
+        "fields": [
+          {
+            "key": "rate_ceiling",
+            "kind": {
+              "default": 95.0,
+              "max": 100.0,
+              "min": 50.0,
+              "type": "number",
+              "unit": "%"
+            },
+            "label": "5時間枠の使用率がこれ以上なら待つ"
+          },
+          {
+            "key": "match",
+            "kind": {
+              "default": "all",
+              "options": [
+                [
+                  "all",
+                  "すべて満たす"
+                ],
+                [
+                  "any",
+                  "どれかを満たす"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "ルールの合わせ方"
+          },
+          {
+            "key": "rules",
+            "kind": {
+              "type": "rules"
+            },
+            "label": "ほかに待つ条件（満たすまで待つ）",
+            "note": "順番が来るたびに、その時のチケットの項目と全体の値で確かめる（出来事の中身や GitHub の変化の内容は使えない）"
+          }
+        ],
+        "input": "items",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "gate",
+        "label": "遂行の条件",
+        "ports": [
+          {
+            "id": "out",
+            "label": "満たしたら",
+            "out": {
+              "type": "same"
+            }
+          }
+        ],
+        "summary": "流れてきたチケットを、条件を満たすまで順番待ちにする。後ろにある実行役（チケットの会話で作業させる AI エージェント）は、条件を満たしたチケットから、ボードの並び順で作業する。使用率の上限は、実行役の値ではなくここの値を使う。同時に動かす数の空き・やり直すと決めた時刻・自動実行のスイッチは、ここに書かなくてもエンジンが必ず守る。無効にすると、後ろへは何も流れない。"
+      },
+      {
+        "category": "condition",
+        "fields": [],
+        "input": "items",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "stages",
+        "label": "開発の段階",
+        "ports": [
+          {
+            "id": "out",
+            "label": "残りの要件を添えて",
+            "out": {
+              "type": "same"
+            }
+          }
+        ],
+        "summary": "後ろの実行役が再開させるチケットに、そのチケットの今の段階と、まだ満たしていない受け入れ要件（保存してある結果から）を指示に添える。どの段階を踏むかは仕事ごとに決めてチケットが持つ（チケットを作る役・計画役・推進役・人が決める。実行役には変えられない）。受け入れ要件の全項目が ok の時だけ次の段階へ進める決まりは、このノードが無くても、段階を踏むチケットすべてに効く（実行役の報告を受け取る時に確かめる）。別の確認役が確かめる段階（PR のレビュー）は、ここではなく整理が始め、通ったら Belph が次の段階へ進める。段階を踏まないチケットは、そのまま通す。"
+      },
+      {
+        "category": "ai",
+        "fields": [
+          {
+            "key": "session",
+            "kind": {
+              "default": "new",
+              "options": [
+                [
+                  "new",
+                  "新しい会話で判断させる（Belph の道具だけを使う）"
+                ],
+                [
+                  "task",
+                  "流れてきたチケットの会話で作業させる（実行役）"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "どの会話で動かすか"
+          },
+          {
+            "key": "system",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "役割（システムプロンプト）",
+            "when": {
+              "key": "session",
+              "values": [
+                "new"
+              ]
+            }
+          },
+          {
+            "key": "prompt",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "指示",
+            "note": "差し込める値: {{items}} 流れてきた項目 / {{notes}} きっかけの一言 / {{now}} 今の日時 / {{last_run}} 前回このエージェントが動いた時刻 / {{work_profile}} 利用者の業務 / {{default_cwd}} 既定の作業ディレクトリ / {{open_tasks}} 未完了のチケット",
+            "when": {
+              "key": "session",
+              "values": [
+                "new"
+              ]
+            }
+          },
+          {
+            "key": "prompt",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "実行役への指示",
+            "note": "{{項目}} で流れてきた項目の値を差し込める（例: {{text}} GitHub の変化の内容、{{error}} エラー文、{{waiting_for}} 待っていたこと）。前の「チケットを操作」で指示が決まっていれば、そちらを使う。どちらも空なら、チケットの中身と工程の受け入れ要件から Belph が作る最初の指示（会話があれば続きを促す指示）で動かす",
+            "when": {
+              "key": "session",
+              "values": [
+                "task"
+              ]
+            }
+          },
+          {
+            "key": "tools",
+            "kind": {
+              "default": [
+                "list_tasks",
+                "get_task",
+                "create_task",
+                "update_task",
+                "approve"
+              ],
+              "options": [
+                [
+                  "list_tasks",
+                  "チケットの一覧を見る"
+                ],
+                [
+                  "get_task",
+                  "チケットの詳細・履歴・会話を読む"
+                ],
+                [
+                  "create_task",
+                  "チケットを作る"
+                ],
+                [
+                  "update_task",
+                  "チケットを更新する（状態・見張り・踏む段階の決め直しなど）"
+                ],
+                [
+                  "plan_task",
+                  "踏む段階が未決定のチケットに、段階の並びを決める（計画役）"
+                ],
+                [
+                  "push_task",
+                  "止まったチケットに次の一手を渡して再開させる"
+                ],
+                [
+                  "hand_off_task",
+                  "チケットを人に回す"
+                ],
+                [
+                  "get_profile",
+                  "利用者の業務（work_profile）を読む"
+                ],
+                [
+                  "approve",
+                  "許可が要る操作を利用者に確かめる"
+                ]
+              ],
+              "type": "choices"
+            },
+            "label": "使える Belph の道具",
+            "when": {
+              "key": "session",
+              "values": [
+                "new"
+              ]
+            }
+          },
+          {
+            "key": "rate_ceiling",
+            "kind": {
+              "default": 95.0,
+              "max": 100.0,
+              "min": 50.0,
+              "type": "number",
+              "unit": "%"
+            },
+            "label": "5時間枠の使用率がこれ以上なら待つ",
+            "note": "チケットの会話で作業させる実行役は、前に「遂行の条件」がある時は、そちらの値を使う"
+          }
+        ],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "agent",
+        "label": "AI エージェント",
+        "ports": [
+          {
+            "id": "done",
+            "label": "判断を終えたチケット",
+            "out": {
+              "flow": "tasks",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "プロンプトを実行する（トークンを使う）。新しい会話で判断させた時は、終わると、渡したチケットを今の中身で出口から流す（何を決めたかは後ろの条件で分ける）。新しい会話で判断させるか、流れてきたチケットの会話で作業させる（実行役）かを選ぶ。新しい会話は動いている間に流れてきた項目をためて次の回にまとめて渡す。チケットの会話はチケットごとに、同時に動かせる数の空きができ次第動かす。"
+      },
+      {
+        "category": "action",
+        "fields": [
+          {
+            "key": "op",
+            "kind": {
+              "default": "hand_off",
+              "options": [
+                [
+                  "instruct",
+                  "実行役への指示を決める（後ろの実行役が、この指示で作業する）"
+                ],
+                [
+                  "retry",
+                  "やり直す時刻を決める（後ろの実行役はその時刻まで待つ）"
+                ],
+                [
+                  "hand_off",
+                  "人に回す"
+                ],
+                [
+                  "set_status",
+                  "状態を変える"
+                ],
+                [
+                  "review",
+                  "PR の今の head をレビューさせる"
+                ],
+                [
+                  "fix",
+                  "レビューの指摘を直させる"
+                ],
+                [
+                  "close_review",
+                  "PR のレビューと修正のチケットを閉じる"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "操作"
+          },
+          {
+            "key": "instructions",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "実行役への指示",
+            "note": "{{項目}} で流れてきた項目の値を差し込める（例: {{text}} GitHub の変化の内容、{{error}} エラー文、{{waiting_for}} 待っていたこと）。前の「チケットを操作」で指示が決まっていれば、そちらを使う。どちらも空なら、チケットの中身と工程の受け入れ要件から Belph が作る最初の指示（会話があれば続きを促す指示）で動かす",
+            "when": {
+              "key": "op",
+              "values": [
+                "instruct"
+              ]
+            }
+          },
+          {
+            "key": "message",
+            "kind": {
+              "default": "",
+              "multiline": true,
+              "type": "text"
+            },
+            "label": "チケットに残す一言",
+            "note": "{{項目}} で流れてきた項目の値を差し込める（例: {{text}} GitHub の変化の内容、{{ng_items}} レビューの直す項目、{{rounds}} 直させた回数）",
+            "when": {
+              "key": "op",
+              "values": [
+                "hand_off",
+                "set_status"
+              ]
+            }
+          },
+          {
+            "key": "backoff_min",
+            "kind": {
+              "default": 2.0,
+              "max": 60.0,
+              "min": 1.0,
+              "type": "number",
+              "unit": "分"
+            },
+            "label": "最初の待ち時間（回ごとに倍）",
+            "when": {
+              "key": "op",
+              "values": [
+                "retry"
+              ]
+            }
+          },
+          {
+            "key": "status",
+            "kind": {
+              "default": "needs_you",
+              "options": [
+                [
+                  "todo",
+                  "新着"
+                ],
+                [
+                  "needs_you",
+                  "要対応"
+                ],
+                [
+                  "blocked",
+                  "ブロック"
+                ],
+                [
+                  "done",
+                  "完了"
+                ]
+              ],
+              "type": "select"
+            },
+            "label": "状態",
+            "when": {
+              "key": "op",
+              "values": [
+                "set_status"
+              ]
+            }
+          }
+        ],
+        "input": "items",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "task_action",
+        "label": "チケットを操作",
+        "ports": [
+          {
+            "id": "done",
+            "label": "動かしたチケット",
+            "out": {
+              "flow": "tasks",
+              "type": "fixed"
+            }
+          }
+        ],
+        "summary": "流れてきたチケットを、選んだ操作で動かす（AI は使わない）。GitHub の変化なら、その変化を扱うチケット（PR の操作はその PR）を動かす。動かしたチケットを後ろへ流す。"
+      },
+      {
+        "category": "structure",
+        "fields": [],
+        "input": "any",
+        "inputs": [],
+        "kind": "function",
+        "label": "ファンクション",
+        "ports": [],
+        "summary": "ノードの集まりを1つのノードにまとめる。開くと中の図を編集できる。中に置いた「入口」「出口」が、このノードの入口・出口になる。中にファンクションを置いて階層にできる。無効にすると中のノードも全部止まる。"
+      },
+      {
+        "category": "structure",
+        "fields": [],
+        "input": "none",
+        "inputs": [],
+        "kind": "fn_input",
+        "label": "入口",
+        "ports": [
+          {
+            "id": "out",
+            "label": "中へ",
+            "out": {
+              "type": "same"
+            }
+          }
+        ],
+        "summary": "ファンクションの入口。外でこのファンクションの入口につないだ線が、ここから中へ流れる。名前が外から見た入口の名前になる。"
+      },
+      {
+        "category": "structure",
+        "fields": [],
+        "input": "any",
+        "inputs": [
+          {
+            "id": "in",
+            "label": "入口"
+          }
+        ],
+        "kind": "fn_output",
+        "label": "出口",
+        "ports": [],
+        "summary": "ファンクションの出口。ここにつないだ線が、外でこのファンクションの出口につないだ先へ流れる。名前が外から見た出口の名前になる。"
+      }
+    ],
+    "ops": [
+      [
+        "lt",
+        "より小さい",
+        "number"
+      ],
+      [
+        "le",
+        "以下",
+        "number"
+      ],
+      [
+        "gt",
+        "より大きい",
+        "number"
+      ],
+      [
+        "ge",
+        "以上",
+        "number"
+      ],
+      [
+        "eq",
+        "と等しい",
+        "number"
+      ],
+      [
+        "is_true",
+        "である",
+        "bool"
+      ],
+      [
+        "is_false",
+        "でない",
+        "bool"
+      ],
+      [
+        "contains",
+        "を含む",
+        "text"
+      ],
+      [
+        "not_contains",
+        "を含まない",
+        "text"
+      ],
+      [
+        "in",
+        "のどれか",
+        "select"
+      ],
+      [
+        "not_in",
+        "のどれでもない",
+        "select"
+      ]
+    ]
+  },
+  "defaultWorkflow": {
+    "edges": [
+      {
+        "from": "every_5min",
+        "port": "out",
+        "to": "collect",
+        "toPort": "c_tick"
+      },
+      {
+        "from": "collect",
+        "port": "c_changes",
+        "to": "organize",
+        "toPort": "o_changes"
+      },
+      {
+        "from": "collect",
+        "port": "c_none",
+        "to": "organize",
+        "toPort": "o_none"
+      },
+      {
+        "from": "every_5min",
+        "port": "out",
+        "to": "organize",
+        "toPort": "o_patrol"
+      },
+      {
+        "from": "organize",
+        "port": "o_run",
+        "to": "execute",
+        "toPort": "x_in"
+      },
+      {
+        "from": "c_tick",
+        "port": "out",
+        "to": "github",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_done_look",
+        "port": "out",
+        "to": "github",
+        "toPort": "in"
+      },
+      {
+        "from": "github",
+        "port": "out",
+        "to": "c_changes",
+        "toPort": "in"
+      },
+      {
+        "from": "github",
+        "port": "none",
+        "to": "c_none",
+        "toPort": "in"
+      },
+      {
+        "from": "github",
+        "port": "out",
+        "to": "new_work",
+        "toPort": "in"
+      },
+      {
+        "from": "new_work",
+        "port": "yes",
+        "to": "collector",
+        "toPort": "in"
+      },
+      {
+        "from": "requested",
+        "port": "out",
+        "to": "collector",
+        "toPort": "in"
+      },
+      {
+        "from": "o_changes",
+        "port": "out",
+        "to": "pr_loop",
+        "toPort": "pr_in"
+      },
+      {
+        "from": "o_changes",
+        "port": "out",
+        "to": "route_changes",
+        "toPort": "rc_in"
+      },
+      {
+        "from": "o_changes",
+        "port": "out",
+        "to": "idle",
+        "toPort": "i_reset"
+      },
+      {
+        "from": "o_none",
+        "port": "out",
+        "to": "idle",
+        "toPort": "i_none"
+      },
+      {
+        "from": "route_changes",
+        "port": "rc_fix",
+        "to": "o_run",
+        "toPort": "in"
+      },
+      {
+        "from": "pr_loop",
+        "port": "pr_run",
+        "to": "o_run",
+        "toPort": "in"
+      },
+      {
+        "from": "route_changes",
+        "port": "rc_push",
+        "to": "pushing",
+        "toPort": "p_changes"
+      },
+      {
+        "from": "o_patrol",
+        "port": "out",
+        "to": "waiting",
+        "toPort": "w_tick"
+      },
+      {
+        "from": "waiting",
+        "port": "w_continue",
+        "to": "o_run",
+        "toPort": "in"
+      },
+      {
+        "from": "waiting",
+        "port": "w_human",
+        "to": "stopped",
+        "toPort": "st_in"
+      },
+      {
+        "from": "stopped",
+        "port": "st_push",
+        "to": "pushing",
+        "toPort": "p_tasks"
+      },
+      {
+        "from": "retrying",
+        "port": "r_out",
+        "to": "o_run",
+        "toPort": "in"
+      },
+      {
+        "from": "starting",
+        "port": "s_out",
+        "to": "o_run",
+        "toPort": "in"
+      },
+      {
+        "from": "rc_in",
+        "port": "out",
+        "to": "task_change",
+        "toPort": "in"
+      },
+      {
+        "from": "task_change",
+        "port": "yes",
+        "to": "fixable",
+        "toPort": "in"
+      },
+      {
+        "from": "fixable",
+        "port": "yes",
+        "to": "fix_it",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_it",
+        "port": "done",
+        "to": "rc_fix",
+        "toPort": "in"
+      },
+      {
+        "from": "fixable",
+        "port": "no",
+        "to": "rc_push",
+        "toPort": "in"
+      },
+      {
+        "from": "w_tick",
+        "port": "out",
+        "to": "blocked",
+        "toPort": "in"
+      },
+      {
+        "from": "blocked",
+        "port": "out",
+        "to": "watch_met",
+        "toPort": "in"
+      },
+      {
+        "from": "watch_met",
+        "port": "yes",
+        "to": "ai_task",
+        "toPort": "in"
+      },
+      {
+        "from": "ai_task",
+        "port": "yes",
+        "to": "continue_work",
+        "toPort": "in"
+      },
+      {
+        "from": "continue_work",
+        "port": "done",
+        "to": "w_continue",
+        "toPort": "in"
+      },
+      {
+        "from": "ai_task",
+        "port": "no",
+        "to": "w_human",
+        "toPort": "in"
+      },
+      {
+        "from": "planner",
+        "port": "done",
+        "to": "decided",
+        "toPort": "in"
+      },
+      {
+        "from": "decided",
+        "port": "yes",
+        "to": "s_out",
+        "toPort": "in"
+      },
+      {
+        "from": "every_10sec",
+        "port": "out",
+        "to": "todo",
+        "toPort": "in"
+      },
+      {
+        "from": "todo",
+        "port": "out",
+        "to": "startable",
+        "toPort": "in"
+      },
+      {
+        "from": "startable",
+        "port": "yes",
+        "to": "planned",
+        "toPort": "in"
+      },
+      {
+        "from": "planned",
+        "port": "yes",
+        "to": "s_out",
+        "toPort": "in"
+      },
+      {
+        "from": "planned",
+        "port": "no",
+        "to": "planner",
+        "toPort": "in"
+      },
+      {
+        "from": "pr_in",
+        "port": "out",
+        "to": "pr_changes",
+        "toPort": "prc_in"
+      },
+      {
+        "from": "pr_changes",
+        "port": "prc_run",
+        "to": "pr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "review_result",
+        "port": "rr_run",
+        "to": "pr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_result",
+        "port": "fr_run",
+        "to": "pr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "prc_in",
+        "port": "out",
+        "to": "pushed",
+        "toPort": "in"
+      },
+      {
+        "from": "pushed",
+        "port": "yes",
+        "to": "review",
+        "toPort": "in"
+      },
+      {
+        "from": "review",
+        "port": "done",
+        "to": "prc_run",
+        "toPort": "in"
+      },
+      {
+        "from": "prc_in",
+        "port": "out",
+        "to": "closed",
+        "toPort": "in"
+      },
+      {
+        "from": "closed",
+        "port": "yes",
+        "to": "close_review",
+        "toPort": "in"
+      },
+      {
+        "from": "review_done",
+        "port": "out",
+        "to": "stale",
+        "toPort": "in"
+      },
+      {
+        "from": "stale",
+        "port": "yes",
+        "to": "review_again",
+        "toPort": "in"
+      },
+      {
+        "from": "review_again",
+        "port": "done",
+        "to": "rr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "fix",
+        "port": "done",
+        "to": "rr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "stale",
+        "port": "no",
+        "to": "needs_fix",
+        "toPort": "in"
+      },
+      {
+        "from": "needs_fix",
+        "port": "yes",
+        "to": "round_cap",
+        "toPort": "in"
+      },
+      {
+        "from": "round_cap",
+        "port": "yes",
+        "to": "fix",
+        "toPort": "in"
+      },
+      {
+        "from": "round_cap",
+        "port": "no",
+        "to": "review_stuck",
+        "toPort": "in"
+      },
+      {
+        "from": "needs_fix",
+        "port": "no",
+        "to": "no_result",
+        "toPort": "in"
+      },
+      {
+        "from": "no_result",
+        "port": "yes",
+        "to": "review_no_result",
+        "toPort": "in"
+      },
+      {
+        "from": "no_result",
+        "port": "no",
+        "to": "human_left",
+        "toPort": "in"
+      },
+      {
+        "from": "human_left",
+        "port": "yes",
+        "to": "review_human",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_done",
+        "port": "out",
+        "to": "fix_finished",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_finished",
+        "port": "yes",
+        "to": "recheck",
+        "toPort": "in"
+      },
+      {
+        "from": "recheck",
+        "port": "done",
+        "to": "fr_run",
+        "toPort": "in"
+      },
+      {
+        "from": "fix_finished",
+        "port": "no",
+        "to": "fix_dropped",
+        "toPort": "in"
+      },
+      {
+        "from": "settled",
+        "port": "out",
+        "to": "pushable",
+        "toPort": "in"
+      },
+      {
+        "from": "st_in",
+        "port": "out",
+        "to": "pushable",
+        "toPort": "in"
+      },
+      {
+        "from": "pushable",
+        "port": "yes",
+        "to": "push_cap",
+        "toPort": "in"
+      },
+      {
+        "from": "push_cap",
+        "port": "yes",
+        "to": "st_push",
+        "toPort": "in"
+      },
+      {
+        "from": "push_cap",
+        "port": "no",
+        "to": "hand_off",
+        "toPort": "in"
+      },
+      {
+        "from": "run_error",
+        "port": "out",
+        "to": "transient",
+        "toPort": "in"
+      },
+      {
+        "from": "transient",
+        "port": "yes",
+        "to": "retry",
+        "toPort": "in"
+      },
+      {
+        "from": "retry",
+        "port": "done",
+        "to": "retry_work",
+        "toPort": "in"
+      },
+      {
+        "from": "retry_work",
+        "port": "done",
+        "to": "r_out",
+        "toPort": "in"
+      },
+      {
+        "from": "p_changes",
+        "port": "out",
+        "to": "dev_change",
+        "toPort": "in"
+      },
+      {
+        "from": "dev_change",
+        "port": "yes",
+        "to": "dev_pusher",
+        "toPort": "in"
+      },
+      {
+        "from": "dev_change",
+        "port": "no",
+        "to": "pusher",
+        "toPort": "in"
+      },
+      {
+        "from": "p_tasks",
+        "port": "out",
+        "to": "is_dev",
+        "toPort": "in"
+      },
+      {
+        "from": "is_dev",
+        "port": "yes",
+        "to": "dev_pusher",
+        "toPort": "in"
+      },
+      {
+        "from": "is_dev",
+        "port": "no",
+        "to": "pusher",
+        "toPort": "in"
+      },
+      {
+        "from": "i_none",
+        "port": "out",
+        "to": "quiet",
+        "toPort": "in"
+      },
+      {
+        "from": "i_reset",
+        "port": "out",
+        "to": "quiet",
+        "toPort": "reset"
+      },
+      {
+        "from": "quiet",
+        "port": "reached",
+        "to": "rethink",
+        "toPort": "in"
+      },
+      {
+        "from": "x_in",
+        "port": "out",
+        "to": "ready",
+        "toPort": "in"
+      },
+      {
+        "from": "ready",
+        "port": "out",
+        "to": "stages",
+        "toPort": "in"
+      },
+      {
+        "from": "stages",
+        "port": "out",
+        "to": "worker",
+        "toPort": "in"
+      }
+    ],
+    "nodes": [
+      {
+        "config": {
+          "every": 5,
+          "unit": "min"
+        },
+        "enabled": true,
+        "id": "every_5min",
+        "kind": "schedule",
+        "title": "5分ごと",
+        "x": 16.0,
+        "y": 80.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "collect",
+        "kind": "function",
+        "title": "収集",
+        "x": 238.0,
+        "y": 80.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "organize",
+        "kind": "function",
+        "title": "整理",
+        "x": 460.0,
+        "y": 80.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "execute",
+        "kind": "function",
+        "title": "遂行",
+        "x": 682.0,
+        "y": 80.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "c_tick",
+        "kind": "fn_input",
+        "parent": "collect",
+        "title": "5分ごとの合図",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "event": "requested",
+          "note": "利用者がアシスタントに、仕事を拾うよう頼みました。work_profile に書かれた場所を全部見てください。前回より後の動きを中心に見れば足ります。"
+        },
+        "enabled": true,
+        "id": "requested",
+        "kind": "event",
+        "parent": "collect",
+        "title": "チャットで収集を頼まれた",
+        "x": 16.0,
+        "y": 340.0
+      },
+      {
+        "config": {
+          "note": "GitHub で変化があった"
+        },
+        "enabled": true,
+        "id": "github",
+        "kind": "github_changes",
+        "parent": "collect",
+        "title": "GitHub で前回から変わったこと",
+        "x": 238.0,
+        "y": 100.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "has_task",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "change",
+              "op": "not_in",
+              "value": [
+                "pr_new_head",
+                "pr_closed"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "new_work",
+        "kind": "filter",
+        "parent": "collect",
+        "title": "チケットの無い PR・Issue の変化？",
+        "x": 460.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "c_changes",
+        "kind": "fn_output",
+        "parent": "collect",
+        "title": "GitHub の変化",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "c_none",
+        "kind": "fn_output",
+        "parent": "collect",
+        "title": "変化が無かった",
+        "x": 682.0,
+        "y": 160.0
+      },
+      {
+        "config": {
+          "prompt": "仕事を拾ってチケットにしてください。\n\n## 今回動かした理由\n{{notes}}\n{{items}}\nGitHub の変化が並んでいたら、それだけを見てください。新しい仕事ならチケットを作り、今あるチケットに関係するなら、完了にする、待ちを解く、分かったことを書き足す、のどれかをします。\n\n## 今\n{{now}}\n前回あなたが動いた時刻: {{last_run}}\n\n## 利用者の業務（work_profile）\n{{work_profile}}\n\n## 既定の作業ディレクトリ\n{{default_cwd}}\n\n## 今あるチケット（終わっていないもの。1行1件で id, title, status, sourceUrl。blocked には blocker も付く）\n{{open_tasks}}",
+          "system": "あなたは Belph の収集役です。\nBelph は、利用者の仕事をチケットにして AI に進めてもらうアプリです。GitHub や Slack、Notion など仕事の来る場所を見て、利用者が今やるべき仕事をチケットにしてください。すでにあるチケットのうち、済んだものと、待つ必要が無くなったものも更新します。\nチケットの作業は別の実行役がするので、あなたは中身を調べるところまでにしてください。どこまで見るかは、最初のメッセージの「今回動かした理由」で決めてください。\n\n# 仕事の目的\nどの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。\nたとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。\n依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。\n\n# 仕事を探す\n- 利用者の work_profile にある「タスクの出どころ」と「ルーチン」のとおりに見てください。書かれていない場所は見ません。\n- gh、Bash、Slack や Notion の MCP など、使えるツールで調べます。場所ごとに要点だけを見て、時間をかけすぎないでください。\n- PR のレビューや approve を頼まれていても、チケットにしないでください。work_profile に書いてあっても同じです。\n- ルーチンは今日の分だけ作ります。source=\"routine\"、source_url は routine://<ルーチン名>/<YYYY-MM-DD> にすると、同じものが二重にできません。\n\n# チケットを作る\nチケットは、アウトカム1つにつき1件です。同じことを目指すチケットがすでにあれば、新しく作らずにそこへ書き足してください。\nmcp__belph__create_task で作り、次のことを書きます。\n- source_url: Issue、PR、スレッド、ページの URL。必ず付けてください。同じ URL のチケットがあれば、新しくは作られず、created=false で今あるものが返ります。\n- source: \"github\"、\"slack\"、\"notion\"、\"routine\" など、仕事の来た場所の名前。\n- title と detail: title は20字以内です。detail には、頼まれたこと、背景、誰の何がどうなれば終わりかを書きます。\n- outcome と stages: 下の「段階の決め方」を見てください。\n- executor: 手順がはっきりしていて途中で人に聞かなくてよければ background、人と相談しながら進めるなら desktop、会議、人が決めること、体を動かす作業なら human です。Claude Desktop を使わない設定の時は、desktop を選んでも background になります。\n- priority: 今まさに困っている人や損をしている人がいる、今日中、期限が近い、人を待たせている、のどれかなら 2 です。普通は 1、いつでもよければ 0 にします。新しいチケットは、この数字が大きいほど一覧の上に入ります。期限が分かれば due（YYYY-MM-DD）も書きます。\n- cwd: work_profile の作業ディレクトリから合う場所を選びます。分からなければ、既定の作業ディレクトリにします。\n- まだ始められない仕事は status=blocked にし、始められない理由と、どうなれば始められるかを blocker に書きます。\n\n# 段階の決め方\nチケットを作る時に、アウトカム（outcome）と段階（stages）も決めます。\n段階とは、要件を決める、実装する、QA をする、といった仕事の区切りです。仕事ごとに、必要な段階だけを順に並べてください。誤字の修正なら、直してレビューすれば足ります。何を作るかがまだはっきりしない大きな機能なら、要求を固めるところから始めます。よく使う段階は、型として用意してあります。使いたいものが型にあれば id で書き、無ければその仕事のための段階を自分で書きます。\n- 型の一覧と書き方は、create_task の stages の説明にあります。\n- 段階は実行役が順に進めるので、段階ごとにチケットを分けないでください。\n- 調査や返信のように段階が要らない仕事は stages=[] にします。\n- 材料が足りなくて決められなければ、stages を省いてください。Belph の計画役が、依頼とリポジトリを調べて決めます。\n\n# 今あるチケットを更新する\n- PR がマージされた、Issue が閉じられた、スレッドで解決した、というように仕事が済んでいたら、mcp__belph__update_task で status=done にして、理由を result に書きます。\n- blocked のチケットは、待っていることがまだ続いているかを gh などで調べます。ほかに見直す人がいないので、忘れずに見てください。今回動かした理由が GitHub の変化なら、その変化に関係するものだけを見ます。\n  - 仕事そのものが済んでいたら status=done にして、調べたことを result に書きます。担当が human のチケットも同じです。\n  - 待つ必要が無くなっていたら status=todo にして、status_line に「解除: 何を確かめたか」と書きます。AI が前の会話の続きから始めます。\n  - まだ待つ必要があれば、そのままにします。\n- running のチケット、blocker が「手動で停止しました」のチケット、source が pr_gate か pr_fix のチケットは、status を変えないでください。動いている途中か、利用者や Belph が別に扱っています。分かったことを detail に書き足すのは構いません。\n\n# 最後の発言\n「n件拾った・m件を完了にした」と1文で伝えてください。",
+          "tools": [
+            "list_tasks",
+            "get_task",
+            "create_task",
+            "update_task",
+            "get_profile",
+            "approve"
+          ]
+        },
+        "enabled": true,
+        "id": "collector",
+        "kind": "agent",
+        "parent": "collect",
+        "title": "収集役: 新しい仕事を拾ってチケットにする",
+        "x": 682.0,
+        "y": 300.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "o_changes",
+        "kind": "fn_input",
+        "parent": "organize",
+        "title": "GitHub の変化",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "o_patrol",
+        "kind": "fn_input",
+        "parent": "organize",
+        "title": "5分ごとの見回り",
+        "x": 16.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "o_none",
+        "kind": "fn_input",
+        "parent": "organize",
+        "title": "変化が無かった",
+        "x": 16.0,
+        "y": 400.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "route_changes",
+        "kind": "function",
+        "parent": "organize",
+        "title": "GitHub の変化に応じる",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "waiting",
+        "kind": "function",
+        "parent": "organize",
+        "title": "待っていたことが起きた仕事を再開させる",
+        "x": 238.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "starting",
+        "kind": "function",
+        "parent": "organize",
+        "title": "新しい仕事を始める（踏む段階を決めてから）",
+        "x": 238.0,
+        "y": 400.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "pr_loop",
+        "kind": "function",
+        "parent": "organize",
+        "title": "PR レビューを回す",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "stopped",
+        "kind": "function",
+        "parent": "organize",
+        "title": "止まった仕事の次の一手を決める",
+        "x": 460.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "retrying",
+        "kind": "function",
+        "parent": "organize",
+        "title": "エラーで止まった仕事をやり直す",
+        "x": 460.0,
+        "y": 400.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "pushing",
+        "kind": "function",
+        "parent": "organize",
+        "title": "推進役に判断させる",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "idle",
+        "kind": "function",
+        "parent": "organize",
+        "title": "静かな時に、進められることを探す",
+        "x": 682.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "o_run",
+        "kind": "fn_output",
+        "parent": "organize",
+        "title": "実行役に作業させるチケット",
+        "x": 682.0,
+        "y": 400.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "rc_in",
+        "kind": "fn_input",
+        "parent": "route_changes",
+        "title": "GitHub の変化",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "has_task",
+              "op": "is_true",
+              "value": null
+            },
+            {
+              "field": "change",
+              "op": "not_in",
+              "value": [
+                "pr_new_head"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "task_change",
+        "kind": "filter",
+        "parent": "route_changes",
+        "title": "変化した PR・Issue を扱うチケットがある？",
+        "x": 16.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "change",
+              "op": "in",
+              "value": [
+                "ci_failed",
+                "changes_requested",
+                "conflict"
+              ]
+            },
+            {
+              "field": "executor",
+              "op": "in",
+              "value": [
+                "background",
+                "desktop"
+              ]
+            },
+            {
+              "field": "running",
+              "op": "is_false",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "fixable",
+        "kind": "filter",
+        "parent": "route_changes",
+        "title": "CI 失敗・修正の依頼・コンフリクトで、担当が AI？",
+        "x": 238.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "instructions": "（Belph が自動で送っています。利用者の返事ではありません）このチケットの PR で次のことが起きました: {{text}}\n1. gh で原因を調べてください。CI が落ちたなら失敗したジョブのログ、修正を求められたならレビューのコメント、コンフリクトならベースブランチとの差分を見ます。\n2. 原因を直し、手元でテストと lint を通してから push してください。テストを弱めたり、チェックを外したりして通さないでください。\n3. 直さないと決めた指摘には、そのコメントに理由を返信してください。\n4. 仕様を変えないと直せない時や、指摘が正しいかを決められない時は、何を決めてほしいかを書いて needs_you で止まってください。\npush したら、何を直したかを mcp__belph__report で送ります。CI を待つ間は、watch_url にこの PR、watch_until に checks_passed を書いて blocked にしてください。",
+          "op": "instruct"
+        },
+        "enabled": true,
+        "id": "fix_it",
+        "kind": "task_action",
+        "parent": "route_changes",
+        "title": "直す指示を決める（CI の失敗・修正の依頼・コンフリクト）",
+        "x": 460.0,
+        "y": 110.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "rc_fix",
+        "kind": "fn_output",
+        "parent": "route_changes",
+        "title": "実行役に直させる",
+        "x": 682.0,
+        "y": 110.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "rc_push",
+        "kind": "fn_output",
+        "parent": "route_changes",
+        "title": "推進役に判断させる",
+        "x": 460.0,
+        "y": 290.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "w_tick",
+        "kind": "fn_input",
+        "parent": "waiting",
+        "title": "5分ごとの見回り",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "note": "待っていたことが起きたが、担当が AI ではない",
+          "statuses": [
+            "blocked"
+          ]
+        },
+        "enabled": true,
+        "id": "blocked",
+        "kind": "find_tasks",
+        "parent": "waiting",
+        "title": "ブロックのチケットを全部見る",
+        "x": 16.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "watch_met",
+              "op": "is_true",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "watch_met",
+        "kind": "filter",
+        "parent": "waiting",
+        "title": "待っていたマージ・クローズ・CI 成功が起きた？",
+        "x": 238.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "executor",
+              "op": "in",
+              "value": [
+                "background",
+                "desktop"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "ai_task",
+        "kind": "filter",
+        "parent": "waiting",
+        "title": "担当が AI？",
+        "x": 460.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "instructions": "（Belph が自動で送っています。利用者の返事ではありません）待っていたこと（{{waiting_for}}）が起きたので、続きを始めてください。\n先に gh で、待っていた PR や Issue、CI が今どうなっているかを見てください。段階のあるチケットなら、get_task の phaseGuide で、まだ満たしていない受け入れ要件から進めます。\nマージされずに閉じられたなど、思っていた結果と違ったら、進め方を考え直してください。利用者が決めることなら needs_you で聞きます。",
+          "op": "instruct"
+        },
+        "enabled": true,
+        "id": "continue_work",
+        "kind": "task_action",
+        "parent": "waiting",
+        "title": "続きの指示を決める（待っていたことが起きた）",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "w_continue",
+        "kind": "fn_output",
+        "parent": "waiting",
+        "title": "実行役に続きをさせる",
+        "x": 682.0,
+        "y": 190.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "w_human",
+        "kind": "fn_output",
+        "parent": "waiting",
+        "title": "担当が AI でない（次の一手を決める）",
+        "x": 682.0,
+        "y": 340.0
+      },
+      {
+        "config": {
+          "every": 10,
+          "unit": "sec"
+        },
+        "enabled": true,
+        "id": "every_10sec",
+        "kind": "schedule",
+        "parent": "starting",
+        "title": "10秒ごと",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "statuses": [
+            "todo"
+          ]
+        },
+        "enabled": true,
+        "id": "todo",
+        "kind": "find_tasks",
+        "parent": "starting",
+        "title": "新着のチケットを見つける（人・秘書・収集役が作ったチケット）",
+        "x": 16.0,
+        "y": 190.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "executor",
+              "op": "in",
+              "value": [
+                "background"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "startable",
+        "kind": "filter",
+        "parent": "starting",
+        "title": "担当が AI（バックグラウンド）？",
+        "x": 238.0,
+        "y": 190.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "planned",
+              "op": "is_true",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "planned",
+        "kind": "filter",
+        "parent": "starting",
+        "title": "踏む段階が決まっている？",
+        "x": 460.0,
+        "y": 190.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "s_out",
+        "kind": "fn_output",
+        "parent": "starting",
+        "title": "実行役に着手させる",
+        "x": 682.0,
+        "y": 190.0
+      },
+      {
+        "config": {
+          "prompt": "次のチケットは、進める段階がまだ決まっていません。1件ずつ調べて、plan_task で決めてください。今は {{now}} です。\n\n## 見るチケット（1行1件）\n{{items}}",
+          "system": "あなたは Belph の計画役です。\nBelph は、利用者の仕事をチケットにして AI に進めてもらうアプリです。実行役が作業を始める前に、チケットごとのアウトカムと、進める段階を決めてください。実行役はあなたが書いた内容を読んで作業し、確認役は同じ内容を読んで PR を確かめます。あなたは作業をしません。\n\n# 仕事の目的\nどの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。\nたとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。\n依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。\n\n# 進め方\n1. mcp__belph__get_profile で、利用者の業務の説明を読みます。\n2. チケットごとに mcp__belph__get_task で依頼を読みます。段階とアウトカムを決めるのに足りないことがあれば、依頼の元になった Issue や PR は gh で、リポジトリはファイルを開いて調べます。\n3. アウトカムを決めます。依頼に書いてあっても、そのまま写さずに自分で考えてください。どうなっていれば成功で、どうなっていたら失敗かを、実行役と確認役が見分けられるように書きます。\n4. そこまで進めるのに必要な段階を並べ、mcp__belph__plan_task の outcome と stages に書きます。\n\n# 段階の決め方\n段階とは、要件を決める、実装する、QA をする、といった仕事の区切りです。仕事ごとに、必要な段階だけを順に並べてください。誤字の修正なら、直してレビューすれば足ります。何を作るかがまだはっきりしない大きな機能なら、要求を固めるところから始めます。よく使う段階は、型として用意してあります。使いたいものが型にあれば id で書き、無ければその仕事のための段階を自分で書きます。\n- 型の一覧は plan_task の stages の説明にあります。型の受け入れ要件が仕事に合わなければ、その仕事のための段階を書いてください。\n- 自分で書く段階には、名前（label）、進め方（workflow）、終わりの条件（acceptance）を書きます。条件は、実行役が自分で調べて「満たした」と示せるものにし、how に調べ方を書きます。\n- PR を出す仕事には、確認役が PR を確かめる段階を1つ入れます。型にあればその id を使ってください。ふつうは最後に置きます。PR を確かめてから動作を見る仕事なら、QA の前に置きます。\n- 調査や返信、連絡のように段階が要らない仕事は stages=[] にします。\n- 人に聞かないと決められなければ、stages の代わりに question に、分からないことと決めてほしいことを書きます。Belph が利用者に聞きます。\n\n# 最後の発言\n「チケットn件の段階を決めた」と1文で伝えてください。",
+          "tools": [
+            "get_task",
+            "plan_task",
+            "get_profile",
+            "approve"
+          ]
+        },
+        "enabled": true,
+        "id": "planner",
+        "kind": "agent",
+        "parent": "starting",
+        "title": "計画役: この仕事が踏む段階を決める",
+        "x": 238.0,
+        "y": 380.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "planned",
+              "op": "is_true",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "decided",
+        "kind": "filter",
+        "parent": "starting",
+        "title": "計画役が段階を決めた？",
+        "x": 460.0,
+        "y": 380.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "pr_in",
+        "kind": "fn_input",
+        "parent": "pr_loop",
+        "title": "GitHub の変化",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "pr_changes",
+        "kind": "function",
+        "parent": "pr_loop",
+        "title": "① push されたらレビューに出す・閉じたら片付ける",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "review_result",
+        "kind": "function",
+        "parent": "pr_loop",
+        "title": "② レビューの結論を振り分ける",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "fix_result",
+        "kind": "function",
+        "parent": "pr_loop",
+        "title": "③ 修正が終わったらレビューし直す",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "pr_run",
+        "kind": "fn_output",
+        "parent": "pr_loop",
+        "title": "実行役にレビュー・修正させる",
+        "x": 682.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "prc_in",
+        "kind": "fn_input",
+        "parent": "pr_changes",
+        "title": "GitHub の変化",
+        "x": 16.0,
+        "y": 130.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "change",
+              "op": "in",
+              "value": [
+                "pr_new_head"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "pushed",
+        "kind": "filter",
+        "parent": "pr_changes",
+        "title": "自分の PR に新しい push があった？",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "op": "review"
+        },
+        "enabled": true,
+        "id": "review",
+        "kind": "task_action",
+        "parent": "pr_changes",
+        "title": "その head のレビューのチケットを作る",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "prc_run",
+        "kind": "fn_output",
+        "parent": "pr_changes",
+        "title": "実行役にレビューさせる",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "change",
+              "op": "in",
+              "value": [
+                "pr_closed"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "closed",
+        "kind": "filter",
+        "parent": "pr_changes",
+        "title": "PR がマージかクローズされた？",
+        "x": 238.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "op": "close_review"
+        },
+        "enabled": true,
+        "id": "close_review",
+        "kind": "task_action",
+        "parent": "pr_changes",
+        "title": "レビューと修正のチケットを閉じる",
+        "x": 460.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "event": "review_done"
+        },
+        "enabled": true,
+        "id": "review_done",
+        "kind": "event",
+        "parent": "review_result",
+        "title": "レビューが終わった",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "new_push",
+              "op": "is_true",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "stale",
+        "kind": "filter",
+        "parent": "review_result",
+        "title": "レビュー中に新しい push があった？",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "op": "review"
+        },
+        "enabled": true,
+        "id": "review_again",
+        "kind": "task_action",
+        "parent": "review_result",
+        "title": "新しい head でレビューし直させる",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "verdict",
+              "op": "in",
+              "value": [
+                "fix"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "needs_fix",
+        "kind": "filter",
+        "parent": "review_result",
+        "title": "直す項目がある？",
+        "x": 238.0,
+        "y": 170.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "rounds",
+              "op": "lt",
+              "value": 3
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "round_cap",
+        "kind": "filter",
+        "parent": "review_result",
+        "title": "直させたのが3回未満？",
+        "x": 460.0,
+        "y": 170.0
+      },
+      {
+        "config": {
+          "op": "fix"
+        },
+        "enabled": true,
+        "id": "fix",
+        "kind": "task_action",
+        "parent": "review_result",
+        "title": "修正のチケットを作る（指摘を直させる）",
+        "x": 682.0,
+        "y": 170.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "rr_run",
+        "kind": "fn_output",
+        "parent": "review_result",
+        "title": "実行役にレビュー・修正させる",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "message": "{{rounds}}回直してもレビューが通りません。残った ❌: {{ng_items}}。指摘を見て、どうするかを決めてください",
+          "op": "hand_off"
+        },
+        "enabled": true,
+        "id": "review_stuck",
+        "kind": "task_action",
+        "parent": "review_result",
+        "title": "人に回す（直しても通らない）",
+        "x": 682.0,
+        "y": 300.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "verdict",
+              "op": "in",
+              "value": [
+                "none"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "no_result",
+        "kind": "filter",
+        "parent": "review_result",
+        "title": "項目の結果を出さずに終わった？",
+        "x": 238.0,
+        "y": 300.0
+      },
+      {
+        "config": {
+          "message": "レビュアーが結果を出さずに終わりました。会話を見て、どうするかを決めてください",
+          "op": "hand_off"
+        },
+        "enabled": true,
+        "id": "review_no_result",
+        "kind": "task_action",
+        "parent": "review_result",
+        "title": "人に回す（結果が無い）",
+        "x": 460.0,
+        "y": 360.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "human_left",
+              "op": "is_true",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "human_left",
+        "kind": "filter",
+        "parent": "review_result",
+        "title": "人にしか確かめられない項目が残っている？",
+        "x": 238.0,
+        "y": 430.0
+      },
+      {
+        "config": {
+          "message": "直す所はもうありません。あとは次のことを確かめてください。{{human_items}}\n終わったら、このチケットを完了にしてください",
+          "op": "hand_off"
+        },
+        "enabled": true,
+        "id": "review_human",
+        "kind": "task_action",
+        "parent": "review_result",
+        "title": "人に回す（人の確認だけ残る）",
+        "x": 460.0,
+        "y": 480.0
+      },
+      {
+        "config": {
+          "event": "fix_done"
+        },
+        "enabled": true,
+        "id": "fix_done",
+        "kind": "event",
+        "parent": "fix_result",
+        "title": "PR の修正が終わった",
+        "x": 16.0,
+        "y": 100.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "fix_result",
+              "op": "in",
+              "value": [
+                "done"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "fix_finished",
+        "kind": "filter",
+        "parent": "fix_result",
+        "title": "修正が完了で終わった？",
+        "x": 238.0,
+        "y": 100.0
+      },
+      {
+        "config": {
+          "op": "review"
+        },
+        "enabled": true,
+        "id": "recheck",
+        "kind": "task_action",
+        "parent": "fix_result",
+        "title": "レビューし直させる（同じ head でも）",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "message": "修正のチケット #{{fix_task}} が取り下げられました。レビューの指摘を見て、どうするかを決めてください",
+          "op": "hand_off"
+        },
+        "enabled": true,
+        "id": "fix_dropped",
+        "kind": "task_action",
+        "parent": "fix_result",
+        "title": "人に回す（修正の取り下げ）",
+        "x": 460.0,
+        "y": 190.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "fr_run",
+        "kind": "fn_output",
+        "parent": "fix_result",
+        "title": "実行役にレビューし直させる",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "event": "fix_done"
+        },
+        "enabled": true,
+        "id": "fix_done_look",
+        "kind": "event",
+        "parent": "collect",
+        "title": "PR の修正が終わったらすぐ見る",
+        "x": 16.0,
+        "y": 190.0
+      },
+      {
+        "config": {
+          "event": "settled",
+          "note": "止まったばかり"
+        },
+        "enabled": true,
+        "id": "settled",
+        "kind": "event",
+        "parent": "stopped",
+        "title": "チケットが要対応・ブロックになった",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "st_in",
+        "kind": "fn_input",
+        "parent": "stopped",
+        "title": "待っていたことが起きた（担当が人）",
+        "x": 16.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "status",
+              "op": "not_in",
+              "value": [
+                "done",
+                "running"
+              ]
+            },
+            {
+              "field": "running",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "ai_waiting",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "queued",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "pr_review",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "paused",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "watching",
+              "op": "is_false",
+              "value": null
+            },
+            {
+              "field": "handed_off",
+              "op": "is_false",
+              "value": null
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "pushable",
+        "kind": "filter",
+        "parent": "stopped",
+        "title": "他の仕組みや人が扱っていないチケット？",
+        "x": 238.0,
+        "y": 130.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "pushes",
+              "op": "lt",
+              "value": 2
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "push_cap",
+        "kind": "filter",
+        "parent": "stopped",
+        "title": "AI が再開させたのが2回未満？",
+        "x": 460.0,
+        "y": 130.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "st_push",
+        "kind": "fn_output",
+        "parent": "stopped",
+        "title": "推進役に判断させる",
+        "x": 682.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "op": "hand_off"
+        },
+        "enabled": true,
+        "id": "hand_off",
+        "kind": "task_action",
+        "parent": "stopped",
+        "title": "人に回す",
+        "x": 682.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "event": "run_error"
+        },
+        "enabled": true,
+        "id": "run_error",
+        "kind": "event",
+        "parent": "retrying",
+        "title": "AI の作業がエラーで止まった",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "transient",
+              "op": "is_true",
+              "value": null
+            },
+            {
+              "field": "retries",
+              "op": "lt",
+              "value": 3
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "transient",
+        "kind": "filter",
+        "parent": "retrying",
+        "title": "一時的なエラーで、やり直しが3回未満？",
+        "x": 16.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "backoff_min": 2,
+          "op": "retry"
+        },
+        "enabled": true,
+        "id": "retry",
+        "kind": "task_action",
+        "parent": "retrying",
+        "title": "やり直す時刻を決める（2・4・8分後）",
+        "x": 238.0,
+        "y": 200.0
+      },
+      {
+        "config": {
+          "instructions": "（Belph が自動で送っています。利用者の返事ではありません）前回は一時的なエラーで止まりました: {{error}}\n作業の中身に問題があったわけではないので、同じやり方で続けてください。get_task の履歴と、ファイルや git の状態を見て、終わっている所の次から始めます。",
+          "op": "instruct"
+        },
+        "enabled": true,
+        "id": "retry_work",
+        "kind": "task_action",
+        "parent": "retrying",
+        "title": "やり直しの指示を決める（エラーの続きから）",
+        "x": 460.0,
+        "y": 200.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "r_out",
+        "kind": "fn_output",
+        "parent": "retrying",
+        "title": "実行役にやり直させる",
+        "x": 682.0,
+        "y": 200.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "p_changes",
+        "kind": "fn_input",
+        "parent": "pushing",
+        "title": "チケットのある PR・Issue の変化",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "p_tasks",
+        "kind": "fn_input",
+        "parent": "pushing",
+        "title": "止まったチケット",
+        "x": 16.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "phase",
+              "op": "not_in",
+              "value": [
+                "none"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "dev_change",
+        "kind": "filter",
+        "parent": "pushing",
+        "title": "段階を踏む仕事の変化？",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rules": [
+            {
+              "field": "phase",
+              "op": "not_in",
+              "value": [
+                "none"
+              ]
+            }
+          ]
+        },
+        "enabled": true,
+        "id": "is_dev",
+        "kind": "filter",
+        "parent": "pushing",
+        "title": "段階を踏む仕事？",
+        "x": 238.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "prompt": "段階のある開発のチケットが止まっているか、GitHub で変化がありました。1件ずつ進めてください。今は {{now}} です。\npushes は、再開させても進まなかった回数です。2 回に達したチケットは、次に止まると Belph が利用者に渡します。\n{{notes}}\n\n## 見るチケット（1行1件。phase は今の段階、why はあなたに渡した理由、change は GitHub で起きたこと）\n{{items}}",
+          "system": "あなたは Belph の開発の推進役です。\nBelph は、利用者の仕事をチケットにして AI に進めてもらうアプリです。開発のチケットは、要件、実装、QA といった段階を順に進み、段階ごとの受け入れ要件を満たすと次へ進みます。\n段階のあるチケットが止まった時や、その PR や Issue に変化があった時に、また動き出すようにしてください。利用者に頼むのは、本人にしか決められないことと、できないことだけです。\nコードの変更や push、PR の作成は実行役がします。あなたは、どうするかを決めるために gh やファイル、ログを読むところまでにしてください。\n\n# 仕事の目的\nどの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。\nたとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。\n依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。\nPR がマージされていても、アウトカムが実現していなければ、その仕事は終わっていません。何件もある時は、人と事業への影響が大きいものから見てください。\n\n# 触らないチケット\n- status が running のもの。動いている途中です。\n- source が pr_gate か pr_fix のもの。PR の確認と修正で、Belph が進めます。\n- blocker が「レビュー待ち: 」で始まるもの。確認役が PR を調べていて、通れば Belph が再開させます。\n\n# 進め方\nmcp__belph__get_task で、履歴と会話の終わりの部分、phaseGuide（今の段階から最後までの進め方と受け入れ要件）を読みます。今の段階の要件のうち何が足りないか、それは AI が調べれば満たせるのか、人でないと確かめられないのかを見分けてください。change が付いていれば、GitHub で起きたことなので、どの要件に関係するかも考えます。そのうえで、次のどれか1つをします。\n1. AI で満たせる要件が残っている時: mcp__belph__push_task で再開させます。足りない要件の id と、何を調べて何をすれば満たせるかを instructions に書いてください。レビューの段階の項目は確認役が調べるので、ここには入れません。\n2. 要件は満たしているのに、報告が足りなくて進んでいない時: push_task で、受け入れ要件の結果を付けて次の段階へ進むように頼みます。\n3. 前の段階で決めたことが間違っていた時: push_task で、phase をその段階に戻し、直してから進めるように頼みます。\n4. 利用者にしかできないこと（確かめる、approve する、マージする、など）だけが残っている時: mcp__belph__hand_off_task で、してほしいことを needs に書いて頼みます。\n5. 利用者以外の人やリリース、先に要る別の作業を待っている時: mcp__belph__update_task で status=blocked にし、待つ理由と、どうなれば再開できるかを blocker に書きます。GitHub の PR か Issue を待つなら watch_url と watch_until（merged / closed / checks_passed）も書くと、Belph が見張って再開させます。先に要る作業のチケットがまだ無ければ、mcp__belph__create_task で作ってください。\n6. 最後の段階の要件を満たし、アウトカムも実現している時: update_task で status=done にして、調べたことを result に書きます。まだリリースされていなければ 5 です。\nPR がマージされたか閉じられたという変化なら、gh pr view でどちらかを調べます。マージされていたら、アウトカムが実現したかを調べて、上の 1〜6 から選びます。マージせずに閉じられていたら、取り下げるのか作り直すのかを利用者に聞いてください。\n\n# 迷いやすい所\n- 「結果を確認してください」「受け入れ要件の結果が出ない」「エラーで止まりました」は、Belph が自動で付けた文で、利用者が判断したことではありません。会話と履歴を読んで本当の理由を調べてください。\n- 権限で拒否された操作を、別の手段でさせないでください。その操作がどうしても要るなら、hand_off_task で利用者に頼みます。しなくても進められるなら、そのやり方を instructions に書いて push_task で再開させます。\n- approve、マージ、本番への反映、Issue や PR を閉じる・消すこと、外部への新しい投稿は、AI に頼まないでください。hand_off_task で利用者に頼みます。\n\n# 段階を決め直す時\n調査のつもりが開発になった、小さな修正なのに段階が多すぎる、実行役が段階を変えたいと言ってきた、という時は、mcp__belph__update_task の stages で段階を決め直してから push_task で再開させます。段階を変えられるのは、あなたと利用者だけです。\n段階とは、要件を決める、実装する、QA をする、といった仕事の区切りです。仕事ごとに、必要な段階だけを順に並べてください。誤字の修正なら、直してレビューすれば足ります。何を作るかがまだはっきりしない大きな機能なら、要求を固めるところから始めます。よく使う段階は、型として用意してあります。使いたいものが型にあれば id で書き、無ければその仕事のための段階を自分で書きます。\n- 型の一覧と書き方は、update_task の stages の説明にあります。\n- 今ある段階を id で書けば、終わった分の結果は残ります。\n- 受け入れ要件を満たせないからといって、段階を減らしたり、要件の軽い段階に替えたりしないでください。満たせない要件は、hand_off_task で利用者に頼みます。\n\n# 最後の発言\n「n件を再開・m件を人に回した・k件を完了にした」と1文で伝えてください。",
+          "tools": [
+            "list_tasks",
+            "get_task",
+            "create_task",
+            "update_task",
+            "push_task",
+            "hand_off_task",
+            "get_profile",
+            "approve"
+          ]
+        },
+        "enabled": true,
+        "id": "dev_pusher",
+        "kind": "agent",
+        "parent": "pushing",
+        "title": "開発の推進役: 受け入れ要件から次の一手を決める",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "prompt": "チケットが止まっています。1件ずつ進めてください。今は {{now}} です。\npushes は、再開させても進まなかった回数です。2 回に達したチケットは、次に止まると Belph が利用者に渡します。\n{{notes}}\n\n## 見るチケット（1行1件。why はあなたに渡した理由、change は GitHub で起きたこと）\n{{items}}",
+          "system": "あなたは Belph の推進役です。\nBelph は、利用者の仕事をチケットにして AI に進めてもらうアプリです。止まったチケットを1件ずつ見て、また動き出すようにしてください。利用者に頼むのは、本人にしか決められないことと、できないことだけです。\nコードの変更や push、PR の作成は実行役がします。あなたは、どうするかを決めるために gh やファイル、ログを読むところまでにしてください。\n\n# 仕事の目的\nどの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。\nたとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。\n依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。\nPR がマージされていても、アウトカムが実現していなければ、その仕事は終わっていません。何件もある時は、人と事業への影響が大きいものから見てください。\n\n# 触らないチケット\n- status が running のもの。動いている途中です。\n- source が pr_gate か pr_fix のもの。PR の確認と修正で、Belph が進めます。\n- blocker が「レビュー待ち: 」で始まるもの。確認役が PR を調べていて、通れば Belph が再開させます。\n\n# 進め方\nmcp__belph__get_task で詳細と履歴、会話の終わりの部分を読み、なぜ止まったのかを調べます。change が付いていれば、GitHub で起きたこと（CI が落ちた、修正を求められた、マージされた、など）なので、それも読んでください。そのうえで、次のどれか1つをします。\n1. 実行役が続きを進められる時:\n   mcp__belph__push_task で、同じ会話の続きをさせます。instructions は実行役がそのまま読むので、なぜ止まったか、何を調べて何をすればよいか、どうなれば終わりかを具体的に書いてください。このチケットの PR のコンフリクトや CI の失敗もここに入ります。\n   担当（executor）が human や desktop（Claude Desktop の会話）でも、会話が動いておらず、AI でできる仕事なら executor=background にします。\n2. AI でできるほかの作業が先に要る時:\n   その作業を mcp__belph__create_task（executor=background、source_url に関係する PR か Issue）でチケットにします。元のチケットは、mcp__belph__update_task で status=blocked、blocker、watch_url、watch_until を書いて待たせます。\n3. 利用者以外の人やリリースを待っている時:\n   GitHub の PR か Issue を待つなら、update_task で status=blocked、blocker、watch_url、watch_until（merged / closed / checks_passed）を書きます。Belph がトークンを使わずに見張り、その状態になったら再開させます。\n   ほかのものを待つなら、どうなれば再開できるかを、別の AI が調べられるように blocker に書きます。\n4. 利用者が動かないと進まない時（仕様を決める、approve する、マージする、本番のデータや権限を使う、取り消しにくい操作をする、など）:\n   mcp__belph__hand_off_task で、本人にしかできないことだけを needs に書いて頼みます。AI でできる作業が残っていれば、create_task で別のチケットにします。\n5. もうアウトカムが実現している時:\n   update_task で status=done にして、調べたことを result に書きます。\n\n# 迷いやすい所\n- 「結果を確認してください」「許可されなかった操作があります」「エラーで止まりました」「自動で着手できませんでした」「受け入れ要件の結果が出ない」は、Belph が自動で付けた文で、利用者が判断したことではありません。会話と履歴を読んで本当の理由を調べてください。\n- 権限で拒否された操作を、別の手段でさせないでください。外部への送信や本番の操作が拒否されたなら、hand_off_task で利用者に頼みます。別の手順で済む仕事なら、その手順を instructions に書いて push_task で再開させます。\n- 段階のあるチケットは、次の段階に進めない理由を調べ、受け入れ要件を満たすために次にすることを書いてください。\n- 人への頼みごとがいくつも書かれていたら、人にしかできないものだけを残します。「本番に出たら知らせて」のような見張りは、status=blocked にして Belph に任せられます。\n- approve、マージ、本番への反映、Issue や PR を閉じる・消すこと、外部への新しい投稿は、AI に頼まないでください。hand_off_task で利用者に頼みます。\n\n# 段階を決め直す時\n調査のつもりが開発になった、小さな修正なのに段階が多すぎる、実行役が段階を変えたいと言ってきた、という時は、mcp__belph__update_task の stages で段階を決め直してから push_task で再開させます。段階を変えられるのは、あなたと利用者だけです。\n段階とは、要件を決める、実装する、QA をする、といった仕事の区切りです。仕事ごとに、必要な段階だけを順に並べてください。誤字の修正なら、直してレビューすれば足ります。何を作るかがまだはっきりしない大きな機能なら、要求を固めるところから始めます。よく使う段階は、型として用意してあります。使いたいものが型にあれば id で書き、無ければその仕事のための段階を自分で書きます。\n- 型の一覧と書き方は、update_task の stages の説明にあります。\n- 今ある段階を id で書けば、終わった分の結果は残ります。\n- 受け入れ要件を満たせないからといって、段階を減らしたり、要件の軽い段階に替えたりしないでください。満たせない要件は、hand_off_task で利用者に頼みます。\n\n# 最後の発言\n「n件を再開・m件を人に回した・k件を完了にした」と1文で伝えてください。",
+          "tools": [
+            "list_tasks",
+            "get_task",
+            "create_task",
+            "update_task",
+            "push_task",
+            "hand_off_task",
+            "get_profile",
+            "approve"
+          ]
+        },
+        "enabled": true,
+        "id": "pusher",
+        "kind": "agent",
+        "parent": "pushing",
+        "title": "推進役: 止まったチケットを AI が進めるか人に回す",
+        "x": 460.0,
+        "y": 220.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "i_none",
+        "kind": "fn_input",
+        "parent": "idle",
+        "title": "変化が無かった",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "i_reset",
+        "kind": "fn_input",
+        "parent": "idle",
+        "title": "変化があった（数え直す）",
+        "x": 16.0,
+        "y": 220.0
+      },
+      {
+        "config": {
+          "note": "GitHub に1時間（5分ごとに12回）変化がない",
+          "times": 12
+        },
+        "enabled": true,
+        "id": "quiet",
+        "kind": "counter",
+        "parent": "idle",
+        "title": "変化なしが12回（1時間）続いた",
+        "x": 238.0,
+        "y": 130.0
+      },
+      {
+        "config": {
+          "prompt": "しばらく動きがありません。AI が進められる仕事が残っていないか、探してください。今は {{now}} です。\n{{notes}}\n1. 下のチケットを全部見て、止まっているものを「進め方」のどれかで進めます。段階のあるチケットは、mcp__belph__get_task の phaseGuide で、今の段階の受け入れ要件のうち何が足りないかを先に調べてください。\n2. mcp__belph__get_profile で仕事の来る場所を読み、GitHub 以外も見て、AI が進められる新しい仕事があればチケットにします。\n\n## 終わっていないチケット（1行1件で id, title, status, sourceUrl。blocked には blocker も付く）\n{{open_tasks}}",
+          "system": "あなたは Belph の推進役です。\nBelph は、利用者の仕事をチケットにして AI に進めてもらうアプリです。止まったチケットを1件ずつ見て、また動き出すようにしてください。利用者に頼むのは、本人にしか決められないことと、できないことだけです。\nコードの変更や push、PR の作成は実行役がします。あなたは、どうするかを決めるために gh やファイル、ログを読むところまでにしてください。\n\n# 仕事の目的\nどの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。\nたとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。\n依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。\nPR がマージされていても、アウトカムが実現していなければ、その仕事は終わっていません。何件もある時は、人と事業への影響が大きいものから見てください。\n\n# 触らないチケット\n- status が running のもの。動いている途中です。\n- source が pr_gate か pr_fix のもの。PR の確認と修正で、Belph が進めます。\n- blocker が「レビュー待ち: 」で始まるもの。確認役が PR を調べていて、通れば Belph が再開させます。\n\n# 進め方\nmcp__belph__get_task で詳細と履歴、会話の終わりの部分を読み、なぜ止まったのかを調べます。change が付いていれば、GitHub で起きたこと（CI が落ちた、修正を求められた、マージされた、など）なので、それも読んでください。そのうえで、次のどれか1つをします。\n1. 実行役が続きを進められる時:\n   mcp__belph__push_task で、同じ会話の続きをさせます。instructions は実行役がそのまま読むので、なぜ止まったか、何を調べて何をすればよいか、どうなれば終わりかを具体的に書いてください。このチケットの PR のコンフリクトや CI の失敗もここに入ります。\n   担当（executor）が human や desktop（Claude Desktop の会話）でも、会話が動いておらず、AI でできる仕事なら executor=background にします。\n2. AI でできるほかの作業が先に要る時:\n   その作業を mcp__belph__create_task（executor=background、source_url に関係する PR か Issue）でチケットにします。元のチケットは、mcp__belph__update_task で status=blocked、blocker、watch_url、watch_until を書いて待たせます。\n3. 利用者以外の人やリリースを待っている時:\n   GitHub の PR か Issue を待つなら、update_task で status=blocked、blocker、watch_url、watch_until（merged / closed / checks_passed）を書きます。Belph がトークンを使わずに見張り、その状態になったら再開させます。\n   ほかのものを待つなら、どうなれば再開できるかを、別の AI が調べられるように blocker に書きます。\n4. 利用者が動かないと進まない時（仕様を決める、approve する、マージする、本番のデータや権限を使う、取り消しにくい操作をする、など）:\n   mcp__belph__hand_off_task で、本人にしかできないことだけを needs に書いて頼みます。AI でできる作業が残っていれば、create_task で別のチケットにします。\n5. もうアウトカムが実現している時:\n   update_task で status=done にして、調べたことを result に書きます。\n\n# 迷いやすい所\n- 「結果を確認してください」「許可されなかった操作があります」「エラーで止まりました」「自動で着手できませんでした」「受け入れ要件の結果が出ない」は、Belph が自動で付けた文で、利用者が判断したことではありません。会話と履歴を読んで本当の理由を調べてください。\n- 権限で拒否された操作を、別の手段でさせないでください。外部への送信や本番の操作が拒否されたなら、hand_off_task で利用者に頼みます。別の手順で済む仕事なら、その手順を instructions に書いて push_task で再開させます。\n- 段階のあるチケットは、次の段階に進めない理由を調べ、受け入れ要件を満たすために次にすることを書いてください。\n- 人への頼みごとがいくつも書かれていたら、人にしかできないものだけを残します。「本番に出たら知らせて」のような見張りは、status=blocked にして Belph に任せられます。\n- approve、マージ、本番への反映、Issue や PR を閉じる・消すこと、外部への新しい投稿は、AI に頼まないでください。hand_off_task で利用者に頼みます。\n\n# 段階を決め直す時\n調査のつもりが開発になった、小さな修正なのに段階が多すぎる、実行役が段階を変えたいと言ってきた、という時は、mcp__belph__update_task の stages で段階を決め直してから push_task で再開させます。段階を変えられるのは、あなたと利用者だけです。\n段階とは、要件を決める、実装する、QA をする、といった仕事の区切りです。仕事ごとに、必要な段階だけを順に並べてください。誤字の修正なら、直してレビューすれば足ります。何を作るかがまだはっきりしない大きな機能なら、要求を固めるところから始めます。よく使う段階は、型として用意してあります。使いたいものが型にあれば id で書き、無ければその仕事のための段階を自分で書きます。\n- 型の一覧と書き方は、update_task の stages の説明にあります。\n- 今ある段階を id で書けば、終わった分の結果は残ります。\n- 受け入れ要件を満たせないからといって、段階を減らしたり、要件の軽い段階に替えたりしないでください。満たせない要件は、hand_off_task で利用者に頼みます。\n\n# 最後の発言\n「n件を再開・m件を人に回した・k件を完了にした」と1文で伝えてください。",
+          "tools": [
+            "list_tasks",
+            "get_task",
+            "create_task",
+            "update_task",
+            "push_task",
+            "hand_off_task",
+            "get_profile",
+            "approve"
+          ]
+        },
+        "enabled": true,
+        "id": "rethink",
+        "kind": "agent",
+        "parent": "idle",
+        "title": "見直し役: 静かな時に進められることを探す",
+        "x": 460.0,
+        "y": 130.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "x_in",
+        "kind": "fn_input",
+        "parent": "execute",
+        "title": "実行役に作業させるチケット",
+        "x": 16.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "rate_ceiling": 95
+        },
+        "enabled": true,
+        "id": "ready",
+        "kind": "gate",
+        "parent": "execute",
+        "title": "遂行の条件を満たすまで待つ",
+        "x": 238.0,
+        "y": 40.0
+      },
+      {
+        "config": {},
+        "enabled": true,
+        "id": "stages",
+        "kind": "stages",
+        "parent": "execute",
+        "title": "再開の指示に、今の段階と残りの受け入れ要件を添える",
+        "x": 460.0,
+        "y": 40.0
+      },
+      {
+        "config": {
+          "prompt": "",
+          "session": "task"
+        },
+        "enabled": true,
+        "id": "worker",
+        "kind": "agent",
+        "parent": "execute",
+        "title": "実行役: チケットの会話で作業する",
+        "x": 682.0,
+        "y": 40.0
+      }
+    ]
+  }
+}

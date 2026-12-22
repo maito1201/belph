@@ -1,0 +1,328 @@
+import type { Catalog, FieldSpec, ConfigValue, Flow, KindSpec, NodeCategory, NodeKind, Rule, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
+
+/**
+ * オートメーションの図を読むための、画面を持たない道具。
+ * 図は階層になっている: ファンクションは中にノードの図を持ち、中の「入口」「出口」がそのファンクションの入口・出口になる。
+ * 線を流れる項目の種類・輪は、ファンクションを平らに展開した図（エンジンがたどる図。workflow.rs の flatten と同じ）で見る
+ */
+
+export type Specs = Map<NodeKind, KindSpec>;
+export interface Port {
+  id: string;
+  label: string;
+}
+
+export const CATEGORIES: NodeCategory[] = ["trigger", "data", "condition", "ai", "action", "structure"];
+export const CATEGORY_LABEL: Record<NodeCategory, string> = { trigger: "きっかけ", data: "データ", condition: "条件", ai: "AI エージェント", action: "チケットの操作", structure: "階層" };
+
+/** 階層を作るだけで、自分では働かない部品 */
+export const isStructure = (kind: NodeKind) => kind === "function" || kind === "fn_input" || kind === "fn_output";
+export const parentOf = (n: WorkflowNode) => n.parent ?? "";
+export const sameEdge = (a: WorkflowEdge, b: WorkflowEdge) => a.from === b.from && a.port === b.port && a.to === b.to && a.toPort === b.toPort;
+
+const find = (wf: Workflow, id: string) => wf.nodes.find((n) => n.id === id);
+
+/** ファンクションの中（すぐ下）のノード */
+export const childrenOf = (wf: Workflow, id: string) => wf.nodes.filter((n) => parentOf(n) === id);
+
+/** ファンクションの中の全部のノード（中のファンクションの中も） */
+export function descendants(wf: Workflow, id: string): WorkflowNode[] {
+  const kids = childrenOf(wf, id);
+  return kids.concat(kids.filter((k) => k.kind === "function").flatMap((k) => descendants(wf, k.id)));
+}
+
+// ---- 設定の値（無ければ既定） ----
+
+export function value(node: WorkflowNode, f: FieldSpec): ConfigValue | undefined {
+  const v = node.config[f.key];
+  switch (f.kind.type) {
+    case "number":
+      return typeof v === "number" ? v : f.kind.default;
+    case "bool":
+      return typeof v === "boolean" ? v : f.kind.default;
+    case "select":
+      return typeof v === "string" ? v : f.kind.default;
+    case "choices":
+      return Array.isArray(v) ? v : f.kind.default;
+    case "text":
+      return typeof v === "string" ? v : f.kind.default;
+    case "rules":
+      return Array.isArray(v) ? v : [];
+  }
+}
+
+const num = (node: WorkflowNode, spec: KindSpec, key: string) => value(node, spec.fields.find((f) => f.key === key)!) as number;
+export const str = (node: WorkflowNode, spec: KindSpec, key: string) => value(node, spec.fields.find((f) => f.key === key)!) as string;
+const list = (node: WorkflowNode, spec: KindSpec, key: string) => value(node, spec.fields.find((f) => f.key === key)!) as string[];
+
+function optionLabel(spec: KindSpec, key: string, v: string): string {
+  const f = spec.fields.find((x) => x.key === key)!;
+  const options = f.kind.type === "select" || f.kind.type === "choices" ? f.kind.options : [];
+  return options.find(([o]) => o === v)?.[1] ?? v;
+}
+
+/** 画面に出す名前。付けていなければ、出来事は選んだ出来事、それ以外は部品の名前 */
+export const nameOf = (n: WorkflowNode, spec: KindSpec) =>
+  n.title.trim() || (n.kind === "event" ? optionLabel(spec, "event", str(n, spec, "event")) : spec.label);
+
+// ---- 入口と出口 ----
+
+/** ファンクションの中に置いた入口か出口を、中の図で上にあるものから並べる（外から見た点の並びが、中の並びと同じになる） */
+const boundary = (wf: Workflow, n: WorkflowNode, specs: Specs, kind: NodeKind): Port[] =>
+  childrenOf(wf, n.id)
+    .filter((c) => c.kind === kind)
+    .sort((a, b) => a.y - b.y || a.x - b.x)
+    .map((c) => ({ id: c.id, label: nameOf(c, specs.get(c.kind)!) }));
+
+/** ノードの出口。ファンクションの出口は、中に置いた「出口」 */
+export const outPorts = (wf: Workflow, n: WorkflowNode, specs: Specs): Port[] => (n.kind === "function" ? boundary(wf, n, specs, "fn_output") : specs.get(n.kind)!.ports);
+
+/** ノードの入口。ファンクションの入口は、中に置いた「入口」 */
+export const inPorts = (wf: Workflow, n: WorkflowNode, specs: Specs): Port[] => (n.kind === "function" ? boundary(wf, n, specs, "fn_input") : specs.get(n.kind)!.inputs);
+
+// ---- 平らに展開する ----
+
+const MAX_DEPTH = 300;
+
+/** 自分と、自分が入っているファンクションが全部有効か */
+function alive(wf: Workflow, n: WorkflowNode): boolean {
+  let at: WorkflowNode | undefined = n;
+  for (let i = 0; at && i <= wf.nodes.length; i++) {
+    if (!at.enabled) return false;
+    if (!parentOf(at)) return true;
+    at = find(wf, parentOf(at));
+  }
+  return false;
+}
+
+/** 入口 (to, toPort) につないだ線が最後に届く、働く部品の入口。ファンクションの入口・出口は通り抜ける。輪なら投げる */
+export function targets(wf: Workflow, to: string, toPort: string, depth = 0): { id: string; port: string }[] {
+  if (depth > MAX_DEPTH) throw new Error("ファンクションの入口と出口だけで線が輪になっています");
+  const n = find(wf, to);
+  if (!n) return [];
+  let through: WorkflowEdge[] = [];
+  if (n.kind === "function") {
+    const inp = childrenOf(wf, n.id).find((c) => c.kind === "fn_input" && c.id === toPort);
+    if (inp && alive(wf, inp)) through = wf.edges.filter((e) => e.from === inp.id);
+  } else if (n.kind === "fn_output") {
+    if (alive(wf, n)) through = wf.edges.filter((e) => e.from === parentOf(n) && e.port === n.id);
+  } else if (n.kind !== "fn_input") {
+    return [{ id: to, port: toPort }];
+  }
+  return through.flatMap((e) => targets(wf, e.to, e.toPort, depth + 1));
+}
+
+/** 出口 (from, port) から出る線の元になる、働く部品の出口。ファンクションの入口・出口はさかのぼる */
+export function sources(wf: Workflow, from: string, port: string, depth = 0): { id: string; port: string }[] {
+  if (depth > MAX_DEPTH) return [];
+  const n = find(wf, from);
+  if (!n) return [];
+  let through: WorkflowEdge[] = [];
+  if (n.kind === "function") through = wf.edges.filter((e) => e.to === port && find(wf, port)?.kind === "fn_output");
+  else if (n.kind === "fn_input") through = wf.edges.filter((e) => e.to === parentOf(n) && e.toPort === n.id);
+  else if (n.kind !== "fn_output") return [{ id: from, port }];
+  return through.flatMap((e) => sources(wf, e.from, e.port, depth + 1));
+}
+
+/** 階層を平らに展開した図: 働く部品と、それをつなぐ線だけ（エンジンがたどる図） */
+export function flatten(wf: Workflow): Workflow {
+  const edges: WorkflowEdge[] = [];
+  for (const e of wf.edges) {
+    const a = find(wf, e.from);
+    if (!a || isStructure(a.kind)) continue;
+    for (const t of targets(wf, e.to, e.toPort)) {
+      const edge = { from: e.from, port: e.port, to: t.id, toPort: t.port };
+      if (!edges.some((x) => sameEdge(x, edge))) edges.push(edge);
+    }
+  }
+  const nodes = wf.nodes.filter((n) => !isStructure(n.kind)).map((n) => ({ ...n, enabled: alive(wf, n) }));
+  return { nodes, edges };
+}
+
+// ---- 線を流れる項目（平らな図で見る） ----
+
+/** チケットを流す出来事（ほかの出来事は合図を流す）。workflow.rs の event_flow と同じ */
+const TASK_EVENTS = ["settled", "run_error", "review_done", "fix_done"];
+
+/** 働く部品の出口から出る項目の種類。入口に何も来ていない条件は null */
+function portFlow(specs: Specs, inflow: Map<string, Flow>, from: WorkflowNode, port: string): Flow | null {
+  const p = specs.get(from.kind)!.ports.find((x) => x.id === port);
+  if (!p) return null;
+  if (p.out.type === "fixed") return p.out.flow;
+  if (p.out.type === "same") return inflow.get(from.id) ?? null;
+  const ev = (from.config.event as string | undefined) ?? "settled";
+  return TASK_EVENTS.includes(ev) ? "tasks" : "tick";
+}
+
+/** 働く部品ごとに、入口に流れてくる項目の種類（線をきっかけから順にたどる） */
+export function inflows(flat: Workflow, specs: Specs): Map<string, Flow> {
+  const out = new Map<string, Flow>();
+  for (let pass = 0; pass <= flat.nodes.length; pass++) {
+    let changed = false;
+    for (const e of flat.edges) {
+      const a = find(flat, e.from);
+      if (!a || out.has(e.to) || e.toPort !== "in") continue;
+      const f = portFlow(specs, out, a, e.port);
+      if (f) {
+        out.set(e.to, f);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return out;
+}
+
+/** 階層の図の出口 (from, port) から出る線を流れる項目の種類。まだ何も流れてこないなら null */
+export function wireFlow(wf: Workflow, specs: Specs, flows: Map<string, Flow>, from: string, port: string): Flow | null {
+  for (const s of sources(wf, from, port)) {
+    const n = find(wf, s.id);
+    const f = n && portFlow(specs, flows, n, s.port);
+    if (f) return f;
+  }
+  return null;
+}
+
+/** 平らな図に輪があるか */
+function hasCycle(flat: Workflow): boolean {
+  const indeg = new Map(flat.nodes.map((n) => [n.id, 0]));
+  for (const e of flat.edges) indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
+  const ready = [...indeg].filter(([, d]) => d === 0).map(([id]) => id);
+  let done = 0;
+  while (ready.length) {
+    const id = ready.pop()!;
+    done++;
+    for (const e of flat.edges) {
+      if (e.from !== id) continue;
+      const d = indeg.get(e.to)! - 1;
+      indeg.set(e.to, d);
+      if (d === 0) ready.push(e.to);
+    }
+  }
+  return done < flat.nodes.length;
+}
+
+const FLOW_LABEL: Record<Flow, string> = { tick: "合図", tasks: "チケット", changes: "GitHub の変化" };
+export const flowLabel = (f: Flow) => FLOW_LABEL[f];
+
+/** つなげるか。つなげなければ理由（保存の時に workflow.rs の validate が同じことを確かめる） */
+export function linkProblem(wf: Workflow, specs: Specs, edge: WorkflowEdge): string | null {
+  const { from, port, to, toPort } = edge;
+  const a = find(wf, from);
+  const b = find(wf, to);
+  if (!a || !b || from === to) return "同じノードにはつなげません";
+  const nameA = nameOf(a, specs.get(a.kind)!);
+  const nameB = nameOf(b, specs.get(b.kind)!);
+  if (parentOf(a) !== parentOf(b)) return `${nameA}と${nameB}は別のファンクションの中にあります（入口・出口を通してつなぎます）`;
+  if (!outPorts(wf, a, specs).some((x) => x.id === port)) return "出口がありません";
+  if (b.kind === "fn_input") return `${nameB}はファンクションの入口なので、中からは線を受け取れません`;
+  if (specs.get(b.kind)!.input === "none") return `${nameB}はきっかけなので、線を受け取れません`;
+  if (!inPorts(wf, b, specs).some((x) => x.id === toPort)) return `${nameB}に入口「${toPort}」はありません`;
+  if (wf.edges.some((e) => sameEdge(e, edge))) return "すでにつながっています";
+  // 項目の種類と輪は、線の先にある働く部品で確かめる
+  const flows = inflows(flatten(wf), specs);
+  const f = wireFlow(wf, specs, flows, from, port);
+  let after: Workflow;
+  try {
+    after = flatten({ ...wf, edges: [...wf.edges, edge] });
+    for (const t of targets(wf, to, toPort)) {
+      const n = find(wf, t.id)!;
+      const s = specs.get(n.kind)!;
+      const name = nameOf(n, s);
+      const worker = n.kind === "agent" && str(n, s, "session") === "task";
+      if (f === "tick" && (s.input === "items" || worker)) return `${name}はチケットか GitHub の変化を受け取ります（${nameA}からは${FLOW_LABEL[f]}が流れます）`;
+      const now = flows.get(n.id);
+      if (f && now && (n.kind === "filter" || n.kind === "gate") && t.port === "in" && now !== f) return `${name}にはすでに${FLOW_LABEL[now]}が流れています。条件には同じ種類の項目だけをつなげます`;
+    }
+  } catch {
+    return "つなぐと線が輪になります";
+  }
+  return hasCycle(after) ? "つなぐと線が輪になります" : null;
+}
+
+/** どの線もこの出来事から（条件を通って）届くなら、その出来事。その出来事にだけある項目（エラー文・レビューの結論など）で分けられる */
+export function fromEvent(flat: Workflow, id: string): string | null {
+  const ins = flat.edges.filter((e) => e.to === id);
+  const events = ins.map((e) => {
+    const a = find(flat, e.from);
+    if (a?.kind === "event") return (a.config.event as string | undefined) ?? "settled";
+    return a?.kind === "filter" || a?.kind === "gate" ? fromEvent(flat, a.id) : null;
+  });
+  return events.length > 0 && events.every((ev) => ev !== null && ev === events[0]) ? events[0] : null;
+}
+
+// ---- カードに出す文 ----
+
+/** ルール1つを読める文にする（例: 前進がないまま再開させた回数 が 2回 より小さい） */
+export function ruleText(r: Rule, catalog: Catalog): string {
+  const f = catalog.fields.find((x) => x.key === r.field);
+  const op = catalog.ops.find(([o]) => o === r.op)?.[1] ?? r.op;
+  if (!f) return `${r.field} ${op}`;
+  switch (f.value.type) {
+    case "bool":
+      return `${f.label} ${op}`;
+    case "number":
+      return `${f.label} が ${r.value ?? 0}${f.value.unit} ${op}`;
+    case "text":
+      return `${f.label} が「${r.value ?? ""}」${op}`;
+    case "select": {
+      const options = f.value.options;
+      const picked = Array.isArray(r.value) ? r.value : [];
+      return `${f.label} が ${picked.map((v) => options.find(([o]) => o === v)?.[1] ?? v).join("・") || "（なし）"} ${op}`;
+    }
+  }
+}
+
+/** 後ろに渡す一言の書き出し */
+const noteLine = (node: WorkflowNode) => (typeof node.config.note === "string" ? node.config.note.trim().split("\n")[0] : "");
+
+/** ノードの設定を1行に縮める（カードに出す）。名前と同じになる時は後ろに渡す一言を出す */
+export function summarize(wf: Workflow, node: WorkflowNode, spec: KindSpec, catalog: Catalog): string {
+  switch (node.kind) {
+    case "function": {
+      // 中にきっかけがあれば、外から線が来なくても中から流れが始まる
+      const inside = descendants(wf, node.id).filter((n) => !isStructure(n.kind));
+      const triggers = inside.filter((n) => n.kind === "schedule" || n.kind === "event").length;
+      return `ノード ${inside.length}個${triggers ? ` · きっかけ ${triggers}つ` : ""}`;
+    }
+    case "fn_input":
+      return "外からここへ流れてくる";
+    case "fn_output":
+      return "ここから外へ流れる";
+    case "schedule": {
+      const every = `${num(node, spec, "every")}${optionLabel(spec, "unit", str(node, spec, "unit"))}ごと`;
+      return every === nameOf(node, spec) ? noteLine(node) : every;
+    }
+    case "event":
+      if (str(node, spec, "event") === "settled") return list(node, spec, "statuses").map((s) => optionLabel(spec, "statuses", s)).join("・");
+      return node.title.trim() ? optionLabel(spec, "event", str(node, spec, "event")) : noteLine(node);
+    case "find_tasks":
+      return list(node, spec, "statuses").map((s) => optionLabel(spec, "statuses", s)).join("・") || "状態を選んでいません";
+    case "github_changes": {
+      const flags = spec.fields.filter((f) => f.kind.type === "bool");
+      return `見る変化 ${flags.filter((f) => value(node, f)).length}/${flags.length}`;
+    }
+    case "filter": {
+      const rules = value(node, spec.fields.find((f) => f.key === "rules")!) as Rule[];
+      if (!rules.length) return "ルールなし（すべて満たす）";
+      return rules.map((r) => ruleText(r, catalog)).join(str(node, spec, "match") === "any" ? " または " : " かつ ");
+    }
+    case "agent": {
+      const first = str(node, spec, "prompt").trim().split("\n")[0];
+      if (str(node, spec, "session") === "task") return `チケットの会話で作業させる · ${first || "Belph の最初の指示"}`;
+      return `道具 ${list(node, spec, "tools").length}つ · ${first || "指示なし"}`;
+    }
+    case "task_action":
+      return optionLabel(spec, "op", str(node, spec, "op"));
+    case "counter":
+      return `${num(node, spec, "times")}回続いたら流す`;
+    case "stages":
+      // 段階の並びは設定が持つ。カードには図の側（AutomationView）が今の並びを出す
+      return "設定した段階の並びに沿って進める";
+    case "gate": {
+      const rules = value(node, spec.fields.find((f) => f.key === "rules")!) as Rule[];
+      const more = rules.map((r) => ruleText(r, catalog)).join(str(node, spec, "match") === "any" ? " または " : " かつ ");
+      return `空きがある · 使用率 ${num(node, spec, "rate_ceiling")}% 未満${more ? ` · ${more}` : ""}`;
+    }
+  }
+}

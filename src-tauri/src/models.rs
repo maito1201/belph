@@ -1,0 +1,858 @@
+//! フロントエンドと共有するデータ型。serde で camelCase の JSON になり、src/api/types.ts と1:1で対応する。
+
+use serde::{Deserialize, Serialize};
+
+/// チケット（タスク）の状態。ボードの列に対応する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    /// まだ着手していない（AI か人が拾うのを待っている）
+    Todo,
+    /// AI が実行中
+    Running,
+    /// 人間の判断・回答・承認・作業が必要
+    NeedsYou,
+    /// 外部要因で着手できない（blocker に理由）
+    Blocked,
+    /// 完了
+    Done,
+    /// やらないことにした
+    Dropped,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Todo => "todo",
+            TaskStatus::Running => "running",
+            TaskStatus::NeedsYou => "needs_you",
+            TaskStatus::Blocked => "blocked",
+            TaskStatus::Done => "done",
+            TaskStatus::Dropped => "dropped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "todo" => TaskStatus::Todo,
+            "running" => TaskStatus::Running,
+            "needs_you" => TaskStatus::NeedsYou,
+            "blocked" => TaskStatus::Blocked,
+            "done" => TaskStatus::Done,
+            "dropped" => TaskStatus::Dropped,
+            _ => return None,
+        })
+    }
+
+    /// 完了・取り下げ済みか
+    pub fn is_closed(self) -> bool {
+        matches!(self, TaskStatus::Done | TaskStatus::Dropped)
+    }
+}
+
+/// 誰がどうやってタスクを進めるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Executor {
+    /// Belph が claude -p をバックグラウンドで動かして進める
+    Background,
+    /// Claude Desktop のセッションで人と対話しながら進める
+    Desktop,
+    /// 人間が自分でやる
+    Human,
+}
+
+impl Executor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Executor::Background => "background",
+            Executor::Desktop => "desktop",
+            Executor::Human => "human",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "background" => Executor::Background,
+            "desktop" => Executor::Desktop,
+            "human" => Executor::Human,
+            _ => return None,
+        })
+    }
+}
+
+/// 段階（工程）の id。どんな段階をどの順に踏むかは、仕事ごとに決めてチケットが持つ（Task.plan）。設定（settings.phase_rules）は段階の型の置き場。
+/// 段階を踏まない仕事（調査・返信など）は持たない。状態（TaskStatus＝実行の様子）とは別の軸
+///
+/// id は利用者が決める文字列だが、チケットや履歴で気軽に持ち回れるよう Copy にしたいので、文字列を1度だけ確保して使い回す。
+/// 確保した文字列は解放しない。id は設定画面で人が決める数個〜数十個で、長さも MAX_PHASE_ID までなので、増える量は限られる
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DevPhase(&'static str);
+
+/// 段階の id の長さの上限
+const MAX_PHASE_ID: usize = 40;
+
+#[allow(non_upper_case_globals)]
+impl DevPhase {
+    // 初期の段階の id（既定の設定とテストで使う。利用者は消しても並べ替えてもよい）
+    pub const Requirements: DevPhase = DevPhase("requirements");
+    pub const Spec: DevPhase = DevPhase("spec");
+    pub const Design: DevPhase = DevPhase("design");
+    pub const Implementation: DevPhase = DevPhase("implementation");
+    pub const Qa: DevPhase = DevPhase("qa");
+    /// 別の確認役が PR を確かめる段階
+    pub const Review: DevPhase = DevPhase("review");
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    /// id として使える文字列か（英小文字・数字・- _）。none は「工程なし」を表す値として図の条件で使うので id にできない
+    pub fn is_valid_id(s: &str) -> bool {
+        !s.is_empty() && s.len() <= MAX_PHASE_ID && s != "none" && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    }
+
+    /// id として使える文字列なら段階の id にする。そのチケットの段階かどうかは見ない（phases.rs でチケットの plan と突き合わせる）
+    pub fn parse(s: &str) -> Option<Self> {
+        static IDS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+        if !Self::is_valid_id(s) {
+            return None;
+        }
+        let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = ids.get_or_insert_with(Default::default);
+        if let Some(known) = ids.get(s) {
+            return Some(DevPhase(known));
+        }
+        let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+        ids.insert(leaked);
+        Some(DevPhase(leaked))
+    }
+}
+
+impl Serialize for DevPhase {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DevPhase {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        DevPhase::parse(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("段階の ID は英小文字・数字と - _ で{MAX_PHASE_ID}字以内にしてください（none は使えません）: 「{s}」")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: i64,
+    /// チケットに書く短い題（目安20字）
+    pub title: String,
+    /// 依頼内容・背景・完了条件（markdown）
+    pub detail: String,
+    pub status: TaskStatus,
+    pub executor: Executor,
+    /// 今どうなっているかの一言（目安30字）
+    pub status_line: String,
+    /// 実行中の直近の動き（例: "gh pr view 123"）。実行していない時は空
+    pub activity: String,
+    /// 着手できない理由（status=blocked の時）
+    pub blocker: Option<String>,
+    /// 人に求めていること（status=needs_you の時）
+    pub needs: Option<String>,
+    /// 完了時の成果の要約
+    pub result: Option<String>,
+    /// どこから来たか: "chat" | "github" | "slack" | "notion" | "routine" | 任意
+    pub source: String,
+    /// 出どころの URL。収集時の重複判定キー
+    pub source_url: Option<String>,
+    /// 作業ディレクトリ
+    pub cwd: Option<String>,
+    /// このタスクの Claude セッション ID
+    pub session_id: Option<String>,
+    /// 0=低 1=普通 2=高
+    pub priority: i64,
+    /// 期限（YYYY-MM-DD）
+    pub due: Option<String>,
+    pub cost_usd: f64,
+    /// RFC3339
+    pub created_at: String,
+    pub updated_at: String,
+    /// 並び順（小さいほど上）。ボードの並び・秘書が見る一覧・自動運転が次に選ぶ順は全部これ。
+    /// 人がドラッグか秘書への依頼で決める。priority は新しいタスクを差し込む位置にだけ使う
+    pub rank: f64,
+    /// 今いる段階（plan の中の id）。段階を踏まない仕事・段階が未決定の仕事は None
+    pub phase: Option<DevPhase>,
+    /// この仕事が踏む段階の並び。仕事ごとに決め、段階の決まり（名前・作業フロー・注意点・受け入れ要件・誰が確かめるか）を写して持つ
+    /// （設定の型を後で変えても、進行中の仕事は変わらない）。None はまだ決めていない、空は段階を踏まないと決めた
+    pub plan: Option<Vec<PhaseRule>>,
+}
+
+impl Task {
+    /// 踏む段階の並び（未決定・段階を踏まない仕事は空）
+    pub fn stages(&self) -> &[PhaseRule] {
+        self.plan.as_deref().unwrap_or(&[])
+    }
+}
+
+/// タスク作成の入力
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTask {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    /// 省略時 todo
+    pub status: Option<TaskStatus>,
+    /// 省略時 background
+    pub executor: Option<Executor>,
+    #[serde(default)]
+    pub status_line: String,
+    pub blocker: Option<String>,
+    pub needs: Option<String>,
+    /// 省略時 "chat"
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+    pub cwd: Option<String>,
+    /// 省略時 1
+    pub priority: Option<i64>,
+    pub due: Option<String>,
+    /// 始める段階（plan の中の id）
+    pub phase: Option<DevPhase>,
+    /// 踏む段階の並び（None は未決定）
+    pub plan: Option<Vec<PhaseRule>>,
+}
+
+/// タスク更新の入力。None は変更しない。
+/// 文字列の Option フィールド（blocker / needs / result / sourceUrl / cwd / sessionId / due）は
+/// Some("") を渡すと NULL に戻す。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPatch {
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub status: Option<TaskStatus>,
+    pub executor: Option<Executor>,
+    pub status_line: Option<String>,
+    pub activity: Option<String>,
+    pub blocker: Option<String>,
+    pub needs: Option<String>,
+    pub result: Option<String>,
+    pub source_url: Option<String>,
+    pub cwd: Option<String>,
+    pub session_id: Option<String>,
+    pub priority: Option<i64>,
+    pub due: Option<String>,
+    /// Some(None) で今の段階を外す
+    pub phase: Option<Option<DevPhase>>,
+    /// 踏む段階の並びを置き換える（phases::set_plan が確かめてから渡す）
+    pub plan: Option<Vec<PhaseRule>>,
+}
+
+/// タスクの履歴1行（チケットの裏面に出す）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEvent {
+    pub id: i64,
+    pub task_id: i64,
+    pub at: String,
+    /// "created" | "status" | "progress" | "phase" | "tool" | "approval" | "result" | "error" | "note"
+    /// | "push"（推進役が再開させた）| "handoff"（推進役が人に回した）| "retry"（一時的なエラーのやり直し）| "unblock"（見張りが解除した）
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Allowed,
+    Denied,
+    /// アプリ再起動などで待ち手がいなくなった
+    Expired,
+}
+
+impl ApprovalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Allowed => "allowed",
+            ApprovalStatus::Denied => "denied",
+            ApprovalStatus::Expired => "expired",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => ApprovalStatus::Pending,
+            "allowed" => ApprovalStatus::Allowed,
+            "denied" => ApprovalStatus::Denied,
+            "expired" => ApprovalStatus::Expired,
+            _ => return None,
+        })
+    }
+}
+
+/// Claude Code の設定で許可されていない操作の承認依頼
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approval {
+    /// uuid
+    pub id: String,
+    /// どのタスクの実行中か（秘書・収集の場合は None）
+    pub task_id: Option<i64>,
+    /// "secretary" | "collector" | "worker"
+    pub requester: String,
+    pub tool_name: String,
+    pub input: serde_json::Value,
+    /// 人が一目で判断できる日本語の要約（例: "Bash: git push origin main"）
+    pub summary: String,
+    pub status: ApprovalStatus,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+    /// 秘書が裏でやったことの1行（例: "📌 #3 を作成"）
+    Activity,
+}
+
+impl ChatRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Activity => "activity",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "user" => ChatRole::User,
+            "assistant" => ChatRole::Assistant,
+            "activity" => ChatRole::Activity,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: i64,
+    pub role: ChatRole,
+    pub text: String,
+    pub at: String,
+}
+
+/// `claude agents --json` の1行。Claude Desktop・ターミナル・Belph の全セッション
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeSession {
+    pub session_id: String,
+    pub pid: i64,
+    pub cwd: String,
+    /// "interactive" | "background" など
+    pub kind: String,
+    pub name: Option<String>,
+    /// "busy" | "idle" など
+    pub status: String,
+    /// epoch ms
+    pub started_at: i64,
+    /// Belph のタスクに紐づく場合そのID
+    pub task_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    /// 初回インタビューが終わったか
+    pub onboarding_done: bool,
+    /// インタビューで把握した業務の全体像（markdown）。タスク収集の指示書になる
+    pub work_profile: String,
+    /// 作業ディレクトリが決まらないタスクの既定
+    pub default_cwd: Option<String>,
+    /// ON の時、Automaton Engine（automaton.rs）が AI を起こす: AI 担当の todo の自動着手と、ハートビートが変化を見つけた時・
+    /// 1時間 AI が起きなかった時の収集役
+    pub autopilot: bool,
+    /// 同時に走らせるバックグラウンド実行の上限
+    pub max_parallel: i64,
+    /// 秘書のモデル（None はユーザーの Claude Code 既定）
+    pub secretary_model: Option<String>,
+    /// 実行・収集のモデル（None はユーザーの Claude Code 既定）
+    pub worker_model: Option<String>,
+    /// 秘書の会話セッション（--resume 用）
+    pub secretary_session_id: Option<String>,
+    /// ON の時、実行役（background・Desktop。検品の確認役は除く）を pstack の poteto-mode で進めさせる
+    #[serde(default)]
+    pub pstack: bool,
+    /// ON の時、AI に任せる仕事（executor=desktop・PR の修正）を Claude Desktop の会話で進める。
+    /// OFF の時はすべて background（claude -p）で進める。利用者が明示的に Desktop で開く操作は ON/OFF に関わらず使える
+    #[serde(default)]
+    pub desktop_sessions: bool,
+    /// 段階を設定できるようにする前の、PR レビューのチェックリスト。古い保存を読むためだけに残す。
+    /// 読んだ時に確認役の段階の受け入れ要件へ移し（phases::normalize）、書き出さない（1度保存すると消える）
+    #[serde(default, skip_serializing)]
+    pub pr_checklist: Option<Vec<ChecklistItem>>,
+    /// 段階の型の置き場（phases.rs）。仕事ごとの段階の並び（Task.plan）を決める時に、ここから写して使う部品。並びではない。
+    /// 型ごとに名前・作業フロー・注意点・受け入れ要件・誰が確かめるかを持つ。画面で編集する
+    #[serde(default = "crate::phases::default_rules")]
+    pub phase_rules: Vec<PhaseRule>,
+    /// 自走時のプロンプトの上書き。空の項目は既定（prompts::default_auto_prompts）を使う
+    #[serde(default)]
+    pub auto_prompts: AutoPrompts,
+}
+
+/// 実行役のプロンプトの上書き。設定画面で編集する（AI エージェントのプロンプトはオートメーションの図のノードに持つ）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AutoPrompts {
+    /// 実行役（background・Desktop）に共通の自走の方針
+    pub autonomy: String,
+}
+
+/// 段階の受け入れ要件を誰が確かめるか
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verifier {
+    /// 作業した実行役が自分で確かめて、report の acceptance で根拠を出す
+    #[default]
+    Worker,
+    /// 作った会話とは別の、新しい会話の確認役が PR を確かめる（gate.rs）
+    Reviewer,
+}
+
+/// 1段階の決まり。実行役への指示になり、受け入れ要件を全て満たすまで次の段階へ進めない。
+/// 設定にあるものは段階の型、チケットの plan にあるものはその仕事の段階
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseRule {
+    pub phase: DevPhase,
+    /// 画面と指示に出す名前
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub verifier: Verifier,
+    /// 作業フローの基本（markdown）
+    #[serde(default)]
+    pub workflow: String,
+    /// 注意点（markdown）
+    #[serde(default)]
+    pub cautions: String,
+    /// 受け入れ要件。工程を終える時に実行役が項目ごとに確かめて根拠を出す
+    #[serde(default)]
+    pub acceptance: Vec<ChecklistItem>,
+}
+
+/// 検品のチェックリストの1項目
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChecklistItem {
+    /// 確認役が結果を返す時のキー（英数字と - _）
+    pub id: String,
+    /// 何を担保するか（1行）
+    pub title: String,
+    /// どう確かめるか・何を証跡に書くか。確認役への指示になる
+    pub how: String,
+    /// 対象のリポジトリ名（owner/name か name）。空なら全リポジトリ
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 1項目の確認結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    /// 満たす（根拠あり）
+    Ok,
+    /// 満たさない。修正役が直せる
+    Ng,
+    /// 人が確かめる必要がある（本番データなど、修正役にも確認役にもできない）
+    Human,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResult {
+    pub id: String,
+    pub title: String,
+    pub status: CheckStatus,
+    /// 何をどう確かめたか（見たリポジトリ・ファイル・検索語・実行したコマンド）
+    pub checked: String,
+    /// 結果と根拠
+    pub evidence: String,
+    /// ng の時、どのファイルの何をどう直すか
+    #[serde(default)]
+    pub fix: String,
+}
+
+/// 受け入れ要件の1項目の、チケットごとの最新の結果（画面で段階ごとに ✓ ✗ を出す）。
+/// 実行役が report で出したもの（store の task_checks）と、確認役が PR に出したもの（pr_checks の最新）を同じ形で渡す
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheck {
+    pub task_id: i64,
+    pub phase: DevPhase,
+    /// 項目の id（段階の中で一意）
+    pub id: String,
+    pub title: String,
+    pub status: CheckStatus,
+    pub checked: String,
+    pub evidence: String,
+    pub fix: String,
+    /// 結果が出た時刻（RFC3339）
+    pub at: String,
+    /// 確認役が確かめた PR の head。実行役が出した結果は None
+    pub head: Option<String>,
+    /// 確認役の結果が今の確認のものでない（新しい push・確認し直しの途中）。実行役が出した結果は常に false
+    pub stale: bool,
+}
+
+/// PR のレビューのチケットと、その PR を作った開発のチケット
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrLink {
+    pub task_id: i64,
+    pub gate_task_id: i64,
+}
+
+/// PR のレビューの今の様子（画面が文を読み解かずに head と回数を出せるように）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateInfo {
+    /// レビューのチケット
+    pub task_id: i64,
+    pub pr_url: String,
+    /// 最後に確認を始めた head
+    pub head: Option<String>,
+    /// 要修正で直しに回した回数
+    pub rounds: i64,
+    pub fix_task_id: Option<i64>,
+    /// 最新の確認の要約
+    pub summary: Option<String>,
+}
+
+/// 受け入れ要件の結果の一覧（画面の get_checks）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChecksView {
+    pub checks: Vec<TaskCheck>,
+    pub links: Vec<PrLink>,
+    pub gates: Vec<GateInfo>,
+}
+
+/// 確認役が提出した、ある head に対するチェックリストの結果
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrCheck {
+    pub id: i64,
+    pub task_id: i64,
+    pub pr_url: String,
+    pub head: String,
+    pub summary: String,
+    pub items: Vec<CheckResult>,
+    pub created_at: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            onboarding_done: false,
+            work_profile: String::new(),
+            default_cwd: None,
+            autopilot: true,
+            max_parallel: 3,
+            secretary_model: None,
+            worker_model: None,
+            secretary_session_id: None,
+            pstack: false,
+            desktop_sessions: false,
+            pr_checklist: None,
+            phase_rules: crate::phases::default_rules(),
+            auto_prompts: AutoPrompts::default(),
+        }
+    }
+}
+
+/// 設定更新の入力。None は変更しない。Option<String> の項目は Some("") で NULL に戻す。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub onboarding_done: Option<bool>,
+    pub work_profile: Option<String>,
+    pub default_cwd: Option<String>,
+    pub autopilot: Option<bool>,
+    pub max_parallel: Option<i64>,
+    pub secretary_model: Option<String>,
+    pub worker_model: Option<String>,
+    pub secretary_session_id: Option<String>,
+    pub pstack: Option<bool>,
+    pub desktop_sessions: Option<bool>,
+    pub phase_rules: Option<Vec<PhaseRule>>,
+    pub auto_prompts: Option<AutoPrompts>,
+}
+
+/// PR のマージ前確認の状態（gate.rs）
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrGate {
+    pub pr_url: String,
+    /// 確認のチケット
+    pub task_id: i64,
+    /// 最後に確認を始めた head の SHA
+    pub checked_sha: Option<String>,
+    /// 修正を頼んだチケット
+    pub fix_task_id: Option<i64>,
+    /// 要修正で直しに回した回数（マージ可で 0 に戻す）
+    pub rounds: i64,
+    /// この id 以下のチェックリストの結果は前の確認のもの。同じ head で確認し直した時に前の結果を使わない
+    pub check_after: i64,
+    /// 今の確認の結論を、出来事「PR のレビューが終わった」で図に流した
+    pub judged: bool,
+    /// 今の修正が終わったことを、出来事「PR の修正が終わった」で図に流した
+    pub fix_seen: bool,
+}
+
+/// 秘書・収集の実行状態（ミニ表示の吹き出しに使う）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineState {
+    /// 秘書が応答を生成中
+    pub secretary_busy: bool,
+    /// 動いている AI エージェント（オートメーションのノードの id → 名前）
+    pub agents: std::collections::BTreeMap<String, String>,
+    /// Claude の5時間枠の使用率 0.0-1.0（不明なら None）
+    pub rate_limit_utilization: Option<f64>,
+    /// 直近のエンジンのエラー（claude が見つからない等）。無ければ None
+    pub last_error: Option<String>,
+    /// Automaton Engine が最後に GitHub を見た時刻（RFC3339）
+    pub last_beat_at: Option<String>,
+    /// Automaton Engine が最後に AI エージェントを起こした時刻（RFC3339）
+    pub last_wake_at: Option<String>,
+    /// その理由（「収集役: PR o/r#1 の CI: SUCCESS → FAILURE」など）
+    pub last_wake_reason: Option<String>,
+    /// 直近7日の推進の記録（推進力を測る）
+    pub drive: DriveStats,
+    /// オートメーションのノードが最後に働いた時刻（ノードの id ごと。起動してから）
+    pub nodes: std::collections::BTreeMap<String, String>,
+}
+
+/// 直近7日の推進の記録。人が手を入れた回数が減り、AI が自分で進めた回数が増えるほど推進力が高い
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveStats {
+    /// 推進役が止まったチケットを AI で再開させた回数
+    pub pushed: i64,
+    /// 推進役が人にしかできないと判断して人に回した回数（推進の上限に達した分を含む）
+    pub handed_off: i64,
+    /// 一時的なエラーを AI を使わずにやり直した回数
+    pub retried: i64,
+    /// 見張っていた PR・Issue が条件を満たして、トークンを使わずに再開した回数
+    pub unblocked: i64,
+    /// 人がチケットに返事・指示をした回数
+    pub human_replies: i64,
+}
+
+/// ブロックのチケットが待っている PR・Issue と、待っている状態。ハートビートがトークンを使わずに見張る
+/// 実行役の順番待ち（store の task_drive）
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedWork {
+    pub task_id: i64,
+    /// 動かすと決めた AI エージェントのノードの id。推進役の push_task なら "push"
+    pub worker: String,
+    /// 実行役に渡す指示（空なら Belph の既定の指示）
+    pub instructions: String,
+    /// これより前には動かさない（一時的なエラーのやり直し）
+    pub not_before: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Watch {
+    /// https://github.com/<owner>/<name>/(pull|issues)/<n>
+    pub url: String,
+    pub until: WatchUntil,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchUntil {
+    /// PR がマージされた
+    Merged,
+    /// PR がマージかクローズされた・Issue がクローズされた
+    Closed,
+    /// PR の最新コミットの CI が通った
+    ChecksPassed,
+}
+
+impl WatchUntil {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WatchUntil::Merged => "merged",
+            WatchUntil::Closed => "closed",
+            WatchUntil::ChecksPassed => "checks_passed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "merged" => Some(WatchUntil::Merged),
+            "closed" => Some(WatchUntil::Closed),
+            "checks_passed" => Some(WatchUntil::ChecksPassed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchUntil::Merged => "マージ",
+            WatchUntil::Closed => "クローズ",
+            WatchUntil::ChecksPassed => "CI 成功",
+        }
+    }
+}
+
+/// 見張っている PR・Issue の今の様子（ハートビートが gh で見たもの）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedState {
+    /// PR: OPEN / MERGED / CLOSED、Issue: OPEN / CLOSED。見つからなければ NOT_FOUND
+    pub state: String,
+    /// PR の最新コミットの statusCheckRollup（Issue は ""）
+    pub checks: String,
+}
+
+impl WatchedState {
+    /// 待っている状態になったか
+    pub fn satisfies(&self, until: WatchUntil) -> bool {
+        match until {
+            WatchUntil::Merged => self.state == "MERGED",
+            WatchUntil::Closed => matches!(self.state.as_str(), "MERGED" | "CLOSED"),
+            WatchUntil::ChecksPassed => self.checks == "SUCCESS" || self.state == "MERGED",
+        }
+    }
+}
+
+/// Automaton Engine の保存する状態（automaton.rs）。再起動しても同じ変化で二度起こさない・定期の間隔を守る
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomatonState {
+    pub last_beat_at: Option<String>,
+    pub last_wake_at: Option<String>,
+    pub last_wake_reason: Option<String>,
+    /// GitHub の変化のノードが前回見た様子（ノードの id ごと）。次はこれと比べる
+    #[serde(default)]
+    pub baselines: std::collections::BTreeMap<String, Observation>,
+    /// 定期のノードが最後に動いた時刻（ノードの id ごと。再起動しても間隔を守る）
+    #[serde(default)]
+    pub fired: std::collections::BTreeMap<String, String>,
+    /// AI エージェントが最後に動いた時刻（ノードの id ごと。プロンプトの {{last_run}}）
+    #[serde(default)]
+    pub agent_runs: std::collections::BTreeMap<String, String>,
+    /// 数える部品が数えた回数（ノードの id ごと）
+    #[serde(default)]
+    pub counters: std::collections::BTreeMap<String, u32>,
+    /// GitHub の変化のノードが最後に見た、見張っている PR・Issue の様子（URL ごと）。チケットで待つと決めたことが起きたかに使う
+    #[serde(default)]
+    pub watched: std::collections::BTreeMap<String, WatchedState>,
+}
+
+/// ハートビートが1回の gh で見た GitHub の様子。キーはすべて URL
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Observation {
+    /// 自分が出した open PR
+    pub prs: std::collections::BTreeMap<String, PrStatus>,
+    /// 自分にアサインされた open Issue（先頭100件）
+    pub assigned: std::collections::BTreeMap<String, IssueRef>,
+    /// 自分にアサインされた open Issue の数
+    pub assigned_count: i64,
+    /// 未完了のチケットが出どころ（source_url）として持つ Issue
+    pub held: std::collections::BTreeMap<String, IssueStatus>,
+    /// ブロックのチケットが待つ PR・Issue の今の様子。比べる様子（baseline）には入れない
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub watched: std::collections::BTreeMap<String, WatchedState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrStatus {
+    pub title: String,
+    pub number: i64,
+    /// owner/name
+    pub repo: String,
+    /// リポジトリ名
+    pub name: String,
+    pub head_sha: String,
+    /// APPROVED / CHANGES_REQUESTED / REVIEW_REQUIRED / ""（GitHub の reviewDecision）
+    pub review: String,
+    /// SUCCESS / FAILURE / ERROR / PENDING / EXPECTED / ""（最新コミットの statusCheckRollup）
+    pub checks: String,
+    /// MERGEABLE / CONFLICTING / UNKNOWN
+    pub mergeable: String,
+    /// 自分以外が書いた最新のコメント・レビューの時刻（RFC3339。無ければ ""）
+    pub others_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueRef {
+    /// owner/name#n
+    pub label: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueStatus {
+    /// owner/name#n
+    pub label: String,
+    /// その Issue を持つチケット
+    pub task_id: i64,
+    /// OPEN / CLOSED / NOT_FOUND（消えた）
+    pub state: String,
+    /// 自分以外が書いた最新のコメントの時刻（RFC3339。無ければ ""）
+    pub others_at: String,
+}
+
+/// 画面の初期表示に必要な全部
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    /// 未完了の全件 + 直近7日の完了・取り下げ
+    pub tasks: Vec<Task>,
+    pub approvals: Vec<Approval>,
+    /// 直近200件、古い順
+    pub chat: Vec<ChatMessage>,
+    pub sessions: Vec<ClaudeSession>,
+    pub settings: Settings,
+    pub engine: EngineState,
+    /// 自走時のプロンプトの既定（設定画面で上書きを編集・既定に戻す時に使う）
+    pub default_auto_prompts: AutoPrompts,
+    /// オートメーションの図（保存が無ければ既定の図）
+    pub workflow: crate::workflow::Workflow,
+    /// 既定の図（今の動き。「既定に戻す」で使う）
+    pub default_workflow: crate::workflow::Workflow,
+    /// ノードの種類ごとの決まり
+    pub workflow_catalog: crate::workflow::Catalog,
+}
+
+/// ミニ表示の吹き出しに一時的に出す節目の知らせ
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Toast {
+    /// "done" | "found" | "needs_you" | "blocked" | "error" | "info"
+    pub kind: String,
+    pub text: String,
+    pub task_id: Option<i64>,
+}

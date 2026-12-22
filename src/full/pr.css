@@ -1,0 +1,769 @@
+/* PR ビュー（PrView）と受け入れ要件の項目の編集（ChecklistItems）。prv- / prc- で始める */
+
+.prv {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  /* 幅はウィンドウではなく PR ビュー自身の幅で切り替える（チャット欄の有無で変わるため） */
+  container: prv / inline-size;
+}
+
+/* ---------- 工程ごとの本数 ---------- */
+
+/* 狭いときは折り返す。区切り線は影で描き、折り返しても空きマスに線が出ないようにする */
+.prv-flow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.prv-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  box-shadow:
+    -1px 0 0 var(--line),
+    0 -1px 0 var(--line);
+}
+
+.prv-stage-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fg-faint);
+}
+
+.prv-stage-head svg {
+  flex: none;
+}
+
+.prv-stage-label {
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.prv-stage-count {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--fg);
+}
+
+.prv-stage.is-empty .prv-stage-count {
+  color: var(--fg-ghost);
+}
+
+.prv-stage-needsYou:not(.is-empty) .prv-stage-head svg {
+  color: var(--st-needs);
+}
+
+.prv-stage-mergeable:not(.is-empty) .prv-stage-head svg {
+  color: var(--st-done);
+}
+
+/* ---------- ツールバーと案内 ---------- */
+
+.prv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.prv-toolbar-note {
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+
+.prv-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-panel);
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.prv-notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-faint);
+}
+
+.prv-empty {
+  margin: 0;
+  padding: 16px 12px;
+  color: var(--fg-faint);
+  font-size: 12px;
+}
+
+/* ---------- 一覧と内訳 ---------- */
+
+.prv-body {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 12px;
+  align-items: start;
+}
+
+/* 狭いときは一覧の下に内訳を置く（横に並べると内訳が数文字幅に潰れる） */
+@container prv (max-width: 760px) {
+  .prv-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .prv-detail {
+    position: static;
+    max-height: none;
+  }
+}
+
+.prv-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+/* 行は2段で固定: 1段目 = 工程・PR・修正回数、2段目 = PR タイトル（左）と項目の印（右） */
+.prv-row {
+  position: relative;
+  border-top: 1px solid var(--line);
+  transition: background 0.12s var(--ease);
+}
+
+.prv-row:first-child {
+  border-top: none;
+}
+
+.prv-row:hover {
+  background: var(--bg-hover);
+}
+
+.prv-row.is-selected {
+  background: var(--bg-active);
+}
+
+.prv-row.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--fg);
+}
+
+.prv-row-main {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: none;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.prv-row-main:focus-visible {
+  outline-offset: -2px;
+}
+
+.prv-row-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  min-width: 0;
+}
+
+.prv-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.prv-stage-pill svg {
+  flex: none;
+}
+
+.prv-tone-needsYou {
+  color: var(--st-needs);
+}
+
+.prv-tone-mergeable {
+  color: var(--st-done);
+}
+
+.prv-tone-fixing {
+  color: var(--st-running);
+}
+
+.prv-tone-shipped {
+  color: var(--fg-faint);
+}
+
+.prv-row-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.prv-row-line .pill {
+  flex: none;
+}
+
+.prv-row-title {
+  min-height: 18px;
+  padding-right: var(--marks-w, 0px);
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 項目ごとの結果の印 */
+.prv-marks {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  display: flex;
+  gap: 3px;
+}
+
+.prv-marks.is-stale {
+  opacity: 0.4;
+}
+
+.prv-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease);
+}
+
+.prv-mark:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+}
+
+.prv-mark-ok {
+  color: var(--st-done);
+}
+
+.prv-mark-ng {
+  color: var(--st-blocked);
+  background: color-mix(in srgb, var(--st-blocked) 10%, transparent);
+}
+
+.prv-mark-human {
+  color: var(--st-needs);
+  background: color-mix(in srgb, var(--st-needs) 10%, transparent);
+}
+
+.prv-mark-pending {
+  color: var(--fg-faint);
+}
+
+/* ---------- 内訳 ---------- */
+
+.prv-detail {
+  container-type: inline-size;
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 160px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-panel);
+}
+
+.prv-detail-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.prv-detail-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.prv-detail-title strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.prv-detail-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.prv-detail-pr-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.prv-detail-counts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 0;
+}
+
+/* 項目の集計: 色はドットだけ */
+.prv-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.prv-count-ok .dot {
+  color: var(--st-done);
+}
+
+.prv-count-ng .dot {
+  color: var(--st-blocked);
+}
+
+.prv-count-human .dot {
+  color: var(--st-needs);
+}
+
+.prv-count-pending .dot {
+  color: var(--fg-faint);
+}
+
+.prv-sha {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--fg-faint);
+}
+
+.prv-stale {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--st-running);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--st-running) 8%, transparent);
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.prv-summary {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.prv-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0 0 8px;
+  list-style: none;
+}
+
+/* 項目は枠で囲まず、行の区切り線と左の状態色だけで分ける（入れ子の枠を作らない） */
+.prv-item {
+  padding: 12px 16px;
+  border: none;
+  border-top: 1px solid var(--line);
+  border-left: 2px solid transparent;
+  background: transparent;
+  scroll-margin: 12px;
+  transition: border-color 0.15s var(--ease);
+}
+
+.prv-item-ok {
+  border-left-color: color-mix(in srgb, var(--st-done) 60%, transparent);
+}
+
+.prv-item-ng {
+  border-left-color: var(--st-blocked);
+}
+
+.prv-item-human {
+  border-left-color: var(--st-needs);
+}
+
+.prv-item.is-focused {
+  border-top-color: var(--line-focus);
+  border-right-color: var(--line-focus);
+  border-bottom-color: var(--line-focus);
+}
+
+.prv-item-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.prv-item-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+}
+
+.prv-item dl {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 8px 0 0;
+}
+
+/* 内訳が狭いときは見出しを上に置く */
+@container (max-width: 420px) {
+  .prv-item dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .prv-item dd + dt {
+    margin-top: 6px;
+  }
+}
+
+.prv-item dt {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--fg-faint);
+}
+
+.prv-item dd {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.prv-item dd.prv-fix {
+  color: var(--fg);
+}
+
+.prv-item dd.prv-how {
+  color: var(--fg-faint);
+}
+
+/* ---------- レビュー項目の編集 ---------- */
+
+.prc {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-panel);
+}
+
+.prc-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.prc-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.prc-note {
+  margin: 4px 0 0;
+  max-width: 72ch;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.prc-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+.prc-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.prc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.prc-item:first-child {
+  border-top: none;
+}
+
+.prc-item.is-off {
+  opacity: 0.55;
+}
+
+.prc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prc-index {
+  flex: none;
+  width: 20px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+  text-align: right;
+}
+
+.prc-input {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg-input);
+  color: var(--fg);
+  font-size: 13px;
+  transition: border-color 0.12s var(--ease);
+}
+
+.prc-input::placeholder {
+  color: var(--fg-ghost);
+}
+
+.prc-input:focus {
+  outline: none;
+  border-color: var(--line-focus);
+}
+
+.prc-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+
+textarea.prc-how {
+  height: auto;
+  padding: 6px 8px;
+  margin-left: 28px;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.prc-enabled {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+
+.prc-enabled input {
+  margin: 0;
+  accent-color: var(--fg);
+}
+
+.prc-order {
+  display: inline-flex;
+  flex: none;
+}
+
+.prc-order .icon-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.prc-order .icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.prc-order .icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.prc-meta {
+  display: flex;
+  gap: 12px;
+  margin-left: 28px;
+}
+
+.prc-meta label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+}
+
+.prc-meta .prc-input {
+  height: 24px;
+  font-size: 12px;
+}
+
+.prc-meta .prc-input.mono {
+  width: 160px;
+  font-size: 11.5px;
+}
+
+.prc-repos {
+  flex: 1;
+}
+
+.prc-repos .prc-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.prc-add {
+  align-self: flex-start;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prv-row,
+  .prv-mark,
+  .prv-item,
+  .prc-input {
+    transition: none;
+  }
+}
+
+/* 工程の設定（PhaseRulesEditor）。phr- で始める */
+.phr-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 12px 0;
+}
+
+.phr-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.phr-tab[aria-selected="true"] {
+  border-color: var(--line-focus);
+  color: var(--fg-strong);
+}
+
+.phr-tab-count {
+  color: var(--fg-faint);
+  font-weight: 500;
+}
+
+.phr-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.phr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.phr-field textarea {
+  resize: vertical;
+}
+
+.phr-sub {
+  margin: 8px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.phr-field textarea {
+  min-height: 64px;
+}

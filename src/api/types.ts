@@ -1,0 +1,393 @@
+// src-tauri/src/models.rs と1:1で対応する型。Rust 側を変えたらここも変える。
+
+export type TaskStatus = "todo" | "running" | "needs_you" | "blocked" | "done" | "dropped";
+export type Executor = "background" | "desktop" | "human";
+/** 開発の工程（上流から順）。開発でないタスクは持たない */
+/** 開発の段階の id。並びと名前は設定（Settings.phaseRules）が持つ */
+export type DevPhase = string;
+
+export interface Task {
+  id: number;
+  /** チケットに書く短い題（目安20字） */
+  title: string;
+  /** 依頼内容・背景・完了条件（markdown） */
+  detail: string;
+  status: TaskStatus;
+  executor: Executor;
+  /** 今どうなっているかの一言（目安30字） */
+  statusLine: string;
+  /** 実行中の直近の動き。実行していない時は空 */
+  activity: string;
+  /** 着手できない理由（blocked の時） */
+  blocker: string | null;
+  /** 人に求めていること（needs_you の時） */
+  needs: string | null;
+  /** 完了時の成果の要約 */
+  result: string | null;
+  /** "chat" | "github" | "slack" | "notion" | "routine" | 任意 */
+  source: string;
+  sourceUrl: string | null;
+  cwd: string | null;
+  sessionId: string | null;
+  /** 0=低 1=普通 2=高 */
+  priority: number;
+  /** YYYY-MM-DD */
+  due: string | null;
+  costUsd: number;
+  createdAt: string;
+  updatedAt: string;
+  /** 並び順（小さいほど上）。ボードの並び・AI が着手する順。priority は新しいチケットの差し込み位置にだけ効く */
+  rank: number;
+  /** 今いる段階（plan の中の id）。実行役が段階を終えるたびに自分で次へ進める。段階を踏まない仕事は null */
+  phase: DevPhase | null;
+  /** この仕事が踏む段階の並び（仕事ごとに決める。段階の定義ごとチケットが持つ）。null はまだ決まっていない、[] は段階を踏まない仕事 */
+  plan: PhaseRule[] | null;
+}
+
+export interface TaskEvent {
+  id: number;
+  taskId: number;
+  at: string;
+  /** "created" | "status" | "progress" | "phase" | "tool" | "approval" | "result" | "error" | "note"
+   * | "push"（推進役が再開させた）| "handoff"（推進役が人に回した）| "retry"（一時的なエラーのやり直し）| "unblock"（見張りが解除した）| "drive"（推進役が見た） */
+  kind: string;
+  text: string;
+}
+
+export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
+
+export interface Approval {
+  id: string;
+  taskId: number | null;
+  /** "secretary" | "collector" | "worker" */
+  requester: string;
+  toolName: string;
+  input: unknown;
+  /** 一目で判断できる日本語の要約 */
+  summary: string;
+  status: ApprovalStatus;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export type ChatRole = "user" | "assistant" | "activity";
+
+export interface ChatMessage {
+  id: number;
+  role: ChatRole;
+  text: string;
+  at: string;
+}
+
+export interface ClaudeSession {
+  sessionId: string;
+  pid: number;
+  cwd: string;
+  /** "interactive" | "background" など */
+  kind: string;
+  name: string | null;
+  /** "busy" | "idle" など */
+  status: string;
+  /** epoch ms */
+  startedAt: number;
+  taskId: number | null;
+}
+
+export interface Settings {
+  onboardingDone: boolean;
+  workProfile: string;
+  defaultCwd: string | null;
+  autopilot: boolean;
+  maxParallel: number;
+  secretaryModel: string | null;
+  workerModel: string | null;
+  secretarySessionId: string | null;
+  /** 実行役（検品の確認役は除く）を pstack の poteto-mode で進めさせる */
+  pstack: boolean;
+  /** AI に任せる仕事（desktop 担当・PR の修正）を Claude Desktop の会話で進める。オフならすべてバックグラウンド */
+  desktopSessions: boolean;
+  /** 開発の段階（上流から順）。並びがそのまま仕事の進む順になる */
+  phaseRules: PhaseRule[];
+  /** 自走時のプロンプトの上書き。空の項目は既定（Snapshot.defaultAutoPrompts）を使う */
+  autoPrompts: AutoPrompts;
+}
+
+/** 自走時（Automaton Engine が起こす収集役と、実行役）のプロンプト */
+/** 実行役のプロンプトの上書き（AI エージェントのプロンプトはオートメーションの図のノードに持つ） */
+export interface AutoPrompts {
+  /** 実行役（background・Desktop）に共通の自走の方針 */
+  autonomy: string;
+}
+
+/** 開発の1工程の決まり。実行役への指示になり、受け入れ要件を全て満たすまで次の工程へ進めない */
+export interface PhaseRule {
+  phase: DevPhase;
+  /** 画面に出す名前 */
+  label: string;
+  /** 受け入れ要件を誰が確かめるか。worker: 作業した実行役が根拠を出す / reviewer: 別の会話のレビュアーが PR を確かめる */
+  verifier: Verifier;
+  /** 作業フローの基本 */
+  workflow: string;
+  /** 注意点 */
+  cautions: string;
+  /** 受け入れ要件。工程を終える時に実行役が項目ごとに確かめて根拠を出す */
+  acceptance: ChecklistItem[];
+}
+
+/** 検品のチェックリストの1項目 */
+export interface ChecklistItem {
+  /** 確認役が結果を返す時のキー（英数字と - _） */
+  id: string;
+  /** 何を担保するか */
+  title: string;
+  /** どう確かめるか・何を証跡に書くか（確認役への指示） */
+  how: string;
+  /** 対象のリポジトリ（owner/name か name）。空なら全リポジトリ */
+  repos: string[];
+  enabled: boolean;
+}
+
+export type CheckStatus = "ok" | "ng" | "human";
+export type Verifier = "worker" | "reviewer";
+
+/** チケット・段階・項目ごとの、受け入れ要件の最新の結果 */
+export interface TaskCheck {
+  taskId: number;
+  phase: DevPhase;
+  id: string;
+  title: string;
+  status: CheckStatus;
+  checked: string;
+  evidence: string;
+  fix: string;
+  at: string;
+  /** レビューの結果なら、確かめた head */
+  head: string | null;
+  /** 前の push に対する結果（今の head は確かめ直している最中） */
+  stale: boolean;
+}
+
+/** PR を作った開発のチケットと、その PR のレビューのチケット */
+export interface PrLink {
+  taskId: number;
+  gateTaskId: number;
+}
+
+/** PR のレビューの今の様子 */
+export interface GateInfo {
+  taskId: number;
+  prUrl: string;
+  head: string | null;
+  /** 差し戻して直しに回した回数 */
+  rounds: number;
+  fixTaskId: number | null;
+  summary: string | null;
+}
+
+export interface ChecksView {
+  checks: TaskCheck[];
+  links: PrLink[];
+  gates: GateInfo[];
+}
+
+export interface CheckResult {
+  id: string;
+  title: string;
+  status: CheckStatus;
+  /** 何をどう確かめたか */
+  checked: string;
+  /** 結果と根拠 */
+  evidence: string;
+  /** ng の時に直すこと */
+  fix: string;
+}
+
+/** 確認役が head ごとに出したチェックリストの結果 */
+export interface PrCheck {
+  id: number;
+  taskId: number;
+  prUrl: string;
+  head: string;
+  summary: string;
+  items: CheckResult[];
+  createdAt: string;
+  /** 結果を書いた PR コメント */
+}
+
+export type SettingsPatch = Partial<Omit<Settings, "secretarySessionId">>;
+
+export interface EngineState {
+  secretaryBusy: boolean;
+  /** 動いている AI エージェント（オートメーションのノードの id → 名前） */
+  agents: Record<string, string>;
+  /** Claude の5時間枠の使用率 0-1 */
+  rateLimitUtilization: number | null;
+  lastError: string | null;
+  /** Automaton Engine が最後に GitHub を見た時刻 */
+  lastBeatAt: string | null;
+  /** Automaton Engine が最後に AI エージェントを起こした時刻 */
+  lastWakeAt: string | null;
+  /** その理由（「収集役: PR の CI が落ちた」など） */
+  lastWakeReason: string | null;
+  /** 直近7日の推進の記録 */
+  drive: DriveStats;
+  /** オートメーションのノードが最後に働いた時刻（ノードの id ごと。起動してから） */
+  nodes: Record<string, string>;
+}
+
+// ---- オートメーションの図（src-tauri/src/workflow.rs と一致させる） ----
+
+export type NodeKind =
+  | "schedule"
+  | "event"
+  | "find_tasks"
+  | "github_changes"
+  | "filter"
+  | "counter"
+  /** 遂行の条件: 満たすまでチケットを順番待ちにする */
+  | "gate"
+  /** 開発の段階: 流れてきたチケットを、設定した段階の並びに沿って進める */
+  | "stages"
+  | "agent"
+  | "task_action"
+  /** 階層: 中にノードの図を持つ。中の入口・出口が、このノードの入口・出口になる */
+  | "function"
+  | "fn_input"
+  | "fn_output";
+export type NodeCategory = "trigger" | "data" | "condition" | "ai" | "action" | "structure";
+/** 線を流れる項目の種類 */
+export type Flow = "tick" | "tasks" | "changes";
+/** 入口で受け取れるもの */
+export type Input = "none" | "any" | "items";
+/** 出口から出る項目の種類: 決まっている / 入口と同じ（条件）/ 出来事の種類で決まる */
+export type Out = { type: "fixed"; flow: Flow } | { type: "same" } | { type: "by_event" };
+
+export type Options = [string, string][];
+
+export type FieldKind =
+  | { type: "number"; min: number; max: number; default: number; unit: string }
+  | { type: "bool"; default: boolean }
+  | { type: "select"; options: Options; default: string }
+  | { type: "choices"; options: Options; default: string[] }
+  | { type: "text"; default: string; multiline: boolean }
+  | { type: "rules" };
+
+export interface FieldSpec {
+  key: string;
+  label: string;
+  kind: FieldKind;
+  /** key の値が values のどれかの時だけ出す */
+  when?: { key: string; values: string[] };
+  note?: string;
+}
+
+export interface KindSpec {
+  kind: NodeKind;
+  category: NodeCategory;
+  label: string;
+  summary: string;
+  input: Input;
+  /** 入口の並び（きっかけは空。数える部品は「数える」「0に戻す」の2つ） */
+  inputs: { id: string; label: string }[];
+  ports: { id: string; label: string; out: Out }[];
+  fields: FieldSpec[];
+}
+
+export type ValueType =
+  | { type: "number"; unit: string }
+  | { type: "bool" }
+  | { type: "text" }
+  | { type: "select"; options: Options };
+
+/** 条件で選べる項目。flow が null なら、どの項目でも使える全体の値 */
+export interface ItemField {
+  key: string;
+  label: string;
+  flow: Flow | null;
+  value: ValueType;
+  /** この出来事から来たチケットにだけある（エラー文・レビューの結論など） */
+  event?: string;
+}
+
+/** 条件のルール1つ */
+export interface Rule {
+  field: string;
+  op: string;
+  value?: number | string | string[] | null;
+}
+
+export interface Catalog {
+  kinds: KindSpec[];
+  fields: ItemField[];
+  /** 比べ方: [値, 表示, 使える型] */
+  ops: [string, string, ValueType["type"]][];
+}
+
+export type ConfigValue = number | boolean | string | string[] | Rule[];
+
+export interface WorkflowNode {
+  id: string;
+  kind: NodeKind;
+  /** 画面に出す名前（空なら種類の名前） */
+  title: string;
+  config: Record<string, ConfigValue>;
+  x: number;
+  y: number;
+  enabled: boolean;
+  /** このノードが入っているファンクションの id（最上位には無い） */
+  parent?: string;
+}
+
+export interface WorkflowEdge {
+  from: string;
+  port: string;
+  to: string;
+  /** つなぐ先の入口（ほとんどは in） */
+  toPort: string;
+}
+
+export interface Workflow {
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+}
+
+/** 直近7日の推進の記録。人が手を入れた回数が減り、AI が自分で進めた回数が増えるほど推進力が高い */
+export interface DriveStats {
+  /** 推進役が止まったチケットを AI で再開させた回数 */
+  pushed: number;
+  /** 推進役が人にしかできないと判断して人に回した回数 */
+  handedOff: number;
+  /** 一時的なエラーを AI を使わずにやり直した回数 */
+  retried: number;
+  /** 見張っていた PR・Issue が条件を満たして再開した回数 */
+  unblocked: number;
+  /** 人がチケットに返事・指示をした回数 */
+  humanReplies: number;
+}
+
+export interface Snapshot {
+  tasks: Task[];
+  approvals: Approval[];
+  chat: ChatMessage[];
+  sessions: ClaudeSession[];
+  settings: Settings;
+  engine: EngineState;
+  /** 自走時のプロンプトの既定 */
+  defaultAutoPrompts: AutoPrompts;
+  /** オートメーションの図（保存が無ければ既定の図） */
+  workflow: Workflow;
+  /** 既定の図（今の動き） */
+  defaultWorkflow: Workflow;
+  /** 部品の決まり・条件で選べる項目・比べ方 */
+  workflowCatalog: Catalog;
+}
+
+export type ToastKind = "done" | "found" | "needs_you" | "blocked" | "error" | "info";
+
+export interface Toast {
+  kind: ToastKind;
+  text: string;
+  taskId: number | null;
+}
+
+export type Mode = "mini" | "full";

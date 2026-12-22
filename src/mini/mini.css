@@ -1,0 +1,302 @@
+/* ミニ表示。ウィンドウは透明で、.mini-root の大きさに合わせて縮む（右下基準）。
+   padding は影のはみ出し分。 */
+
+.mini-root {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  /* ウィンドウ幅に引きずられず、中身の自然な大きさで測れるようにする */
+  width: max-content;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 24px 12px 12px 24px;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+/* 吹き出し（浮いたカード） */
+.mini-bubble {
+  position: relative;
+  width: fit-content;
+  min-width: 120px;
+  max-width: 300px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  color: var(--fg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-pop);
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: pointer;
+  transform-origin: 100% 100%;
+}
+
+.mini-bubble--enter {
+  animation: mini-enter 150ms var(--ease);
+}
+
+@keyframes mini-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.mini-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.mini-line--muted {
+  color: var(--fg-faint);
+  font-weight: 400;
+}
+
+.mini-text {
+  min-width: 0;
+}
+
+.mini-icon {
+  flex: none;
+  /* 1行目の文字の高さに揃える */
+  margin-top: 2px;
+}
+
+.mini-icon--done {
+  color: var(--st-done);
+}
+.mini-icon--info {
+  color: var(--st-info);
+}
+.mini-icon--needs {
+  color: var(--st-needs);
+}
+.mini-icon--blocked {
+  color: var(--st-blocked);
+}
+.mini-icon--muted {
+  color: var(--fg-muted);
+}
+
+.mini-id {
+  color: var(--fg-muted);
+}
+
+.mini-more {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+/* 件数 */
+.mini-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 6px 0 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.mini-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ホバー・フォーカスでだけ出る「ボードを開く」 */
+.mini-open {
+  position: absolute;
+  top: -22px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--fg-faint);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 120ms var(--ease),
+    color 120ms var(--ease);
+}
+
+.mini-open:hover {
+  color: var(--fg);
+}
+
+.mini-root:hover .mini-open,
+.mini-open:focus-visible {
+  opacity: 1;
+}
+
+/* 承認カード */
+.mini-approval__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-approval__head .mini-icon {
+  margin-top: 0;
+}
+
+.mini-approval__head .mini-more {
+  margin-left: auto;
+  padding-left: 8px;
+}
+
+.mini-approval__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.mini-approval__summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  margin: 8px 0 4px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg);
+  word-break: break-all;
+  background: var(--bg-input);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+}
+
+.mini-approval__target {
+  margin: 0;
+  font-size: 11px;
+  color: var(--fg-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-approval__detail {
+  margin-top: 4px;
+}
+
+.mini-approval__detail summary {
+  width: fit-content;
+  font-size: 11px;
+  color: var(--fg-faint);
+  cursor: pointer;
+}
+
+.mini-approval__detail summary:hover {
+  color: var(--fg-muted);
+}
+
+.mini-approval__detail pre {
+  margin: 4px 0 0;
+  max-height: 120px;
+  max-width: 276px;
+  overflow: auto;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg-input);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+}
+
+.mini-approval__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.mini-error {
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+/* ロゴマークと移動用の持ち手 */
+.mini-mascot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.mini-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  box-shadow: var(--shadow-pop);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease);
+}
+
+.mini-mark:hover {
+  border-color: var(--line-focus);
+}
+
+.mini-mark .sloth__status {
+  stroke: var(--bg-panel);
+}
+
+.mini-grip {
+  width: 24px;
+  height: 8px;
+  border-radius: 999px;
+  background: radial-gradient(circle, var(--fg-faint) 1px, transparent 1.4px) 2px 0 / 5px 8px repeat-x;
+  cursor: grab;
+  opacity: 0.4;
+  transition: opacity 120ms var(--ease);
+}
+
+.mini-root:hover .mini-grip {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mini-bubble--enter {
+    animation: none;
+  }
+  .mini-open,
+  .mini-grip,
+  .mini-mark {
+    transition: none;
+  }
+}

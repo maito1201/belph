@@ -1,0 +1,285 @@
+/* タスク詳細ドロワー。ボード領域の右から重ねて出す（チャットは隠さない） */
+
+.drawer-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  background: rgb(0 0 0 / 0.35);
+  animation: drawer-fade 0.15s var(--ease);
+}
+
+.drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: 440px;
+  max-width: 100%;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-pop);
+  animation: drawer-in 0.15s var(--ease);
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(16px);
+    opacity: 0;
+  }
+}
+
+@keyframes drawer-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ヘッダー */
+.drawer-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.drawer-id {
+  margin-left: 2px;
+  font-size: 11.5px;
+  color: var(--fg-faint);
+}
+
+.drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 16px 32px;
+}
+
+.drawer-title {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--fg-strong);
+  outline: none;
+}
+
+/* 状態ごとの要点 */
+.drawer-focus {
+  --focus-color: var(--line-strong);
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-left: 2px solid var(--focus-color);
+  border-radius: 0 var(--radius-s) var(--radius-s) 0;
+  background: color-mix(in srgb, var(--focus-color) 8%, transparent);
+}
+
+.drawer-focus-needs_you {
+  --focus-color: var(--st-needs);
+}
+.drawer-focus-blocked {
+  --focus-color: var(--st-blocked);
+}
+.drawer-focus-running {
+  --focus-color: var(--st-running);
+}
+.drawer-focus-done {
+  --focus-color: var(--st-done);
+}
+
+.drawer-focus-label {
+  margin-bottom: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--focus-color);
+}
+
+.drawer-focus-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+
+.drawer-focus-text.mono {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.drawer-line {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+/* 操作 */
+.drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 0;
+}
+
+/* プロパティ（ラベル / 値の2列） */
+.drawer-props {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  column-gap: 12px;
+  row-gap: 4px;
+  margin: 20px 0 0;
+  font-size: 12px;
+}
+
+.drawer-props dt {
+  padding: 4px 0;
+  color: var(--fg-faint);
+}
+
+.drawer-props dd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--fg);
+}
+
+.drawer-props dd > svg {
+  flex: none;
+  color: var(--fg-muted);
+}
+
+.drawer-props dd.mono {
+  display: block;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.drawer-src-link {
+  margin-left: 4px;
+  font-size: 12px;
+}
+
+/* セクション */
+.drawer-section {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.drawer-section h3 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+}
+
+.drawer-detail {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--fg-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.drawer-state {
+  font-size: 12px;
+}
+
+/* アクティビティ（新しい順） */
+.timeline {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ev {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+  padding: 5px 0;
+}
+
+.ev-icon {
+  margin-top: 2px;
+  color: var(--fg-faint);
+}
+
+.ev-text {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+.ev-time {
+  padding-top: 1px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  white-space: nowrap;
+}
+
+.ev-error .ev-icon,
+.ev-error .ev-text {
+  color: var(--st-blocked);
+}
+
+/* 工程の履歴は受け入れ要件の結果を1項目1行で持つ */
+.ev-phase .ev-text {
+  white-space: pre-line;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer,
+  .drawer-scrim {
+    animation: none;
+  }
+}
+
+/* 開発の工程（上流から順）。今の工程を強く、済んだ工程を普通に、先の工程を薄く */
+.phase-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.phase-steps li {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  color: var(--fg-ghost);
+  font-size: 11px;
+}
+
+.phase-steps li.is-past {
+  color: var(--fg-muted);
+}
+
+.phase-steps li.is-now {
+  border-color: var(--line-focus);
+  color: var(--fg-strong);
+  font-weight: 600;
+}

@@ -1,0 +1,2899 @@
+//! Automaton Engine: Belph が自分から AI を起こす唯一の場所。人が指示しなくても自走し、確かめるためだけにトークンを使わない。
+//!
+//! 何をきっかけに何をするかはオートメーションの図（workflow.rs）が決め、このファイルが図をたどって動かす。
+//! 部品は汎用: きっかけ（定期・出来事）→ データ（チケットを探す・GitHub の変化）→ 条件 → AI エージェント（プロンプトを実行）・チケットの操作。
+//! PR レビュー（レビュー・修正・やり直し）も図のとおりに動く。ここは gate.rs の操作を呼び、レビュー・修正の終わりを出来事として流すだけ。
+//! 図に関わらずここで守るもの:
+//! - スイッチ: チケット（PR のレビュー・修正を含む）と AI エージェントを動かすのは自動実行のスイッチ。OFF ならきっかけは動かない（チャットの依頼は除く）。
+//!   PR レビューだけを止めるのは、図の「PR レビューを回す」を無効にする
+//! - AI エージェントはノードごとに1つだけ動かす。動いている間に来た項目はためて、終わったら次の回にまとめて渡す
+//! - 実行役の同時実行数・実行中や完了のチケットを AI に渡さないこと
+//!
+//! 図に出さない仕組み: Claude Desktop の会話の追跡と判定（実行役の結果を読む）。
+//! ほかのモジュールは起こし方（orchestrator::start_task / run_agent、desktop の判定役）を持つだけで、時計を持たない
+
+use crate::desktop;
+use crate::gate::{self, OpenPr};
+use crate::models::{CheckStatus, 
+    Executor, IssueRef, IssueStatus, Observation, PrStatus, Task, TaskPatch, TaskStatus, Watch, WatchUntil,
+    WatchedState,
+};
+use crate::orchestrator::{self, clear_error, clip, set_error, start_task};
+use crate::phases;
+use crate::prompts;
+use crate::runner;
+use crate::sessions;
+use crate::state::{Core, SharedCore};
+use crate::store::now_rfc3339;
+use crate::workflow::{self, Flow, Node, NodeKind, Rule, Workflow};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+
+/// エンジンの時計。定期のノードは、この刻みで自分の間隔が来たかを見る
+const TICK: Duration = Duration::from_secs(10);
+const GH_TIMEOUT: Duration = Duration::from_secs(60);
+/// 1回の gh で見る、チケットが持つ Issue の上限（超えた分は次の機会に回さず log に出す）
+const MAX_HELD: usize = 50;
+/// 1回の gh で見る、ブロックのチケットが待つ PR・Issue の上限
+const MAX_WATCHED: usize = 50;
+
+/// 起動時に保存してある状態を画面に出し、見回りを始める
+pub fn spawn(core: SharedCore) {
+    match core.store.get_automaton() {
+        Ok(st) => core.update_engine(|e| {
+            e.last_beat_at = st.last_beat_at;
+            e.last_wake_at = st.last_wake_at;
+            e.last_wake_reason = st.last_wake_reason;
+        }),
+        Err(e) => log::warn!("Automaton Engine の状態を読めません: {e:#}"),
+    }
+    refresh_drive_stats(&core);
+    let c = core.clone();
+    tokio::spawn(async move {
+        let mut tick = interval(TICK);
+        let mut clock = Clock::default();
+        loop {
+            tick.tick().await;
+            run_tick(&c, &mut clock).await;
+        }
+    });
+    // 図に出さない仕組み: Claude のセッション一覧・Desktop の会話の追跡と判定。gh を待たずに回す
+    tokio::spawn(async move {
+        let mut tick = interval(TICK);
+        loop {
+            tick.tick().await;
+            if core.env.claude_path.is_none() {
+                continue;
+            }
+            match sessions::poll_once(&core).await {
+                Ok(()) => clear_error(&core, "Claude のセッション一覧"),
+                Err(e) => {
+                    set_error(&core, format!("Claude のセッション一覧を取得できません: {e:#}"));
+                    continue;
+                }
+            }
+            match desktop::scan(&core) {
+                Ok(idle) => {
+                    let grown: Vec<desktop::Idle> = idle.into_iter().filter(|i| core.desktop.would_judge(i.task.id, i.len)).collect();
+                    desktop::judge(&core, grown);
+                    clear_error(&core, "Claude Desktop の会話");
+                }
+                Err(e) => set_error(&core, format!("Claude Desktop の会話: {e:#}")),
+            }
+        }
+    });
+}
+
+/// 定期のノードが最後に動いた時刻。1分以上の間隔は保存して再起動しても守る（起動のたびに AI を起こさない）
+#[derive(Default)]
+struct Clock(std::collections::HashMap<String, tokio::time::Instant>);
+
+impl Clock {
+    /// 間隔が来たら、今を最後に動いた時刻にして true
+    fn due(&mut self, core: &Core, node: &Node) -> Result<bool> {
+        let every = node.every_sec();
+        if every >= 60.0 {
+            let now = chrono::Local::now().fixed_offset();
+            let last = core.store.get_automaton()?.fired.get(&node.id).cloned();
+            if !minutes_passed(last.as_deref(), now, (every / 60.0).round() as i64) {
+                return Ok(false);
+            }
+            core.store.update_automaton(|st| {
+                st.fired.insert(node.id.clone(), now.to_rfc3339());
+            })?;
+            return Ok(true);
+        }
+        let now = tokio::time::Instant::now();
+        let due = self.0.get(&node.id).is_none_or(|at| now.duration_since(*at).as_secs_f64() >= every);
+        if due {
+            self.0.insert(node.id.clone(), now);
+        }
+        Ok(due)
+    }
+}
+
+/// きっかけのノードの結果をステータスバーのエラーに出す（ノードの名前で出し、うまくいったら消す）
+fn report(core: &Core, name: &str, r: Result<()>) {
+    match r {
+        Ok(()) => clear_error(core, name),
+        Err(e) => set_error(core, format!("{name}: {e:#}")),
+    }
+}
+
+/// 10秒ごと: 間隔が来た定期のノードと、PR のレビュー・修正が終わった出来事を流し、AI エージェントにたまった項目を渡し、順番待ちのチケットを実行役に動かす
+async fn run_tick(core: &SharedCore, clock: &mut Clock) {
+    let (wf, sw) = match engine_workflow(core).and_then(|wf| Ok((wf, Sw::read(core)?))) {
+        Ok(v) => v,
+        Err(e) => return set_error(core, format!("オートメーションの図: {e:#}")),
+    };
+    if sw.agent {
+        for node in wf.nodes.iter().filter(|n| n.enabled && n.kind == NodeKind::Schedule) {
+            let r = match clock.due(core, node) {
+                Ok(true) => fire_tick(core, &wf, node).await,
+                Ok(false) => continue,
+                Err(e) => Err(e),
+            };
+            report(core, &node.name(), r);
+        }
+    }
+    if sw.agent {
+        report(core, "PR レビュー", pr_events(core, &wf, sw).await);
+    }
+    match flush_agents(core, &wf, sw, None).await {
+        Ok(_) => clear_error(core, "AI エージェント"),
+        Err(e) => set_error(core, format!("AI エージェント: {e:#}")),
+    }
+    // PR を出したチケットが後から分かったレビューを、そのチケットの段階にそろえる
+    if sw.agent {
+        report(core, "PR レビューの項目", known_prs(core).and_then(|known| known.map_or(Ok(()), |k| gate::reconcile_reviews(core, &k).map(drop))));
+    }
+    // 別の確認役の段階で待っているチケットのうち、レビューが通ったものを次の段階へ進める（順番待ちに入れるので、実行役を動かす前に）
+    report(core, "レビュー待ち", gate::advance_reviewed(core).map(drop));
+    // 判断を終えた AI エージェントが見たチケットを、その出口から流す（計画役が段階を決めたチケットは、ここから着手へ）
+    report(core, "AI エージェントの出口", agents_done(core, &wf, sw).await);
+    report(core, "実行役", flush_workers(core, &wf, sw).await.map(drop));
+}
+
+/// 新しい会話で判断させた AI エージェントが終わっていたら、渡してあったチケットを、今の中身で出口「判断を終えたチケット」から流す（1回だけ）。
+/// エージェントが何を決めたかはチケットの中身に出る（踏む段階が決まった・状態が変わった）ので、後ろの条件で分けられる
+pub(crate) async fn agents_done(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<()> {
+    let ended: Vec<String> = core.agent_given.lock().unwrap().keys().filter(|id| !core.runs.is_agent_running(id)).cloned().collect();
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let watched = core.store.get_automaton()?.watched;
+    let mut w = Walk::new(core, wf, sw);
+    let mut r = Ok(());
+    for id in ended {
+        let given = core.agent_given.lock().unwrap().remove(&id).unwrap_or_default();
+        let Some(node) = wf.nodes.iter().find(|n| n.id == id && n.enabled) else { continue };
+        let mut items = Vec::new();
+        for task in given {
+            if let Some(t) = core.store.get_task(task)? {
+                items.push(task_item(core, &t, "", &watched)?);
+            }
+        }
+        if let Err(e) = w.follow(node, "done", Batch { flow: Flow::Tasks, items }).await {
+            r = Err(e);
+            break;
+        }
+    }
+    w.finish();
+    r.map(drop)
+}
+
+fn interval(every: Duration) -> tokio::time::Interval {
+    let mut i = tokio::time::interval(every);
+    i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    i
+}
+
+
+// ---- PR レビュー ----
+
+/// PR レビューのチケット（レビュー・修正）
+pub(crate) fn is_review_task(t: &Task) -> bool {
+    t.source == gate::SOURCE_GATE || t.source == gate::SOURCE_FIX
+}
+
+/// GitHub の変化のノードが最後に見た自分の open PR（URL ごと）。まだ一度も見ていなければ None
+fn known_prs(core: &Core) -> Result<Option<BTreeMap<String, OpenPr>>> {
+    let st = core.store.get_automaton()?;
+    if st.baselines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(st.baselines.values().flat_map(open_prs).map(|p| (p.url.clone(), p)).collect()))
+}
+
+/// 修正のチケットが終わった・レビューのチケットが結論を出して終わったことを、出来事として図に流す（1回ずつ）。
+/// 修正を先に流す（修正の後のレビューのやり直しで、古い結論を流さない）。修正の流れで GitHub を見られなくても、レビューの結論は流す
+pub(crate) async fn pr_events(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<()> {
+    let fixes = gate::finished_fixes(core)?;
+    let r = fire_task_event(core, wf, sw, "fix_done", &fixes).await;
+    let open = known_prs(core)?.map(|m| m.into_iter().map(|(url, p)| (url, p.head_sha)).collect());
+    let reviews = gate::finished_reviews(core, open.as_ref())?;
+    fire_task_event(core, wf, sw, "review_done", &reviews).await?;
+    r
+}
+
+/// チケットの出来事を、出来事にだけある値を足して流す
+async fn fire_task_event(core: &SharedCore, wf: &Workflow, sw: Sw, event: &str, list: &[(i64, Map<String, Value>)]) -> Result<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    let watched = core.store.get_automaton()?.watched;
+    let mut w = Walk::new(core, wf, sw);
+    let mut r = Ok(());
+    for node in wf.events(event) {
+        let mut items = Vec::new();
+        for (id, extra) in list {
+            let Some(t) = core.store.get_task(*id)? else { continue };
+            let mut item = task_item(core, &t, &node.text("note"), &watched)?;
+            item.fields.extend(extra.clone());
+            items.push(item);
+        }
+        if let Err(e) = w.fire(node, Batch { flow: Flow::Tasks, items }).await {
+            r = Err(e);
+            break;
+        }
+    }
+    w.finish();
+    r
+}
+
+/// 前の時刻から minutes 分たったか。記録が無い・読めない時も true
+pub fn minutes_passed(last: Option<&str>, now: chrono::DateTime<chrono::FixedOffset>, minutes: i64) -> bool {
+    match last.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+        Some(at) => now - at >= chrono::Duration::minutes(minutes),
+        None => true,
+    }
+}
+
+/// CI の結果がまだ無い（実行中・登録前）
+fn checks_pending(s: &str) -> bool {
+    matches!(s, "PENDING" | "EXPECTED" | "")
+}
+
+/// マージ可否を GitHub が計算中
+fn mergeable_pending(s: &str) -> bool {
+    s == "UNKNOWN"
+}
+
+/// 比べる前に、結果待ちの値（CI の実行中・mergeable の計算中）を前回の結果で置き換える。
+/// 結果待ちに入った時に伝えず、元の結果に戻った時にも伝えない（自分の push・base の更新のたびに AI を起こさない）
+pub fn settle(before: &Observation, mut now: Observation) -> Observation {
+    for (url, a) in now.prs.iter_mut() {
+        let Some(b) = before.prs.get(url) else { continue };
+        if checks_pending(&a.checks) && !checks_pending(&b.checks) {
+            a.checks = b.checks.clone();
+        }
+        if mergeable_pending(&a.mergeable) && !mergeable_pending(&b.mergeable) {
+            a.mergeable = b.mergeable.clone();
+        }
+    }
+    now
+}
+
+/// ハートビートが比べる変化（AI に伝える1行ずつ）。after は settle 済みのもの。
+/// 自分の PR の push（head が変わった・PR を出した）は pr_new_head として伝える（既定の図はレビューにだけ回す）。
+/// 自分のしたことのうち draft の切り替え・自分のコメントは伝えない。
+/// 結果待ちからの変化は、失敗（CI の FAILURE / ERROR・コンフリクト）だけ伝える（新しい PR の CI が通っただけでは起こさない）
+#[cfg(test)]
+pub fn diff(before: &Observation, after: &Observation) -> Vec<String> {
+    diff_with(before, after, &DiffFilter::ALL).into_iter().map(|c| c.text).collect()
+}
+
+/// GitHub の変化1件
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    /// 変化の種類（workflow::CHANGE_KINDS）
+    pub kind: &'static str,
+    /// 変化した PR・Issue（割り当て数の増減のように1件に決まらない時は空）
+    pub url: String,
+    /// AI に伝える1行
+    pub text: String,
+}
+
+fn change(kind: &'static str, url: &str, text: String) -> Change {
+    Change { kind, url: url.to_string(), text }
+}
+
+/// ハートビートが変化として伝えるもの（ハートビートのノードの設定）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiffFilter {
+    pub pr_head: bool,
+    pub pr_review: bool,
+    pub pr_ci: bool,
+    pub pr_mergeable: bool,
+    pub pr_comments: bool,
+    pub pr_closed: bool,
+    pub assigned: bool,
+    pub issue_state: bool,
+    pub issue_comments: bool,
+}
+
+impl DiffFilter {
+    #[cfg(test)]
+    pub const ALL: DiffFilter = DiffFilter {
+        pr_head: true,
+        pr_review: true,
+        pr_ci: true,
+        pr_mergeable: true,
+        pr_comments: true,
+        pr_closed: true,
+        assigned: true,
+        issue_state: true,
+        issue_comments: true,
+    };
+
+    fn of(node: &Node) -> DiffFilter {
+        DiffFilter {
+            pr_head: node.flag("pr_head"),
+            pr_review: node.flag("pr_review"),
+            pr_ci: node.flag("pr_ci"),
+            pr_mergeable: node.flag("pr_mergeable"),
+            pr_comments: node.flag("pr_comments"),
+            pr_closed: node.flag("pr_closed"),
+            assigned: node.flag("assigned"),
+            issue_state: node.flag("issue_state"),
+            issue_comments: node.flag("issue_comments"),
+        }
+    }
+}
+
+/// 自分の PR に新しい push があった（PR を出した時を含む）
+fn new_head(url: &str, p: &PrStatus, opened: bool) -> Change {
+    let short = &p.head_sha[..p.head_sha.len().min(7)];
+    let what = if opened { "が出た" } else { "に新しい push" };
+    change("pr_new_head", url, format!("PR {}#{}「{}」 {what}（head {short}）", p.repo, p.number, p.title))
+}
+
+pub fn diff_with(before: &Observation, after: &Observation, f: &DiffFilter) -> Vec<Change> {
+    let mut out = Vec::new();
+    let or_none = |s: &str| if s.is_empty() { "なし".to_string() } else { s.to_string() };
+    for (url, a) in after.prs.iter().filter(|_| f.pr_head) {
+        match before.prs.get(url) {
+            None => out.push(new_head(url, a, true)),
+            Some(b) if b.head_sha != a.head_sha => out.push(new_head(url, a, false)),
+            Some(_) => {}
+        }
+    }
+    for (url, b) in &before.prs {
+        let label = format!("PR {}#{}「{}」", b.repo, b.number, b.title);
+        let Some(a) = after.prs.get(url) else {
+            if f.pr_closed {
+                out.push(change("pr_closed", url, format!("{label} がマージかクローズされた（{url}）")));
+            }
+            continue;
+        };
+        if f.pr_review && a.review != b.review {
+            let kind = match a.review.as_str() {
+                "CHANGES_REQUESTED" => "changes_requested",
+                "APPROVED" => "approved",
+                _ => "review_other",
+            };
+            out.push(change(kind, url, format!("{label} のレビュー: {} → {}", or_none(&b.review), or_none(&a.review))));
+        }
+        let ci_failed = matches!(a.checks.as_str(), "FAILURE" | "ERROR");
+        if f.pr_ci && a.checks != b.checks && !checks_pending(&a.checks) && (!checks_pending(&b.checks) || ci_failed) {
+            let kind = if ci_failed { "ci_failed" } else { "ci_passed" };
+            out.push(change(kind, url, format!("{label} の CI: {} → {}", or_none(&b.checks), or_none(&a.checks))));
+        }
+        let conflicted = a.mergeable == "CONFLICTING";
+        if f.pr_mergeable && a.mergeable != b.mergeable && !mergeable_pending(&a.mergeable) && (!mergeable_pending(&b.mergeable) || conflicted) {
+            let kind = if conflicted { "conflict" } else { "mergeable" };
+            out.push(change(kind, url, format!("{label} のマージ可否: {} → {}", or_none(&b.mergeable), or_none(&a.mergeable))));
+        }
+        if f.pr_comments && a.others_at > b.others_at {
+            out.push(change("pr_comment", url, format!("{label} に自分以外から新しいコメント・レビュー（{url}）")));
+        }
+    }
+    for (url, a) in after.assigned.iter().filter(|_| f.assigned) {
+        if !before.assigned.contains_key(url) {
+            out.push(change("assigned", url, format!("新しくアサインされた Issue {}「{}」（{url}）", a.label, a.title)));
+        }
+    }
+    for (url, b) in before.assigned.iter().filter(|_| f.assigned) {
+        if !after.assigned.contains_key(url) {
+            out.push(change("unassigned", url, format!("アサインが外れたかクローズされた Issue {}「{}」（{url}）", b.label, b.title)));
+        }
+    }
+    let listed_same = before.assigned.keys().eq(after.assigned.keys());
+    if f.assigned && listed_same && before.assigned_count != after.assigned_count {
+        out.push(change("assigned", "", format!("アサインされた open Issue の数: {} → {}", before.assigned_count, after.assigned_count)));
+    }
+    // チケットが持つ Issue は、前回も見ていたものだけ比べる（チケットができた・閉じたことは変化ではない）
+    for (url, a) in &after.held {
+        let Some(b) = before.held.get(url) else { continue };
+        let label = format!("チケット #{} の Issue {}", a.task_id, a.label);
+        if f.issue_state && a.state != b.state {
+            out.push(change("issue_state", url, format!("{label} が {} → {}（{url}）", b.state, a.state)));
+        }
+        if f.issue_comments && a.others_at > b.others_at {
+            out.push(change("issue_comment", url, format!("{label} に自分以外から新しいコメント（{url}）")));
+        }
+    }
+    out
+}
+
+/// 変化した PR・Issue を扱うチケット（未完了で、出どころか待つ先がその URL。PR レビューのチケットは除く）
+fn task_for(tasks: &[Task], watches: &[(i64, Watch)], url: &str) -> Option<i64> {
+    if url.is_empty() {
+        return None;
+    }
+    let open = |t: &&Task| !t.status.is_closed() && !is_review_task(t);
+    tasks
+        .iter()
+        .filter(open)
+        .find(|t| t.source_url.as_deref() == Some(url))
+        .or_else(|| tasks.iter().filter(open).find(|t| watches.iter().any(|(id, w)| *id == t.id && w.url == url)))
+        .map(|t| t.id)
+}
+
+pub(crate) fn open_prs(obs: &Observation) -> Vec<OpenPr> {
+    obs.prs
+        .iter()
+        .map(|(url, p)| OpenPr {
+            url: url.clone(),
+            title: p.title.clone(),
+            number: p.number,
+            repo: p.repo.clone(),
+            name: p.name.clone(),
+            head_sha: p.head_sha.clone(),
+        })
+        .collect()
+}
+
+/// チケットが持つ Issue（未完了のチケットの source_url が GitHub の Issue）
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldIssue {
+    pub url: String,
+    pub owner: String,
+    pub name: String,
+    pub number: i64,
+    pub task_id: i64,
+}
+
+/// owner・リポジトリ名に使える文字だけか（gh に渡す値を GitHub の名前の形に限る）
+fn is_repo_part(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// https://github.com/<owner>/<name>/issues/<n> を読む。それ以外の形は None
+pub fn parse_issue_url(url: &str) -> Option<(String, String, i64)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let (owner, name, kind, n) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let n = n.split(['#', '?']).next()?;
+    if kind != "issues" || !is_repo_part(owner) || !is_repo_part(name) || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // GraphQL の Int は32ビット。収まらない番号を渡すと問い合わせ全体が失敗する
+    let n: i32 = n.parse().ok()?;
+    (n > 0).then(|| (owner.to_string(), name.to_string(), i64::from(n)))
+}
+
+fn held_issues(open_tasks: &[Task]) -> Vec<HeldIssue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut held: Vec<HeldIssue> = open_tasks
+        .iter()
+        .filter(|t| !t.status.is_closed())
+        .filter_map(|t| {
+            let url = t.source_url.as_deref()?;
+            let (owner, name, number) = parse_issue_url(url)?;
+            let url = format!("https://github.com/{owner}/{name}/issues/{number}");
+            seen.insert(url.clone()).then_some(HeldIssue { url, owner, name, number, task_id: t.id })
+        })
+        .collect();
+    if held.len() > MAX_HELD {
+        log::warn!("ハートビート: チケットが持つ Issue {} 件のうち、先頭 {MAX_HELD} 件だけ見ます", held.len());
+        held.truncate(MAX_HELD);
+    }
+    held
+}
+
+/// 自分以外の最新の書き込みを見るのに使う、直近の件数
+const RECENT: usize = 20;
+
+const PR_FIELDS: &str = "url title number headRefOid reviewDecision mergeable \
+repository { name nameWithOwner } comments(last: 20) { nodes { createdAt author { login } } } \
+reviews(last: 20) { nodes { createdAt author { login } } } \
+commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+
+/// 1回の gh api graphql で全部見る問い合わせ。チケットが持つ Issue は変数（o{i}・n{i}・i{i}）、見張る PR・Issue は URL（w{i}）で渡す
+fn query(held: &[HeldIssue], watched: &[String]) -> String {
+    let mut vars: String = (0..held.len()).map(|i| format!(", $o{i}: String!, $n{i}: String!, $i{i}: Int!")).collect();
+    vars.extend((0..watched.len()).map(|i| format!(", $w{i}: URI!")));
+    let watches: String = (0..watched.len())
+        .map(|i| {
+            format!(
+                " w{i}: resource(url: $w{i}) {{ ... on PullRequest {{ state commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }} ... on Issue {{ state }} }}"
+            )
+        })
+        .collect();
+    let issues: String = (0..held.len())
+        .map(|i| {
+            format!(
+                " h{i}: repository(owner: $o{i}, name: $n{i}) {{ issue(number: $i{i}) {{ state comments(last: {RECENT}) {{ nodes {{ createdAt author {{ login }} }} }} }} }}"
+            )
+        })
+        .collect();
+    format!(
+        "query($prs: String!, $assigned: String!{vars}) {{ viewer {{ login }} \
+prs: search(query: $prs, type: ISSUE, first: 100) {{ nodes {{ ... on PullRequest {{ {PR_FIELDS} }} }} }} \
+assigned: search(query: $assigned, type: ISSUE, first: 100) {{ issueCount nodes {{ ... on Issue {{ url title number repository {{ nameWithOwner }} }} }} }}\
+{issues}{watches} }}"
+    )
+}
+
+/// gh に渡す引数（シェルを通さない）。文字列の変数は -f（@ で始まってもファイルとして読まない）、数は -F
+fn gh_args(held: &[HeldIssue], watched: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={}", query(held, watched))];
+    args.extend(["-f".into(), "prs=is:pr is:open author:@me archived:false".into()]);
+    args.extend(["-f".into(), "assigned=is:issue is:open assignee:@me archived:false".into()]);
+    for (i, h) in held.iter().enumerate() {
+        args.extend(["-f".into(), format!("o{i}={}", h.owner), "-f".into(), format!("n{i}={}", h.name)]);
+        args.extend(["-F".into(), format!("i{i}={}", h.number)]);
+    }
+    for (i, url) in watched.iter().enumerate() {
+        args.extend(["-f".into(), format!("w{i}={url}")]);
+    }
+    args
+}
+
+pub(crate) async fn fetch(core: &Core, held: &[HeldIssue], watched: &[String]) -> Result<Observation> {
+    let mut cmd = tokio::process::Command::new(core.env.program("gh"));
+    cmd.args(gh_args(held, watched))
+        .env("PATH", &core.env.path_var)
+        .current_dir(&core.env.home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::env::Quiet::quiet(&mut cmd);
+    let out = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| anyhow!("gh が {} 秒以内に終わりませんでした", GH_TIMEOUT.as_secs()))?
+        .context("gh を起動できません（GitHub CLI をインストールして gh auth login してください）")?;
+    // チケットが持つ Issue が消えていると gh は失敗で終わるが、出力には残りの結果がある
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() && !stdout.trim_start().starts_with('{') {
+        bail!("gh が失敗しました: {}", clip(String::from_utf8_lossy(&out.stderr).trim(), 200));
+    }
+    parse_observation(&stdout, held, watched)
+}
+
+/// gh api graphql の出力を読む。チケットが持つ Issue が見つからない（NOT_FOUND）のは NOT_FOUND として読み、ほかのエラーは失敗にする
+pub fn parse_observation(json: &str, held: &[HeldIssue], watched: &[String]) -> Result<Observation> {
+    let v: Value = serde_json::from_str(json).context("gh の出力を読めません")?;
+    // チケットが持つ Issue（h{i}）のエラーはその Issue だけ見ない（権限が無い org など。PR の様子まで見られなくしない）。
+    // 見つからない（NOT_FOUND）のは NOT_FOUND として残す。ほかのエラーは失敗にする
+    let mut unreadable = std::collections::HashSet::new();
+    for e in v.get("errors").and_then(Value::as_array).into_iter().flatten() {
+        let alias = e["path"][0].as_str().unwrap_or("");
+        let numbered = |p: char| alias.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        // 見張る PR・Issue のエラーはその1件だけ見ない（次のハートビートでまた見る）
+        if numbered('w') {
+            log::warn!("ハートビート: 見張る PR・Issue を見られません（{alias}）: {}", clip(&e.to_string(), 200));
+            unreadable.insert(alias.to_string());
+            continue;
+        }
+        let is_held = numbered('h');
+        if !is_held {
+            bail!("GitHub がエラーを返しました: {}", clip(&e.to_string(), 200));
+        }
+        if e.get("type").and_then(Value::as_str) != Some("NOT_FOUND") {
+            log::warn!("ハートビート: チケットの Issue を見られません（{alias}）: {}", clip(&e.to_string(), 200));
+            unreadable.insert(alias.to_string());
+        }
+    }
+    let data = v.get("data").filter(|d| d.is_object()).ok_or_else(|| anyhow!("gh の出力に data がありません"))?;
+    let text = |n: &Value, k: &str| n.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let me = data["viewer"]["login"].as_str().unwrap_or("");
+    // 自分以外が書いた最新の時刻（RFC3339 の UTC なので文字列で比べられる）
+    let others_at = |n: &Value, lists: &[&str]| -> String {
+        lists
+            .iter()
+            .flat_map(|k| n[*k]["nodes"].as_array().into_iter().flatten())
+            .filter(|c| c["author"]["login"].as_str().is_some_and(|l| l != me))
+            .filter_map(|c| c["createdAt"].as_str())
+            .max()
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut obs = Observation::default();
+    let prs = data["prs"]["nodes"].as_array().ok_or_else(|| anyhow!("gh の出力に PR の一覧がありません"))?;
+    for n in prs {
+        let (url, head_sha) = (text(n, "url"), text(n, "headRefOid"));
+        let Some(number) = n.get("number").and_then(Value::as_i64) else { continue };
+        if url.is_empty() || head_sha.is_empty() {
+            continue;
+        }
+        let checks = n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str().unwrap_or("").to_string();
+        obs.prs.insert(
+            url,
+            PrStatus {
+                title: text(n, "title"),
+                number,
+                repo: text(&n["repository"], "nameWithOwner"),
+                name: text(&n["repository"], "name"),
+                head_sha,
+                review: text(n, "reviewDecision"),
+                checks,
+                mergeable: text(n, "mergeable"),
+                others_at: others_at(n, &["comments", "reviews"]),
+            },
+        );
+    }
+    let assigned = &data["assigned"];
+    let nodes = assigned["nodes"].as_array().ok_or_else(|| anyhow!("gh の出力にアサインされた Issue の一覧がありません"))?;
+    for n in nodes {
+        let url = text(n, "url");
+        let Some(number) = n.get("number").and_then(Value::as_i64) else { continue };
+        if url.is_empty() {
+            continue;
+        }
+        let label = format!("{}#{number}", text(&n["repository"], "nameWithOwner"));
+        obs.assigned.insert(url, IssueRef { label, title: text(n, "title") });
+    }
+    obs.assigned_count = assigned["issueCount"].as_i64().unwrap_or(obs.assigned.len() as i64);
+    let held_map: BTreeMap<String, IssueStatus> = held
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !unreadable.contains(&format!("h{i}")))
+        .map(|(i, h)| {
+            let issue = &data[format!("h{i}").as_str()]["issue"];
+            let state = issue.get("state").and_then(Value::as_str).unwrap_or("NOT_FOUND").to_string();
+            let status = IssueStatus {
+                label: format!("{}/{}#{}", h.owner, h.name, h.number),
+                task_id: h.task_id,
+                state,
+                others_at: others_at(issue, &["comments"]),
+            };
+            (h.url.clone(), status)
+        })
+        .collect();
+    obs.held = held_map;
+    for (i, url) in watched.iter().enumerate() {
+        let alias = format!("w{i}");
+        if unreadable.contains(&alias) {
+            continue;
+        }
+        let node = &data[alias.as_str()];
+        let state = node.get("state").and_then(Value::as_str).unwrap_or("NOT_FOUND").to_string();
+        let checks = node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str().unwrap_or("").to_string();
+        obs.watched.insert(url.clone(), WatchedState { state, checks });
+    }
+    Ok(obs)
+}
+
+// ---- 推進 ----
+
+/// https://github.com/<owner>/<name>/(pull|issues)/<n> を、見張る URL の形に揃える。それ以外の形は None
+pub fn normalize_watch_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let (owner, name, kind, n) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let n = n.split(['#', '?']).next()?;
+    if !matches!(kind, "pull" | "issues") || !is_repo_part(owner) || !is_repo_part(name) || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i32 = n.parse().ok().filter(|n| *n > 0)?;
+    Some(format!("https://github.com/{owner}/{name}/{kind}/{n}"))
+}
+
+/// 見張る URL（重複なし・上限まで）
+fn watched_urls(watches: &[(i64, Watch)]) -> Vec<String> {
+    let mut urls: Vec<String> = watches.iter().map(|(_, w)| w.url.clone()).collect();
+    urls.sort();
+    urls.dedup();
+    if urls.len() > MAX_WATCHED {
+        log::warn!("ハートビート: 見張る PR・Issue {} 件のうち、先頭 {MAX_WATCHED} 件だけ見ます", urls.len());
+        urls.truncate(MAX_WATCHED);
+    }
+    urls
+}
+
+/// 5時間枠の使用率が ceiling（0-1）以上（枠を使い切って全部がエラーになるのを避ける）
+fn rate_limited(core: &Core, ceiling: f64) -> bool {
+    core.engine.lock().unwrap().rate_limit_utilization.is_some_and(|u| u >= ceiling)
+}
+
+// ---- オートメーションの図をたどる ----
+
+/// 保存した図（無ければ既定の図）。画面に出す・保存する、階層のままの図
+pub fn current_workflow(core: &Core) -> Result<Workflow> {
+    Ok(core.store.get_workflow()?.unwrap_or_else(workflow::default_workflow))
+}
+
+/// エンジンがたどる図: 保存した図のファンクションを平らに展開したもの（働く部品と、それをつなぐ線だけ）
+pub fn engine_workflow(core: &Core) -> Result<Workflow> {
+    current_workflow(core)?.flatten()
+}
+
+/// エンジンが図に関わらず守るスイッチ
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sw {
+    /// 自動実行（チケットと AI エージェント）
+    agent: bool,
+}
+
+impl Sw {
+    fn read(core: &Core) -> Result<Sw> {
+        let s = core.store.get_settings()?;
+        Ok(Sw { agent: s.autopilot && s.onboarding_done })
+    }
+}
+
+/// 線を流れる項目1つ
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// きっかけの一言（AI エージェントの {{notes}}、チケットなら渡した理由）
+    note: String,
+    /// チケットの項目ならチケットの id
+    task: Option<i64>,
+    /// 中身（条件で使う。チケットは task_fields、変化は text）
+    fields: Map<String, Value>,
+    /// チャットの依頼から来た（自動実行が OFF でも AI に渡す）
+    manual: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Batch {
+    flow: Flow,
+    items: Vec<Item>,
+}
+
+impl Batch {
+    fn tick(note: String, manual: bool) -> Batch {
+        Batch { flow: Flow::Tick, items: vec![Item { note, task: None, fields: Map::new(), manual }] }
+    }
+
+    fn note(&self) -> String {
+        self.items.iter().map(|i| i.note.as_str()).find(|n| !n.is_empty()).unwrap_or_default().to_string()
+    }
+}
+
+/// チケットの中身（条件で選べる項目。workflow::item_fields と対応）
+fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) -> Result<Map<String, Value>> {
+    let now = chrono::Local::now().fixed_offset();
+    let since = |kind: &str| core.store.count_events_since_progress(t.id, kind, "");
+    let watch = core.store.get_watch(t.id)?;
+    let met = watch.as_ref().is_some_and(|w| watched.get(&w.url).is_some_and(|s| s.satisfies(w.until)));
+    let idle = chrono::DateTime::parse_from_rfc3339(&t.updated_at).map(|at| (now - at).num_minutes()).unwrap_or(i64::MAX);
+    let queued = core.store.queued_work()?.iter().any(|w| w.task_id == t.id);
+    // 別の確認役の段階でレビューを待つチケットは、PR が閉じても「待っていたことが起きた」にしない（gate::advance_reviewed が次の段階へ進める）
+    let review_wait = t.status == TaskStatus::Blocked && t.blocker.as_deref().is_some_and(|b| b.starts_with(gate::REVIEW_WAIT_PREFIX));
+    let v = json!({
+        "status": t.status.as_str(),
+        "executor": t.executor.as_str(),
+        "phase": t.phase.map_or("none", |p| p.as_str()),
+        "title": t.title,
+        "running": core.runs.is_task_running(t.id),
+        "ai_waiting": t.status == TaskStatus::Todo && t.executor == Executor::Background,
+        "pr_review": is_review_task(t),
+        "paused": t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)),
+        "planned": t.plan.is_some(),
+        "watching": review_wait || (watch.is_some() && !met),
+        "watch_met": met && !review_wait,
+        "waiting_for": watch.as_ref().map_or(String::new(), |w| format!("{} が{}", w.url, w.until.label())),
+        "handed_off": since("handoff")? > 0,
+        "given_to_ai": since("drive")? > 0,
+        "pushes": since("push")?,
+        "retries": since("retry")?,
+        "idle_min": idle,
+        "queued": queued,
+    });
+    Ok(match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    })
+}
+
+fn task_item(core: &Core, t: &Task, note: &str, watched: &BTreeMap<String, WatchedState>) -> Result<Item> {
+    Ok(Item { note: note.to_string(), task: Some(t.id), fields: task_fields(core, t, watched)?, manual: false })
+}
+
+/// どの項目でも使える全体の値
+fn global_fields(core: &Core) -> Result<Map<String, Value>> {
+    let rate = core.engine.lock().unwrap().rate_limit_utilization.unwrap_or(0.0) * 100.0;
+    let free = (core.store.get_settings()?.max_parallel - core.runs.running_task_ids().len() as i64).max(0);
+    let mut m = Map::new();
+    m.insert("rate".into(), json!(rate));
+    m.insert("free_slots".into(), json!(free));
+    Ok(m)
+}
+
+/// ルール1つを満たすか。値が無い項目は満たさない（「でない」は満たす）
+pub(crate) fn rule_holds(r: &Rule, v: Option<&Value>) -> bool {
+    let num = |x: Option<&Value>| x.and_then(Value::as_f64);
+    let text = |x: Option<&Value>| x.and_then(Value::as_str).map(str::to_string);
+    let picked = || r.value.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    match r.op.as_str() {
+        "lt" | "le" | "gt" | "ge" | "eq" => match (num(v), r.value.as_f64()) {
+            (Some(a), Some(b)) => match r.op.as_str() {
+                "lt" => a < b,
+                "le" => a <= b,
+                "gt" => a > b,
+                "ge" => a >= b,
+                _ => a == b,
+            },
+            _ => false,
+        },
+        "is_true" => v.and_then(Value::as_bool) == Some(true),
+        "is_false" => v.and_then(Value::as_bool) != Some(true),
+        "contains" => text(v).zip(r.value.as_str()).is_some_and(|(a, b)| a.contains(b)),
+        "not_contains" => !text(v).zip(r.value.as_str()).is_some_and(|(a, b)| a.contains(b)),
+        "in" => text(v).is_some_and(|a| picked().contains(&a)),
+        "not_in" => !text(v).is_some_and(|a| picked().contains(&a)),
+        _ => false,
+    }
+}
+
+/// 条件のノードを項目1つに当てる
+fn filter_holds(node: &Node, item: &Item, globals: &Map<String, Value>) -> bool {
+    let rules = node.rules();
+    let holds = |r: &Rule| rule_holds(r, item.fields.get(&r.field).or_else(|| globals.get(&r.field)));
+    if node.select("match") == "any" {
+        rules.iter().any(holds)
+    } else {
+        rules.iter().all(holds)
+    }
+}
+
+type Step<'b> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'b>>;
+
+/// きっかけから線をたどる1回分。働いたノードは画面に出す（finish）
+struct Walk<'a> {
+    core: &'a SharedCore,
+    wf: &'a Workflow,
+    sw: Sw,
+    lit: Vec<String>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(core: &'a SharedCore, wf: &'a Workflow, sw: Sw) -> Self {
+        Walk { core, wf, sw, lit: Vec::new() }
+    }
+
+    /// きっかけのノードの出口から流す。後ろのどこかが働いたら true
+    async fn fire(&mut self, trigger: &Node, batch: Batch) -> Result<bool> {
+        let acted = self.follow(trigger, "out", batch).await?;
+        if acted {
+            self.lit.push(trigger.id.clone());
+        }
+        Ok(acted)
+    }
+
+    /// ノードの出口からつながる先へ、線の順に流す
+    fn follow<'b>(&'b mut self, from: &'b Node, port: &'b str, batch: Batch) -> Step<'b> {
+        Box::pin(async move {
+            if batch.items.is_empty() {
+                return Ok(false);
+            }
+            let wf = self.wf;
+            let mut acted = false;
+            for (next, to_port) in wf.next(&from.id, port).collect::<Vec<_>>() {
+                if self.step(next, to_port, batch.clone()).await? {
+                    self.lit.push(next.id.clone());
+                    acted = true;
+                }
+            }
+            Ok(acted)
+        })
+    }
+
+    /// ノードを入口 port から1つ動かす。働いたら true
+    fn step<'b>(&'b mut self, node: &'b Node, port: &'b str, batch: Batch) -> Step<'b> {
+        Box::pin(async move {
+            let core = self.core;
+            match node.kind {
+                NodeKind::Schedule | NodeKind::Event => bail!("{}はきっかけなので、線を受け取れません", node.name()),
+                // エンジンがたどるのは平らに展開した図（engine_workflow）。階層の部品は残っていない
+                NodeKind::Function | NodeKind::FnInput | NodeKind::FnOutput => bail!("{}は階層の部品なので、展開してからたどります", node.name()),
+                NodeKind::FindTasks => {
+                    let statuses: Vec<TaskStatus> = node.choices("statuses").iter().filter_map(|s| TaskStatus::parse(s)).collect();
+                    let watched = core.store.get_automaton()?.watched;
+                    let note = match node.text("note") {
+                        n if n.trim().is_empty() => batch.note(),
+                        n => n,
+                    };
+                    let mut items = Vec::new();
+                    for t in core.store.list_tasks(Some(&statuses), false)? {
+                        items.push(task_item(core, &t, &note, &watched)?);
+                    }
+                    self.follow(node, "out", Batch { flow: Flow::Tasks, items }).await
+                }
+                NodeKind::GithubChanges => {
+                    let held = held_issues(&core.store.list_tasks(None, false)?);
+                    let watched = watched_urls(&core.store.list_watches()?);
+                    let obs = fetch(core, &held, &watched).await.context("GitHub を見られませんでした")?;
+                    self.observed(node, &batch.note(), obs).await
+                }
+                NodeKind::Counter => {
+                    let times = node.num("times").max(1.0) as u32;
+                    let mut reached = false;
+                    core.store.update_automaton(|st| {
+                        let n = st.counters.entry(node.id.clone()).or_default();
+                        if port == "reset" {
+                            *n = 0;
+                            return;
+                        }
+                        *n += 1;
+                        if *n >= times {
+                            *n = 0;
+                            reached = true;
+                        }
+                    })?;
+                    if !reached {
+                        return Ok(port == "reset");
+                    }
+                    let note = match node.text("note") {
+                        n if n.trim().is_empty() => batch.note(),
+                        n => n,
+                    };
+                    self.follow(node, "reached", Batch::tick(note, batch.items.iter().any(|i| i.manual))).await?;
+                    Ok(true)
+                }
+                // 遂行の条件は、たどる時は素通しにする。待たせるのは順番待ちを動かす時（flush_workers）
+                NodeKind::Gate => self.follow(node, "out", batch).await,
+                // 開発の段階は、たどる時は素通しにする。今の段階と残りの受け入れ要件を指示に添えるのは、順番待ちを動かす時（flush_workers）
+                NodeKind::Stages => self.follow(node, "out", batch).await,
+                NodeKind::Filter => {
+                    let globals = global_fields(core)?;
+                    let (yes, no): (Vec<Item>, Vec<Item>) = batch.items.into_iter().partition(|i| filter_holds(node, i, &globals));
+                    let a = self.follow(node, "yes", Batch { flow: batch.flow, items: yes }).await?;
+                    let b = self.follow(node, "no", Batch { flow: batch.flow, items: no }).await?;
+                    Ok(a || b)
+                }
+                NodeKind::Agent if node.select("session") == workflow::SESSION_TASK => {
+                    if batch.flow == Flow::Tick {
+                        bail!("{}はチケットの会話で作業させるので、チケットか GitHub の変化だけを流せます", node.name());
+                    }
+                    queue_workers(core, node, self.sw, &batch.items)
+                }
+                NodeKind::Agent if is_planner(node) => {
+                    let items = to_plan(core, node, batch.items)?;
+                    Ok(enqueue(core, node, Batch { flow: batch.flow, items }))
+                }
+                NodeKind::Agent => Ok(enqueue(core, node, batch)),
+                NodeKind::TaskAction => {
+                    if batch.flow == Flow::Tick {
+                        bail!("{}にはチケットか GitHub の変化だけを流せます", node.name());
+                    }
+                    let moved = task_action(core, node, self.sw, &batch.items).await?;
+                    let acted = !moved.is_empty();
+                    // 動かした後のチケットの中身で後ろへ流す（エラーの値は残す）
+                    let watched = core.store.get_automaton()?.watched;
+                    let mut items = Vec::new();
+                    for mut item in moved {
+                        let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
+                        for (k, v) in task_fields(core, &t, &watched)? {
+                            item.fields.insert(k, v);
+                        }
+                        items.push(item);
+                    }
+                    self.follow(node, "done", Batch { flow: Flow::Tasks, items }).await?;
+                    Ok(acted)
+                }
+            }
+        })
+    }
+
+    /// GitHub で見た様子を前回と比べ、変化を1件ずつ流す（gh の後半。テストはここに様子を渡す）
+    /// note はきっかけの一言（ノードに一言があればそちらを使う）
+    async fn observed(&mut self, node: &Node, note: &str, mut obs: Observation) -> Result<bool> {
+        let core = self.core;
+        let own = node.text("note");
+        let note = if own.trim().is_empty() { note } else { own.as_str() };
+        // 見張りは比べる様子に入れない（待っている状態になったかだけを見る）
+        let watched = std::mem::take(&mut obs.watched);
+        let now = now_rfc3339();
+        let filter = DiffFilter::of(node);
+        let mut changes = Vec::new();
+        core.store.update_automaton(|st| {
+            let settled = match st.baselines.get(&node.id) {
+                Some(base) => {
+                    let s = settle(base, obs.clone());
+                    changes = diff_with(base, &s, &filter);
+                    s
+                }
+                // 初めて見た時は比べる前回が無い。出ている自分の PR だけを、出た PR として伝える（レビューを始めるため）
+                None => {
+                    if filter.pr_head {
+                        changes = obs.prs.iter().map(|(url, p)| new_head(url, p, true)).collect();
+                    }
+                    obs.clone()
+                }
+            };
+            st.baselines.insert(node.id.clone(), settled);
+            st.watched = watched;
+            st.last_beat_at = Some(now.clone());
+        })?;
+        core.update_engine(|e| e.last_beat_at = Some(now));
+        if changes.is_empty() {
+            self.follow(node, "none", Batch::tick(note.to_string(), false)).await?;
+            self.lit.push(node.id.clone());
+            return Ok(true);
+        }
+        let tasks = core.store.list_tasks(None, false)?;
+        let watches = core.store.list_watches()?;
+        let watched = core.store.get_automaton()?.watched;
+        let mut items = Vec::new();
+        for c in changes {
+            let task = task_for(&tasks, &watches, &c.url);
+            // 扱うチケットがあれば、そのチケットの項目（状態・担当・工程など）も条件で使える
+            let mut fields = match task.and_then(|id| tasks.iter().find(|t| t.id == id)) {
+                Some(t) => task_fields(core, t, &watched)?,
+                None => Map::new(),
+            };
+            fields.insert("change".into(), c.kind.into());
+            fields.insert("has_task".into(), task.is_some().into());
+            fields.insert("text".into(), c.text.into());
+            fields.insert("url".into(), c.url.into());
+            items.push(Item { note: note.to_string(), task, fields, manual: false });
+        }
+        self.follow(node, "out", Batch { flow: Flow::Changes, items }).await?;
+        self.lit.push(node.id.clone());
+        Ok(true)
+    }
+
+    /// 働いたノードを画面に出す
+    fn finish(self) {
+        if self.lit.is_empty() {
+            return;
+        }
+        let now = now_rfc3339();
+        self.core.update_engine(|e| {
+            for id in self.lit {
+                e.nodes.insert(id, now.clone());
+            }
+        });
+    }
+}
+
+/// その場で終わる流れ（チケットの出来事）を動かす。これらの線の先に GitHub を見るノードは無い（workflow::validate が保証する）
+fn run_now<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => bail!("その場で終わらない動作がつながっています"),
+    }
+}
+
+// ---- きっかけ ----
+
+/// 定期のノード・PR の修正が終わった出来事: 合図を流す
+async fn fire_tick(core: &SharedCore, wf: &Workflow, node: &Node) -> Result<()> {
+    let mut w = Walk::new(core, wf, Sw::read(core)?);
+    let r = w.fire(node, Batch::tick(node.text("note"), false)).await;
+    w.finish();
+    r.map(|_| ())
+}
+
+/// 利用者がアシスタントに収集を頼んだ（出来事「チャットで収集を頼まれた」）。AI エージェントを起こせたら true（動いていれば、終わってから渡す）
+pub async fn request_collect(core: &SharedCore) -> Result<bool> {
+    let wf = engine_workflow(core)?;
+    let nodes: Vec<&Node> = wf.events("requested").collect();
+    if nodes.is_empty() {
+        bail!("オートメーションに出来事「チャットで収集を頼まれた」のきっかけがありません");
+    }
+    let sw = Sw::read(core)?;
+    let mut w = Walk::new(core, &wf, sw);
+    let before: Vec<String> = core.agent_queue.lock().unwrap().keys().cloned().collect();
+    let mut r = Ok(());
+    for node in nodes {
+        if let Err(e) = w.fire(node, Batch::tick(node.text("note"), true)).await {
+            r = Err(e);
+            break;
+        }
+    }
+    w.finish();
+    r?;
+    let queued: Vec<String> = core.agent_queue.lock().unwrap().keys().filter(|k| !before.contains(k)).cloned().collect();
+    Ok(flush_agents(core, &wf, sw, Some(&queued)).await? > 0)
+}
+
+/// 実行役がエラーで終わった（要対応にする前。出来事「AI の作業がエラーで終わった」）。図の動作が引き受けたら true（やり直す等）。引き受けなければ人に回す
+pub fn on_run_error(core: &SharedCore, id: i64, message: &str) -> Result<bool> {
+    let wf = engine_workflow(core)?;
+    let Some(t) = core.store.get_task(id)? else { return Ok(false) };
+    let watched = core.store.get_automaton()?.watched;
+    let mut w = Walk::new(core, &wf, Sw::read(core)?);
+    let mut acted = false;
+    for node in wf.events("run_error") {
+        let mut item = task_item(core, &t, &node.text("note"), &watched)?;
+        item.fields.insert("error".into(), Value::from(message));
+        item.fields.insert("transient".into(), Value::from(orchestrator::is_transient(message)));
+        acted |= run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] }))?;
+    }
+    w.finish();
+    Ok(acted)
+}
+
+/// チケットが要対応・ブロックになった（Core::toast の要対応・ブロック・エラー。出来事「チケットが要対応・ブロックになった」）。人に見せる前に図に流す。
+/// 秘書がチャットで結果を待たせているチケットは秘書が受け答えするので流さない
+pub fn on_settled(core: &SharedCore, task_id: i64, kind: &str) {
+    if core.secretary.is_awaiting(task_id) {
+        return;
+    }
+    if let Err(e) = (|| -> Result<()> {
+        let sw = Sw::read(core)?;
+        if !sw.agent {
+            return Ok(());
+        }
+        let wf = engine_workflow(core)?;
+        let nodes: Vec<&Node> = wf.events("settled").filter(|n| n.choices("statuses").iter().any(|s| s == kind)).collect();
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let Some(t) = core.store.get_task(task_id)? else { return Ok(()) };
+        let watched = core.store.get_automaton()?.watched;
+        let mut w = Walk::new(core, &wf, sw);
+        for node in nodes {
+            let item = task_item(core, &t, &node.text("note"), &watched)?;
+            run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] }))?;
+        }
+        w.finish();
+        Ok(())
+    })() {
+        log::warn!("#{task_id} を止まった時の流れに回せません: {e:#}");
+    }
+}
+
+// ---- AI エージェント ----
+
+/// 計画役（チケットが踏む段階を決める道具 plan_task を持つ AI エージェント）か
+fn is_planner(n: &Node) -> bool {
+    n.kind == NodeKind::Agent && n.select("session") != workflow::SESSION_TASK && n.choices("tools").iter().any(|t| t == "plan_task")
+}
+
+/// 計画役に渡した印（履歴の kind）。段階が決まる・人が書き込むまでの間に、同じチケットを2度渡さない
+const PLAN_ASKED: &str = "plan_ask";
+
+/// 計画役に流れてきたチケットのうち、これから段階を決めさせるものを残す。
+/// - もう段階が決まっているチケットは渡さない
+/// - 計画役が動いている間は、何も足さない・人にも回さない（今まさに決めているチケットかもしれない）
+/// - 計画役に1度渡したのに決まっていないチケットは、人に回す（黙って段階なしにしない・10秒ごとに渡し直さない）
+fn to_plan(core: &Core, node: &Node, items: Vec<Item>) -> Result<Vec<Item>> {
+    if core.runs.is_agent_running(&node.id) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in items {
+        // チケットでない項目（合図・GitHub の変化）は、そのまま渡す
+        if item.task.is_none() {
+            out.push(item);
+            continue;
+        }
+        let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
+        if t.plan.is_some() || t.status.is_closed() || core.runs.is_task_running(t.id) {
+            continue;
+        }
+        if core.store.count_events_since_progress(t.id, PLAN_ASKED, "")? > 0 {
+            let needs = match last_failure(core, t.id, &node.name())? {
+                Some(why) => prompts::plan_failed(&why),
+                None => prompts::PLAN_UNDECIDED.to_string(),
+            };
+            ask_human_to_plan(core, &t, &needs)?;
+            continue;
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// この AI エージェントに渡した後に残った、失敗の理由（最後の1つ）
+fn last_failure(core: &Core, id: i64, name: &str) -> Result<Option<String>> {
+    let prefix = orchestrator::agent_failure_prefix(name);
+    if core.store.count_events_since_progress(id, "error", &prefix)? == 0 {
+        return Ok(None);
+    }
+    Ok(core.store.list_events(id, 50)?.into_iter().rev().find(|e| e.kind == "error" && e.text.starts_with(&prefix)).map(|e| e.text))
+}
+
+/// 踏む段階が決まらないチケットを人に回す。人が詳細パネルで段階を決めると、新着に戻る（phases::set_plan）
+pub fn ask_human_to_plan(core: &Core, t: &Task, needs: &str) -> Result<()> {
+    core.store.add_event(t.id, "handoff", needs)?;
+    core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), ..Default::default() })?;
+    core.emit_tasks();
+    core.toast("needs_you", format!("#{} {needs}", t.id), None);
+    Ok(())
+}
+
+/// AI エージェントに項目をためる（同じチケット・同じ変化・同じ合図は1つにまとめる）
+fn enqueue(core: &Core, node: &Node, batch: Batch) -> bool {
+    let mut q = core.agent_queue.lock().unwrap();
+    let queue = q.entry(node.id.clone()).or_default();
+    for item in batch.items {
+        let same = |i: &Item| match (i.task, item.task) {
+            // 同じチケットは1件にまとめる。GitHub の変化は変化ごとに別に渡す
+            (Some(a), Some(b)) => a == b && i.fields.get("text") == item.fields.get("text"),
+            (None, None) => i.fields == item.fields && i.note == item.note,
+            _ => false,
+        };
+        match queue.iter_mut().find(|i| same(i)) {
+            Some(i) => i.manual |= item.manual,
+            None => queue.push(item),
+        }
+    }
+    true
+}
+
+/// AI エージェントに渡すチケット1行（今のチケットの状態で作る）
+fn task_line(t: &Task, item: &Item) -> String {
+    let mut line = json!({
+        "id": t.id,
+        "title": t.title,
+        "status": t.status.as_str(),
+        "executor": t.executor.as_str(),
+        "updatedAt": t.updated_at,
+        "why": item.note,
+        "pushes": item.fields.get("pushes").cloned().unwrap_or(Value::from(0)),
+    });
+    if let Some(p) = t.phase {
+        line["phase"] = crate::phases::label_of(t.stages(), p).into();
+    }
+    for (k, v) in [("needs", &t.needs), ("blocker", &t.blocker)] {
+        if let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty()) {
+            line[k] = v.into();
+        }
+    }
+    if let Some(v) = item.fields.get("error") {
+        line["error"] = v.clone();
+    }
+    // GitHub の変化から来たチケットは、その変化を添える
+    if let Some(v) = item.fields.get("text") {
+        line["change"] = v.clone();
+    }
+    line.to_string()
+}
+
+/// ためた項目を AI エージェントに渡して起こす（ノードごとに1つ・空いている時だけ）。only を渡すとそのノードだけ。起こした数を返す
+async fn flush_agents(core: &SharedCore, wf: &Workflow, sw: Sw, only: Option<&[String]>) -> Result<usize> {
+    let mut started = 0;
+    let mut errors = Vec::new();
+    for node in wf.nodes.iter().filter(|n| n.enabled && n.kind == NodeKind::Agent && n.select("session") != workflow::SESSION_TASK) {
+        if only.is_some_and(|o| !o.contains(&node.id)) {
+            continue;
+        }
+        let ready = {
+            let q = core.agent_queue.lock().unwrap();
+            q.get(&node.id).is_some_and(|items| !items.is_empty() && (sw.agent || items.iter().any(|i| i.manual)))
+        };
+        if !ready
+            || core.runs.is_agent_running(&node.id)
+            || rate_limited(core, node.num("rate_ceiling") / 100.0)
+            || runner::ensure_ready(core).is_err()
+        {
+            continue;
+        }
+        let queued = core.agent_queue.lock().unwrap().remove(&node.id).unwrap_or_default();
+        match run_one(core, node, &queued) {
+            Ok(true) => started += 1,
+            Ok(false) => {
+                core.agent_queue.lock().unwrap().insert(node.id.clone(), queued);
+            }
+            Err(e) => {
+                core.agent_queue.lock().unwrap().insert(node.id.clone(), queued);
+                errors.push(format!("{}: {e:#}", node.name()));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join(" / "));
+    }
+    Ok(started)
+}
+
+/// AI エージェントを1回起こす。渡すチケットが全部、実行中・完了・消えていたら起こさない
+fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
+    let name = node.name();
+    let mut lines = Vec::new();
+    let mut tasks = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for item in queued {
+        match item.task {
+            Some(id) => {
+                let Some(t) = core.store.get_task(id)? else { continue };
+                if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id) {
+                    continue;
+                }
+                lines.push(task_line(&t, item));
+                tasks.push((id, item.note.clone()));
+            }
+            None => {
+                if let Some(text) = item.fields.get("text").and_then(Value::as_str) {
+                    lines.push(format!("- {text}"));
+                }
+                if !item.note.is_empty() && !notes.contains(&item.note) {
+                    notes.push(item.note.clone());
+                }
+            }
+        }
+    }
+    let has_ticks = queued.iter().any(|i| i.task.is_none());
+    if !has_ticks && tasks.is_empty() {
+        return Ok(false);
+    }
+    let settings = core.store.get_settings()?;
+    let st = core.store.get_automaton()?;
+    let now = now_rfc3339();
+    let open = core.store.list_tasks(None, false)?;
+    let prompt = prompts::agent_prompt(
+        &node.text("prompt"),
+        &prompts::AgentVars {
+            items: &lines,
+            notes: &notes,
+            now: &now,
+            last_run: st.agent_runs.get(&node.id).map(String::as_str),
+            settings: &settings,
+            open_tasks: &open,
+        },
+    );
+    if !orchestrator::run_agent(core, &node.id, &name, &node.text("system"), prompt, tasks.iter().map(|(id, _)| *id).collect())? {
+        return Ok(false);
+    }
+    if !tasks.is_empty() {
+        core.agent_given.lock().unwrap().entry(node.id.clone()).or_default().extend(tasks.iter().map(|(id, _)| *id));
+    }
+    for (id, why) in &tasks {
+        core.store.add_event(*id, "drive", &format!("{name}に渡す: {why}"))?;
+        if is_planner(node) {
+            core.store.add_event(*id, PLAN_ASKED, &format!("{name}が段階を決める"))?;
+        }
+    }
+    let first = lines.first().cloned().or_else(|| notes.first().cloned()).unwrap_or_default();
+    let reason = clip(&format!("{name}: {}", first.trim_start_matches("- ")), 80);
+    core.store.update_automaton(|st| {
+        st.agent_runs.insert(node.id.clone(), now.clone());
+        st.last_wake_at = Some(now.clone());
+        st.last_wake_reason = Some(reason.clone());
+    })?;
+    core.update_engine(|e| {
+        e.last_wake_at = Some(now.clone());
+        e.last_wake_reason = Some(reason);
+        e.nodes.insert(node.id.clone(), now);
+    });
+    Ok(true)
+}
+
+// ---- 実行役（AI エージェントがチケットの会話で作業する） ----
+
+/// 推進役の push_task が順番待ちに入れた印（ノードの id の代わり）
+const PUSHED: &str = "push";
+/// 「チケットを操作」が決めた実行役への指示を、項目に付けて後ろへ運ぶ鍵
+const INSTRUCTIONS: &str = "instructions";
+
+/// チケットの会話で作業させる AI エージェント（実行役）か
+fn is_worker(n: &Node) -> bool {
+    n.kind == NodeKind::Agent && n.select("session") == workflow::SESSION_TASK
+}
+
+/// ノードより前（線をさかのぼった先）にある、有効な「遂行の条件」
+fn gates_before<'a>(wf: &'a Workflow, id: &str) -> Vec<&'a Node> {
+    upstream(wf, id, NodeKind::Gate)
+}
+
+/// チケットの今の段階と、まだ満たしていない受け入れ要件（図の「開発の段階」が、再開させる実行役への指示に添える）。
+/// 段階はそのチケットが踏む並び（Task.plan）で見る。段階の決まりに従わせないチケット・確認役の段階にいるチケットは None
+fn stage_brief(core: &Core, t: &Task) -> Result<Option<String>> {
+    let rules = t.stages();
+    let Some(phase) = t.phase.filter(|p| phases::governed(t) && phases::is_worker_stage(rules, *p)) else { return Ok(None) };
+    let at = phases::index_of(rules, phase).map_or(0, |i| i + 1);
+    let label = phases::label_of(rules, phase);
+    // リポジトリは調べない（対象を絞った項目も落とさずに出す。受け取る時の検査が正）
+    let items = phases::acceptance_for(rules, phase, None);
+    let saved: Vec<_> = core.store.list_board_task_checks()?.into_iter().filter(|c| c.task_id == t.id && c.phase == phase).collect();
+    let mut lines = vec![format!("今の段階は「{label}」（この仕事が踏む {} 段階の {at} 番目）。", rules.len())];
+    let left: Vec<String> = items
+        .iter()
+        .filter_map(|i| match saved.iter().find(|c| c.id == i.id) {
+            Some(c) if c.status == CheckStatus::Ok => None,
+            Some(c) if c.status == CheckStatus::Ng => Some(format!("- {}:{} {}（前回は要修正: {}）", phase.as_str(), i.id, i.title, c.fix)),
+            Some(c) => Some(format!("- {}:{} {}（前回は人の確認が要るとした: {}）", phase.as_str(), i.id, i.title, c.fix)),
+            None => Some(format!("- {}:{} {}（まだ確かめていない）", phase.as_str(), i.id, i.title)),
+        })
+        .collect();
+    if items.is_empty() {
+        lines.push("この段階に受け入れ要件は無い。作業を終えたら次の段階へ進める。".into());
+    } else if left.is_empty() {
+        lines.push(format!("この段階の受け入れ要件は {} 項目とも満たしている。report で次の段階へ進める。", items.len()));
+    } else {
+        lines.push(format!("この段階の受け入れ要件 {} 項目のうち、残りは {} 項目。全て満たしてから report で次の段階へ進める:", items.len(), left.len()));
+        lines.extend(left);
+    }
+    Ok(Some(lines.join("\n")))
+}
+
+/// ノードより前（線をさかのぼった先）にある、有効なその種類のノード
+fn upstream<'a>(wf: &'a Workflow, id: &str, kind: NodeKind) -> Vec<&'a Node> {
+    let mut seen = vec![id.to_string()];
+    let mut gates = Vec::new();
+    let mut at = 0;
+    while at < seen.len() {
+        let to = seen[at].clone();
+        for e in wf.edges.iter().filter(|e| e.to == to) {
+            if seen.contains(&e.from) {
+                continue;
+            }
+            seen.push(e.from.clone());
+            if let Some(n) = wf.node(&e.from).filter(|n| n.enabled && n.kind == kind) {
+                gates.push(n);
+            }
+        }
+        at += 1;
+    }
+    gates
+}
+
+/// チケットが、遂行の条件（5時間枠の使用率と、足したルール）を今満たしているか
+fn gate_open(core: &Core, gate: &Node, t: &Task) -> Result<bool> {
+    if rate_limited(core, gate.num("rate_ceiling") / 100.0) {
+        return Ok(false);
+    }
+    if gate.rules().is_empty() {
+        return Ok(true);
+    }
+    let item = task_item(core, t, "", &core.store.get_automaton()?.watched)?;
+    Ok(filter_holds(gate, &item, &global_fields(core)?))
+}
+
+/// チケットの会話で作業させる AI エージェント: 流れてきたチケットを、項目の値で埋めた指示ごと順番待ちに入れる。
+/// すでに順番待ちのチケット（推進役や別の実行役が先に決めた）は置き換えない。入れた・入っていたら true
+fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<bool> {
+    let waiting: Vec<i64> = core.store.queued_work()?.iter().map(|w| w.task_id).collect();
+    let mut taken = false;
+    for item in items {
+        let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
+        if !sw.agent || t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(t.id) {
+            continue;
+        }
+        taken = true;
+        if waiting.contains(&t.id) {
+            continue;
+        }
+        // 前の「チケットを操作」が指示を決めていればそれを、無ければこのノードの指示を使う
+        let instructions = match item.fields.get(INSTRUCTIONS).and_then(Value::as_str) {
+            Some(decided) => decided.to_string(),
+            None => fill(core, &node.text("prompt"), item),
+        };
+        core.store.queue_work(t.id, &node.id, instructions.trim())?;
+        core.store.add_event(t.id, "drive", &format!("{}に渡す: {}", node.name(), item.note))?;
+    }
+    Ok(taken)
+}
+
+/// 順番待ちのチケットを、ボードの並び順で実行役に動かす。同時実行の上限・待たせる時刻（やり直し）・5時間枠はここで守る。動かした数を返す
+async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize> {
+    let queue = core.store.queued_work()?;
+    if queue.is_empty() {
+        return Ok(0);
+    }
+    let now = chrono::Local::now().fixed_offset();
+    let max_parallel = core.store.get_settings()?.max_parallel;
+    let mut started = 0;
+    for w in queue {
+        let id = w.task_id;
+        let Some(t) = core.store.get_task(id)? else { continue };
+        // 順番待ちに入れたノードが図に残っているか。実行役でなくなったノード（指示を決める部品に変わった昔の実行役）と
+        // 推進役が入れたチケットは、図の最初の実行役が、その条件で引き受ける
+        let listed = w.worker == PUSHED || wf.nodes.iter().any(|n| n.id == w.worker && n.enabled);
+        let node = wf.nodes.iter().find(|n| n.id == w.worker && n.enabled && is_worker(n)).or_else(|| wf.nodes.iter().find(|n| n.enabled && is_worker(n)));
+        // 終わった・人の担当になった・ほかで始まったチケットと、図から外されたノードが入れたチケットは順番待ちから外す
+        if t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(id) || !listed {
+            core.store.unqueue_work(id)?;
+            continue;
+        }
+        // 図の「遂行の条件」: 実行役の前にある条件を、全部満たすまで待つ
+        let gates = node.map(|n| gates_before(wf, &n.id)).unwrap_or_default();
+        let mut open = true;
+        for gate in &gates {
+            open = open && gate_open(core, gate, &t)?;
+        }
+        if !open {
+            continue;
+        }
+        // 踏む段階がまだ決まっていない新着は始めない（計画役が決めるのを待つ。PR のレビュー・修正は自分の段階を持って生まれる）。
+        // 図に計画役が無ければ待っても決まらないので、人に回す
+        if t.plan.is_none() && t.status == TaskStatus::Todo && !gate::is_gate_or_fix(&t) {
+            if !wf.nodes.iter().any(|n| n.enabled && is_planner(n)) {
+                core.store.unqueue_work(id)?;
+                ask_human_to_plan(core, &t, prompts::PLAN_NO_PLANNER)?;
+            }
+            continue;
+        }
+        // 使用率の上限は、遂行の条件があればそこで見ている。無い実行役は、自分の上限で待つ
+        let limited = gates.is_empty() && rate_limited(core, node.map_or(95.0, |n| n.num("rate_ceiling")) / 100.0);
+        let due = w.not_before.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at <= now);
+        if !sw.agent || !due || limited {
+            continue;
+        }
+        // このマシンで動かす実行役だけが枠を使う（Claude Desktop の会話は使わない）
+        let here = orchestrator::executor_for(core, t.executor)? == Executor::Background && !(t.executor == Executor::Desktop && t.session_id.is_some());
+        if here && (runner::ensure_ready(core).is_err() || core.runs.running_task_ids().len() as i64 >= max_parallel) {
+            continue;
+        }
+        core.store.unqueue_work(id)?;
+        // 図の「開発の段階」: 再開させる指示に、チケットの今の段階と、まだ満たしていない受け入れ要件を添える
+        // （新しく着手するチケットは、最初の指示が段階の決まりを全て持っている）
+        let staged = node.is_some_and(|n| !upstream(wf, &n.id, NodeKind::Stages).is_empty()) && !w.instructions.trim().is_empty();
+        let instructions = match staged.then(|| stage_brief(core, &t)).transpose()?.flatten() {
+            Some(brief) => format!("{}\n\n{brief}", w.instructions.trim()),
+            None => w.instructions.clone(),
+        };
+        match work(core, &t, &instructions).await {
+            Ok(()) => started += 1,
+            Err(e) => {
+                // 同じ失敗を繰り返さないよう人に回す
+                log::warn!("実行役 #{id}: {e:#}");
+                let needs = format!("実行役に渡せませんでした: {e}");
+                core.store.update_task(id, TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.clone()), ..Default::default() })?;
+                core.store.add_event(id, "error", &needs)?;
+                core.emit_tasks();
+                core.toast("error", format!("#{id} {needs}"), Some(id));
+            }
+        }
+    }
+    Ok(started)
+}
+
+/// チケットを、この指示で実行役の順番待ちに入れる（図のノードではなく Belph が再開させる時。空きができ次第、同じ会話で続ける）
+pub(crate) fn queue_resume(core: &Core, id: i64, instructions: &str) -> Result<()> {
+    core.store.queue_work(id, PUSHED, instructions)?;
+    core.store.add_event(id, "drive", &format!("実行役に渡す: {instructions}"))?;
+    Ok(())
+}
+
+/// 実行役に、この指示でチケットの仕事をさせる（会話があれば続きから）。待っていた PR・Issue は見るのをやめる
+async fn work(core: &SharedCore, t: &Task, instructions: &str) -> Result<()> {
+    let id = t.id;
+    if let Some(w) = core.store.get_watch(id)? {
+        core.store.set_watch(id, None)?;
+        core.store.add_event(id, "unblock", &format!("待っていた {} を見るのをやめて、実行役に渡した", w.url))?;
+    }
+    core.store.update_task(id, TaskPatch { needs: Some(String::new()), blocker: Some(String::new()), ..Default::default() })?;
+    if t.executor == Executor::Desktop && t.session_id.is_some() {
+        let text = if instructions.trim().is_empty() { prompts::worker_resume_prompt() } else { instructions.to_string() };
+        desktop::delegate_in_background(core, id, desktop::Brief::Nudge(text))?;
+    } else {
+        start_task(core, id, Some(instructions.to_string())).await?;
+    }
+    refresh_drive_stats(core);
+    Ok(())
+}
+
+// ---- チケットの操作 ----
+
+/// チケットの操作のノード。動かしたチケットを返す
+async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> Result<Vec<Item>> {
+    // 自動実行が OFF ならチケットを動かさない
+    if !sw.agent {
+        return Ok(vec![]);
+    }
+    let op = node.select("op");
+    if matches!(op.as_str(), "review" | "fix" | "close_review") {
+        return pr_action(core, &op, items);
+    }
+    // GitHub の変化は、その変化を扱うチケットを動かす
+    let mut tasks = Vec::new();
+    for item in items {
+        if let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) {
+            tasks.push((t, item));
+        }
+    }
+    let mut moved = Vec::new();
+    match op.as_str() {
+        "instruct" => {
+            // 実行役への指示を、流れてきた項目の値で埋めてチケットに付ける（動かすのは後ろの実行役）
+            for (_, item) in &tasks {
+                let mut item = (*item).clone();
+                item.fields.insert(INSTRUCTIONS.into(), Value::from(fill(core, &node.text("instructions"), &item).trim()));
+                moved.push(item);
+            }
+        }
+        "retry" => {
+            for (t, item) in &tasks {
+                let error = item.fields.get("error").and_then(Value::as_str).unwrap_or("");
+                retry(core, t.id, error, node.num("backoff_min") as i64)?;
+                moved.push((*item).clone());
+            }
+        }
+        "hand_off" => {
+            // 完了のチケットも人に回せる（結論を出して終わったレビューのチケットを、人の確認に回す）
+            for (t, item) in &tasks {
+                if t.status == TaskStatus::Dropped || core.runs.is_task_running(t.id) {
+                    continue;
+                }
+                let message = fill(core, &node.text("message"), item);
+                let message = message.trim();
+                let text = if message.is_empty() { format!("{}が人に回す", node.name()) } else { message.to_string() };
+                core.store.add_event(t.id, "handoff", &text)?;
+                if t.status != TaskStatus::NeedsYou || !message.is_empty() {
+                    let needs = if message.is_empty() { t.needs.clone().unwrap_or_default() } else { message.to_string() };
+                    core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.clone()), ..Default::default() })?;
+                    core.emit_tasks();
+                    // 人に知らせる。チケットを付けずに出す（付けると出来事「チケットが要対応・ブロックになった」がまた図に流れる）
+                    if t.status != TaskStatus::NeedsYou {
+                        core.toast("needs_you", format!("#{} {needs}", t.id), None);
+                    }
+                }
+                moved.push((*item).clone());
+            }
+            refresh_drive_stats(core);
+        }
+        "set_status" => {
+            let status = TaskStatus::parse(&node.select("status")).ok_or_else(|| anyhow!("{} の状態が不正です", node.name()))?;
+            for (t, item) in &tasks {
+                if core.runs.is_task_running(t.id) {
+                    continue;
+                }
+                let message = fill(core, &node.text("message"), item);
+                let line = (!message.trim().is_empty()).then(|| clip(message.trim(), 30));
+                core.store.update_task(t.id, TaskPatch { status: Some(status), status_line: line, ..Default::default() })?;
+                core.store.add_event(t.id, "progress", &format!("{}: {}に変えた", node.name(), status.as_str()))?;
+                moved.push((*item).clone());
+            }
+            if !moved.is_empty() {
+                core.emit_tasks();
+            }
+        }
+        op => bail!("{} の操作が不正です: {op}", node.name()),
+    }
+    Ok(moved)
+}
+
+/// PR レビューの操作。次に実行役が作業するチケットを返す:
+/// レビューさせる操作は新着にしたレビューのチケット、直させる操作は作った修正のチケット（Claude Desktop に頼んだ修正は、もう頼んであるので流さない）。
+/// 後ろに実行役をつなぐと、10秒ごとの新着の見回りを待たずにそのチケットが順番待ちに入る
+fn pr_action(core: &SharedCore, op: &str, items: &[Item]) -> Result<Vec<Item>> {
+    let mut moved = Vec::new();
+    let known = known_prs(core)?;
+    for item in items {
+        // 対象の PR: GitHub の変化ならその PR、チケットならレビュー・修正のチケットが扱う PR
+        let task = item.task.and_then(|id| core.store.get_task(id).ok().flatten());
+        let url = match item.fields.get("url").and_then(Value::as_str).filter(|u| gate::parse_pr_url(u).is_some()) {
+            Some(u) => Some(u.to_string()),
+            None => task.as_ref().and_then(gate::pr_url_of),
+        };
+        let Some(url) = url else { continue };
+        let acted = match op {
+            "review" => match known.as_ref().map(|m| m.get(&url)) {
+                Some(Some(pr)) => gate::review(core, pr)?,
+                // GitHub で見た時にはもう開いていなかった
+                Some(None) => gate::close_pr(core, &url)?,
+                None => None, // GitHub をまだ見ていない（PR の head が分からない）
+            },
+            "close_review" => gate::close_pr(core, &url)?,
+            _ => match task.filter(is_review_task) {
+                Some(t) => gate::fix(core, &t)?.filter(|fix| fix.executor == Executor::Background).map(|fix| fix.id),
+                None => None,
+            },
+        };
+        if let Some(id) = acted {
+            moved.push(Item { task: Some(id), ..item.clone() });
+        }
+    }
+    Ok(moved)
+}
+
+/// チケットに残す一言・実行役への指示の {{項目}} を、流れてきた項目の値に置き換える（選ぶ値は表示の文に、はい・いいえは文字に）
+fn fill(core: &Core, template: &str, item: &Item) -> String {
+    let mut out = template.to_string();
+    for (key, v) in &item.fields {
+        let pat = format!("{{{{{key}}}}}");
+        if !out.contains(&pat) {
+            continue;
+        }
+        let shown = match v {
+            // 段階の名前は、そのチケットが踏む段階の並びが持つ
+            Value::String(s) if key == "phase" => match crate::models::DevPhase::parse(s) {
+                Some(p) => {
+                    let task = item.task.and_then(|id| core.store.get_task(id).ok().flatten());
+                    crate::phases::label_of(task.as_ref().map_or(&[], |t| t.stages()), p)
+                }
+                None => "段階なし".to_string(),
+            },
+            Value::String(s) => match workflow::item_field(key).map(|f| f.value) {
+                Some(workflow::ValueType::Select { options }) => options.iter().find(|(o, _)| o == s).map_or(s.clone(), |(_, l)| l.to_string()),
+                _ => s.clone(),
+            },
+            Value::Bool(b) => if *b { "はい" } else { "いいえ" }.to_string(),
+            Value::Number(n) => n.to_string(),
+            other => other.to_string(),
+        };
+        out = out.replace(&pat, &shown);
+    }
+    out
+}
+
+/// 推進役が扱ってよいチケットか（推進役の道具 push_task が確かめる）。実行中・終わった・PR レビュー・人が手で止めた・見張り中のチケットは扱わない
+fn pushable(core: &Core, t: &Task) -> Result<bool> {
+    let stopped = |t: &Task| t.status.is_closed() || core.runs.is_task_running(t.id);
+    let manual = t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX));
+    let waiting_for_ai = t.status == TaskStatus::Todo && t.executor == Executor::Background;
+    if stopped(t) || is_review_task(t) || manual || t.status == TaskStatus::Running || waiting_for_ai {
+        return Ok(false);
+    }
+    if t.status == TaskStatus::Blocked
+        && let Some(w) = core.store.get_watch(t.id)?
+        && !core.store.get_automaton()?.watched.get(&w.url).is_some_and(|s| s.satisfies(w.until))
+    {
+        return Ok(false); // トークンを使わずに見張っている（待っていたことが起きたら扱える）
+    }
+    if core.store.queued_work()?.iter().any(|w| w.task_id == t.id) {
+        return Ok(false); // 実行役に動かすと決まっている
+    }
+    // 人に回した後は、人の返事（前進）があるまで人のもの
+    Ok(core.store.count_events_since_progress(t.id, "handoff", "")? == 0)
+}
+
+/// 一時的なエラーのやり直しの時刻を決める（間は backoff から2倍ずつ）。後ろの実行役は、その時刻まで動かさない
+fn retry(core: &Core, id: i64, message: &str, backoff_min: i64) -> Result<()> {
+    let n = core.store.count_events_since_progress(id, "retry", "")?;
+    let wait = backoff_min << n.min(16);
+    let at = (chrono::Local::now() + chrono::Duration::minutes(wait)).fixed_offset().to_rfc3339();
+    if !message.is_empty() {
+        core.store.add_event(id, "error", message)?;
+    }
+    core.store.add_event(id, "retry", &format!("{wait} 分後にやり直す（{}回目）", n + 1))?;
+    core.store.set_not_before(id, Some(at))?;
+    core.store.update_task(
+        id,
+        TaskPatch {
+            status: Some(TaskStatus::Blocked),
+            blocker: Some(format!("一時的なエラーのため、{wait}分後にやり直す")),
+            activity: Some(String::new()),
+            status_line: Some(format!("{wait}分後にやり直す")),
+            ..Default::default()
+        },
+    )?;
+    refresh_drive_stats(core);
+    core.emit_tasks();
+    Ok(())
+}
+
+/// 推進役の道具: 止まったチケットを、推進役が書いた指示で実行役に動かす（同じ会話で続ける）。空き枠ができ次第動かす（同時実行の上限を守る）
+pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor: Option<Executor>) -> Result<Task> {
+    let t = orchestrator::get_task(core, id)?;
+    // 新着で AI が担当するチケットにも、最初の指示を渡せる
+    let fresh = t.status == TaskStatus::Todo && t.executor == Executor::Background && !t.status.is_closed() && !core.runs.is_task_running(id);
+    if !fresh && !pushable(core, &t)? {
+        bail!("#{id} は推進役が再開させられる状態ではありません（実行中・完了・PR レビュー・手動で停止・人に回した後・実行役に渡し済みなど）");
+    }
+    let instructions = instructions.trim();
+    if instructions.is_empty() {
+        bail!("instructions が空です。止まった理由と次の一手を書いてください");
+    }
+    let executor = match executor {
+        Some(e) if e != t.executor => Some(orchestrator::executor_for(core, e)?),
+        _ => None,
+    };
+    if executor.unwrap_or(t.executor) == Executor::Human {
+        bail!("#{id} は人の担当のままでは再開できません。AI でできる仕事なら executor=background にしてください");
+    }
+    let updated = core.store.update_task(id, TaskPatch { executor, status_line: Some("推進役: 実行役に渡す".into()), ..Default::default() })?;
+    core.store.queue_work(id, PUSHED, &prompts::push_instructions(instructions))?;
+    core.store.add_event(id, "push", &format!("推進役が再開させる: {instructions}"))?;
+    refresh_drive_stats(core);
+    core.emit_tasks();
+    Ok(updated)
+}
+
+/// 推進役の道具: 人にしかできないことだけを人に回す
+pub fn hand_off_task(core: &Core, id: i64, needs: &str) -> Result<Task> {
+    let t = orchestrator::get_task(core, id)?;
+    if t.status.is_closed() || core.runs.is_task_running(id) {
+        bail!("#{id} は実行中か終わっています");
+    }
+    let needs = needs.trim();
+    if needs.is_empty() {
+        bail!("needs が空です。人にしかできないことを具体的に書いてください");
+    }
+    core.store.add_event(id, "handoff", &format!("推進役が人に回す: {needs}"))?;
+    let updated = core.store.update_task(
+        id,
+        TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), blocker: Some(String::new()), ..Default::default() },
+    )?;
+    core.store.unqueue_work(id)?;
+    refresh_drive_stats(core);
+    core.emit_tasks();
+    core.toast("needs_you", format!("#{id} {needs}"), Some(id));
+    Ok(updated)
+}
+
+/// 直近7日の推進の記録を画面に出す
+pub(crate) fn refresh_drive_stats(core: &Core) {
+    let since = (chrono::Local::now() - chrono::Duration::days(7)).fixed_offset().to_rfc3339();
+    match core.store.drive_stats(&since) {
+        Ok(stats) => {
+            if core.engine.lock().unwrap().drive != stats {
+                core.update_engine(|e| e.drive = stats);
+            }
+        }
+        Err(e) => log::warn!("推進の記録を読めません: {e:#}"),
+    }
+}
+
+/// 見張りの指定を読む（MCP の report / update_task から）。url と until は両方そろえる
+pub fn parse_watch(url: Option<&str>, until: Option<&str>) -> Result<Option<Watch>> {
+    let url = url.map(str::trim).filter(|s| !s.is_empty());
+    let until = until.map(str::trim).filter(|s| !s.is_empty());
+    match (url, until) {
+        (None, None) => Ok(None),
+        (Some(u), Some(w)) => {
+            let url = normalize_watch_url(u).ok_or_else(|| anyhow!("watch_url は GitHub の PR か Issue の URL にしてください（受け取った値: {u}）"))?;
+            let until = WatchUntil::parse(w).ok_or_else(|| anyhow!("watch_until は merged / closed / checks_passed のどれかです（受け取った値: {w}）"))?;
+            if url.contains("/issues/") && until != WatchUntil::Closed {
+                bail!("Issue を見張れるのは watch_until=closed だけです");
+            }
+            Ok(Some(Watch { url, until }))
+        }
+        _ => bail!("watch_url と watch_until は両方そろえて指定してください"),
+    }
+}
+
+/// テストから図をたどる入口（gh・時計を使わずに、既定の図や保存した図のとおりに動かす）
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// 自分の open PR が prs だった体で、図の GitHub の変化のノード（github）から流す
+    pub async fn see_prs(core: &SharedCore, prs: &[OpenPr]) {
+        let mut obs = Observation::default();
+        for p in prs {
+            let status = PrStatus {
+                title: p.title.clone(),
+                number: p.number,
+                repo: p.repo.clone(),
+                name: p.name.clone(),
+                head_sha: p.head_sha.clone(),
+                ..Default::default()
+            };
+            obs.prs.insert(p.url.clone(), status);
+        }
+        let wf = engine_workflow(core).unwrap();
+        let mut w = Walk::new(core, &wf, Sw::read(core).unwrap());
+        w.observed(wf.node("github").unwrap(), "", obs).await.unwrap();
+        w.finish();
+    }
+
+    /// PR のレビュー・修正が終わった出来事を流す（10秒ごとの刻みの PR レビューの分）。
+    /// 修正の後に GitHub を見に行く線は、テストでは gh が無いので失敗してよい
+    pub async fn pr_events(core: &SharedCore) {
+        let wf = engine_workflow(core).unwrap();
+        if let Err(e) = super::pr_events(core, &wf, Sw::read(core).unwrap()).await {
+            assert!(format!("{e:#}").contains("GitHub を見られませんでした"), "{e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Executor, NewTask};
+    use crate::state::testing::core_with_sink;
+
+    fn pr(checks: &str) -> PrStatus {
+        PrStatus {
+            title: "直す".into(),
+            number: 7,
+            repo: "o/r".into(),
+            name: "r".into(),
+            head_sha: "aaa".into(),
+            review: "REVIEW_REQUIRED".into(),
+            checks: checks.into(),
+            mergeable: "MERGEABLE".into(),
+            ..Default::default()
+        }
+    }
+
+    const PR_URL: &str = "https://github.com/o/r/pull/7";
+    const ISSUE_URL: &str = "https://github.com/o/r/issues/3";
+
+    fn obs_with(p: PrStatus) -> Observation {
+        let mut o = Observation::default();
+        o.prs.insert(PR_URL.into(), p);
+        o
+    }
+
+    #[test]
+    fn nothing_changed_wakes_nobody() {
+        let o = obs_with(pr("SUCCESS"));
+        assert!(diff(&o, &o.clone()).is_empty());
+    }
+
+    /// ハートビートの流れどおりに比べる（settle してから diff し、settle 済みを次の基準にする）
+    fn beat_through(baseline: &Observation, now: Observation) -> (Vec<String>, Observation) {
+        let settled = settle(baseline, now);
+        (diff(baseline, &settled), settled)
+    }
+
+    #[test]
+    fn pr_status_changes_are_reported_but_pending_results_are_not() {
+        let before = obs_with(pr("SUCCESS"));
+        // 自分の push は push として伝える。CI の実行中・mergeable の計算中は伝えない
+        let mut pushed = pr("PENDING");
+        pushed.head_sha = "bbb".into();
+        pushed.mergeable = "UNKNOWN".into();
+        let (c, base) = beat_through(&before, obs_with(pushed.clone()));
+        assert_eq!(c, ["PR o/r#7「直す」 に新しい push（head bbb）"]);
+        // 結果が元に戻っただけなら、次のハートビートでも伝えない（基準に結果待ちの値が入ると起きる）
+        let mut back = pushed.clone();
+        back.checks = "SUCCESS".into();
+        back.mergeable = "MERGEABLE".into();
+        let (c, base) = beat_through(&base, obs_with(back));
+        assert!(c.is_empty(), "{c:?}");
+        // CI が登録される前（statusCheckRollup が null）も結果待ち
+        let mut unregistered = pushed.clone();
+        unregistered.checks = String::new();
+        let (c, _) = beat_through(&base, obs_with(unregistered));
+        assert!(c.is_empty(), "{c:?}");
+        // 結果が変われば伝える
+        let mut failed = pushed;
+        failed.checks = "FAILURE".into();
+        failed.mergeable = "CONFLICTING".into();
+        failed.review = "CHANGES_REQUESTED".into();
+        failed.others_at = "2026-12-16T01:00:00Z".into();
+        let (c, _) = beat_through(&base, obs_with(failed));
+        assert_eq!(
+            c,
+            [
+                "PR o/r#7「直す」 のレビュー: REVIEW_REQUIRED → CHANGES_REQUESTED",
+                "PR o/r#7「直す」 の CI: SUCCESS → FAILURE",
+                "PR o/r#7「直す」 のマージ可否: MERGEABLE → CONFLICTING",
+                &format!("PR o/r#7「直す」 に自分以外から新しいコメント・レビュー（{PR_URL}）"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_prs_first_ci_result_wakes_only_when_it_fails() {
+        // 新しい PR は前回の結果が無いので、結果待ちのまま基準に入る
+        let base = obs_with(pr("PENDING"));
+        assert!(beat_through(&base, obs_with(pr("SUCCESS"))).0.is_empty(), "通っただけでは起こさない");
+        assert_eq!(beat_through(&base, obs_with(pr("FAILURE"))).0, ["PR o/r#7「直す」 の CI: PENDING → FAILURE"]);
+        let mut unknown = pr("SUCCESS");
+        unknown.mergeable = "UNKNOWN".into();
+        let mut conflict = unknown.clone();
+        conflict.mergeable = "CONFLICTING".into();
+        assert_eq!(beat_through(&obs_with(unknown), obs_with(conflict)).0, ["PR o/r#7「直す」 のマージ可否: UNKNOWN → CONFLICTING"]);
+    }
+
+    #[test]
+    fn a_new_pr_and_a_merged_or_closed_one_are_changes() {
+        let none = Observation::default();
+        assert_eq!(diff(&none, &obs_with(pr("SUCCESS"))), ["PR o/r#7「直す」 が出た（head aaa）"]);
+        let c = diff(&obs_with(pr("SUCCESS")), &none);
+        assert_eq!(c, [format!("PR o/r#7「直す」 がマージかクローズされた（{PR_URL}）")]);
+    }
+
+    #[test]
+    fn assignment_changes_are_reported_by_issue_and_by_count() {
+        let mut before = Observation::default();
+        before.assigned.insert("u1".into(), IssueRef { label: "o/r#1".into(), title: "古い".into() });
+        before.assigned_count = 1;
+        let mut after = Observation::default();
+        after.assigned.insert("u2".into(), IssueRef { label: "o/r#2".into(), title: "新しい".into() });
+        after.assigned_count = 1;
+        // 数が同じでも入れ替われば伝える
+        assert_eq!(
+            diff(&before, &after),
+            ["新しくアサインされた Issue o/r#2「新しい」（u2）", "アサインが外れたかクローズされた Issue o/r#1「古い」（u1）"]
+        );
+        // 一覧（先頭100件）に出ない分は数で伝える
+        let mut more = before.clone();
+        more.assigned_count = 150;
+        assert_eq!(diff(&before, &more), ["アサインされた open Issue の数: 1 → 150"]);
+    }
+
+    #[test]
+    fn held_issue_changes_are_reported_only_for_issues_seen_before() {
+        let held = |state: &str, others_at: &str| {
+            let mut o = Observation::default();
+            let st = IssueStatus { label: "o/r#3".into(), task_id: 12, state: state.into(), others_at: others_at.into() };
+            o.held.insert(ISSUE_URL.into(), st);
+            o
+        };
+        assert!(diff(&Observation::default(), &held("OPEN", "")).is_empty(), "チケットができただけ");
+        assert!(diff(&held("OPEN", ""), &Observation::default()).is_empty(), "チケットが閉じただけ");
+        assert_eq!(
+            diff(&held("OPEN", "2026-12-15T00:00:00Z"), &held("CLOSED", "2026-12-16T00:00:00Z")),
+            [
+                format!("チケット #12 の Issue o/r#3 が OPEN → CLOSED（{ISSUE_URL}）"),
+                format!("チケット #12 の Issue o/r#3 に自分以外から新しいコメント（{ISSUE_URL}）"),
+            ]
+        );
+    }
+
+    #[test]
+    fn advanced_beat_is_due_an_hour_after_the_last_wake() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T10:00:00+09:00").unwrap();
+        assert!(minutes_passed(None, now, 60));
+        assert!(minutes_passed(Some("壊れた値"), now, 60));
+        assert!(!minutes_passed(Some("2026-12-16T09:30:00+09:00"), now, 60));
+        assert!(minutes_passed(Some("2026-12-16T09:00:00+09:00"), now, 60));
+        // タイムゾーンが違っても時刻で比べる（00:30Z = 09:30 JST）
+        assert!(!minutes_passed(Some("2026-12-16T00:30:00Z"), now, 60));
+    }
+
+    #[test]
+    fn held_issues_come_from_open_tasks_with_issue_urls_only() {
+        let (core, _) = core_with_sink();
+        let mk = |title: &str, url: &str| {
+            core.store.create_task(NewTask { title: title.into(), source_url: Some(url.into()), ..Default::default() }).unwrap()
+        };
+        let a = mk("Issue", "https://github.com/o/r/issues/3#issuecomment-1");
+        mk("同じ Issue", "https://github.com/o/r/issues/3");
+        mk("PR", PR_URL);
+        mk("Slack", "https://x.slack.com/archives/C1/p1");
+        mk("怪しい owner", "https://github.com/-o/r/issues/4");
+        mk("怪しい番号", "https://github.com/o/r/issues/4x");
+        mk("Int に収まらない番号", "https://github.com/o/r/issues/99999999999");
+        let done = mk("閉じた", "https://github.com/o/r/issues/5");
+        core.store.update_task(done.id, TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+        let held = held_issues(&core.store.list_tasks(None, true).unwrap());
+        assert_eq!(
+            held,
+            [HeldIssue { url: ISSUE_URL.into(), owner: "o".into(), name: "r".into(), number: 3, task_id: a.id }]
+        );
+    }
+
+    #[test]
+    fn gh_receives_held_issues_as_variables_not_query_text() {
+        let held = [HeldIssue { url: ISSUE_URL.into(), owner: "o".into(), name: "r.js".into(), number: 3, task_id: 1 }];
+        let args = gh_args(&held, &[]);
+        let q = args[3].as_str();
+        assert!(q.contains("$o0: String!, $n0: String!, $i0: Int!") && q.contains("h0: repository(owner: $o0, name: $n0)"), "{q}");
+        assert!(!q.contains("r.js"), "値は問い合わせ文に入れない");
+        assert!(args.windows(2).any(|w| w == ["-f", "n0=r.js"]));
+        assert!(args.windows(2).any(|w| w == ["-F", "i0=3"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "prs=is:pr is:open author:@me archived:false"]));
+    }
+
+    #[test]
+    fn parse_reads_prs_assignments_and_held_issues() {
+        // 自分（me）の書き込みは数えず、自分以外の最新の時刻だけを見る
+        let json = r#"{"data":{
+          "viewer":{"login":"me"},
+          "prs":{"nodes":[
+            {"url":"https://github.com/o/r/pull/7","title":"直す","number":7,"headRefOid":"abc",
+             "reviewDecision":"APPROVED","mergeable":"MERGEABLE","repository":{"name":"r","nameWithOwner":"o/r"},
+             "comments":{"nodes":[{"createdAt":"2026-12-15T01:00:00Z","author":{"login":"rev"}},{"createdAt":"2026-12-16T09:00:00Z","author":{"login":"me"}}]},
+             "reviews":{"nodes":[{"createdAt":"2026-12-15T02:00:00Z","author":{"login":"rev"}},{"createdAt":"2026-12-15T03:00:00Z","author":null}]},
+             "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},
+            {"url":"https://github.com/o/r/pull/8","title":"CI 無し","number":8,"headRefOid":"def",
+             "reviewDecision":null,"mergeable":"UNKNOWN","repository":{"name":"r","nameWithOwner":"o/r"},
+             "comments":{"nodes":[]},"reviews":{"nodes":[]},"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},
+            {}
+          ]},
+          "assigned":{"issueCount":1,"nodes":[{"url":"https://github.com/o/r/issues/9","title":"任された","number":9,"repository":{"nameWithOwner":"o/r"}}]},
+          "h0":{"issue":{"state":"CLOSED","comments":{"nodes":[{"createdAt":"2026-12-14T00:00:00Z","author":{"login":"pm"}}]}}},
+          "h1":null,
+          "h2":null
+        },"errors":[
+          {"type":"NOT_FOUND","path":["h1"],"message":"Could not resolve to a Repository"},
+          {"type":"FORBIDDEN","path":["h2"],"message":"Resource protected by organization SAML enforcement"}
+        ]}"#;
+        let held = [
+            HeldIssue { url: ISSUE_URL.into(), owner: "o".into(), name: "r".into(), number: 3, task_id: 5 },
+            HeldIssue { url: "https://github.com/o/gone/issues/1".into(), owner: "o".into(), name: "gone".into(), number: 1, task_id: 6 },
+            HeldIssue { url: "https://github.com/sso/x/issues/2".into(), owner: "sso".into(), name: "x".into(), number: 2, task_id: 7 },
+        ];
+        let o = parse_observation(json, &held, &[]).unwrap();
+        assert_eq!(o.prs.len(), 2);
+        let p = &o.prs[PR_URL];
+        assert_eq!((p.checks.as_str(), p.review.as_str(), p.head_sha.as_str()), ("SUCCESS", "APPROVED", "abc"));
+        assert_eq!(p.others_at, "2026-12-15T02:00:00Z", "自分の書き込み・書き手不明は数えない");
+        let p8 = &o.prs["https://github.com/o/r/pull/8"];
+        assert_eq!((p8.checks.as_str(), p8.review.as_str(), p8.others_at.as_str()), ("", "", ""));
+        assert_eq!(o.assigned_count, 1);
+        assert_eq!(o.assigned["https://github.com/o/r/issues/9"], IssueRef { label: "o/r#9".into(), title: "任された".into() });
+        let issue = IssueStatus { label: "o/r#3".into(), task_id: 5, state: "CLOSED".into(), others_at: "2026-12-14T00:00:00Z".into() };
+        assert_eq!(o.held[ISSUE_URL], issue);
+        assert_eq!(o.held["https://github.com/o/gone/issues/1"].state, "NOT_FOUND");
+        // 権限が無くて見られない Issue は外す（1件のエラーで PR レビューの同期まで止まる）
+        assert!(!o.held.contains_key("https://github.com/sso/x/issues/2"));
+        // PR レビューに渡す形
+        let open = open_prs(&o);
+        assert_eq!(open[0], OpenPr { url: PR_URL.into(), title: "直す".into(), number: 7, repo: "o/r".into(), name: "r".into(), head_sha: "abc".into() });
+    }
+
+    #[test]
+    fn parse_fails_on_errors_other_than_a_missing_held_issue() {
+        let err = parse_observation(r#"{"errors":[{"message":"Bad credentials"}]}"#, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("Bad credentials"), "{err}");
+        let prs_failed = r#"{"data":{"prs":null},"errors":[{"type":"FORBIDDEN","path":["prs"],"message":"x"}]}"#;
+        assert!(parse_observation(prs_failed, &[], &[]).is_err(), "PR の一覧のエラーは失敗にする");
+        assert!(parse_observation(r#"{"data":{"prs":{"nodes":[]}}}"#, &[], &[]).is_err(), "アサインの一覧が無い");
+    }
+
+    #[tokio::test]
+    async fn the_worker_queue_drops_what_can_no_longer_be_worked_and_keeps_what_must_wait() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        let session = |t: Task| core.store.update_task(t.id, TaskPatch { session_id: Some("s".into()), ..Default::default() }).unwrap();
+        let due = session(stuck(&core, "すぐ", TaskStatus::Blocked, Executor::Desktop));
+        let later = session(stuck(&core, "待つ", TaskStatus::Blocked, Executor::Desktop));
+        let done = stuck(&core, "終わった", TaskStatus::Done, Executor::Background);
+        let human = stuck(&core, "人", TaskStatus::Blocked, Executor::Human);
+        let gone = stuck(&core, "図から外れた", TaskStatus::Blocked, Executor::Background);
+        let local = stuck(&core, "このマシン", TaskStatus::Blocked, Executor::Background);
+        for (t, w) in [(&due, "fix_it"), (&later, "retry_work"), (&done, "fix_it"), (&human, "push"), (&gone, "removed"), (&local, "fix_it")] {
+            core.store.queue_work(t.id, w, "直して").unwrap();
+        }
+        core.store.set_not_before(later.id, Some((chrono::Local::now() + chrono::Duration::minutes(5)).fixed_offset().to_rfc3339())).unwrap();
+        // Claude Desktop の会話は枠を使わずにすぐ促す。claude が無いので、このマシンの実行役は空きを待つ
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+        assert_eq!(queued_work(&core), vec![(later.id, "retry_work".to_string()), (local.id, "fix_it".to_string())]);
+        assert_eq!(core.store.get_task(due.id).unwrap().unwrap().blocker, None, "渡したチケットのブロックは解く");
+        // スイッチが OFF なら動かさない
+        core.store.queue_work(due.id, "fix_it", "直して").unwrap();
+        assert_eq!(flush_workers(&core, &wf, Sw { agent: false }).await.unwrap(), 0);
+    }
+
+    // ---- 図をたどる ----
+
+    #[tokio::test]
+    async fn the_stages_node_adds_the_current_stage_and_what_is_left_to_resumed_work() {
+        use crate::models::{CheckResult, DevPhase};
+        let (core, _) = core_with_sink();
+        let res = |id: &str, status| CheckResult { id: id.into(), title: id.into(), status, checked: "見た".into(), evidence: "根拠".into(), fix: "e2e を直す".into() };
+        let t = core.store.create_task(NewTask { title: "通知".into(), phase: Some(DevPhase::Qa), ..Default::default() }).unwrap();
+        // 受け入れ要件を確かめていない段階は、全項目が残りとして出る
+        let brief = stage_brief(&core, &t).unwrap().unwrap();
+        assert!(brief.starts_with("今の段階は「QA」（この仕事が踏む 6 段階の 5 番目）。") && brief.contains("（まだ確かめていない）"), "{brief}");
+        // 保存してある結果のうち、ok の項目は残りから外れ、要修正は直すことと一緒に出る
+        let items: Vec<String> = phases::acceptance_for(t.stages(), DevPhase::Qa, None).iter().map(|i| i.id.clone()).collect();
+        assert!(items.len() >= 2, "{items:?}");
+        core.store.save_task_checks(t.id, DevPhase::Qa, &[res(&items[0], CheckStatus::Ok), res(&items[1], CheckStatus::Ng)]).unwrap();
+        let brief = stage_brief(&core, &t).unwrap().unwrap();
+        assert!(!brief.contains(&format!("- qa:{} ", items[0])) && brief.contains(&format!("- qa:{} ", items[1])) && brief.contains("（前回は要修正: e2e を直す）"), "{brief}");
+        assert!(brief.contains(&format!("受け入れ要件 {} 項目のうち、残りは {} 項目", items.len(), items.len() - 1)), "{brief}");
+        // 段階の無いチケット・PR のレビューのチケットには添えない
+        let plain = core.store.create_task(NewTask { title: "調査".into(), ..Default::default() }).unwrap();
+        assert_eq!(stage_brief(&core, &plain).unwrap(), None);
+        let gate = core.store.create_task(NewTask { title: "レビュー".into(), source: Some(gate::SOURCE_GATE.into()), phase: Some(DevPhase::Review), ..Default::default() }).unwrap();
+        assert_eq!(stage_brief(&core, &gate).unwrap(), None);
+        // 既定の図では実行役の前に「開発の段階」があり、外す（無効にする）と添えない
+        let mut wf = workflow::default_workflow();
+        assert_eq!(upstream(&wf, "worker", NodeKind::Stages).iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["stages"]);
+        node_mut(&mut wf, "stages").enabled = false;
+        assert!(upstream(&wf, "worker", NodeKind::Stages).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_gate_before_the_worker_holds_tasks_until_its_conditions_hold() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let sw = Sw::read(&core).unwrap();
+        // Claude Desktop の会話があるチケット（claude が無くても、すぐ促せる）
+        let t = stuck(&core, "待つ", TaskStatus::Blocked, Executor::Desktop);
+        core.store.update_task(t.id, TaskPatch { session_id: Some("s".into()), ..Default::default() }).unwrap();
+        let gate = |core: &Core, config: Value| {
+            let mut wf = workflow::default_workflow();
+            node_mut(&mut wf, "ready").config = config.as_object().unwrap().clone();
+            core.store.set_workflow(Some(&workflow::validate(wf).unwrap())).unwrap();
+            engine_workflow(core).unwrap()
+        };
+        core.store.queue_work(t.id, "worker", "直して").unwrap();
+        // 足したルールを満たすまで、順番待ちのまま
+        let wf = gate(&core, json!({ "rules": [{ "field": "title", "op": "contains", "value": "急ぎ" }] }));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string())]);
+        // 5時間枠の使用率が、遂行の条件で決めた値以上の間も待つ（実行役の上限 95% より手前で止められる）
+        core.update_engine(|e| e.rate_limit_utilization = Some(0.7));
+        let wf = gate(&core, json!({ "rate_ceiling": 60 }));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        // 上限は遂行の条件の値だけで決まる（後ろの実行役の上限 95% は使わない）
+        core.update_engine(|e| e.rate_limit_utilization = Some(0.97));
+        let wf = gate(&core, json!({ "rate_ceiling": 100 }));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+        core.update_engine(|e| e.rate_limit_utilization = Some(0.7));
+        assert_eq!(queued_work(&core), vec![]);
+        // 昔の実行役の id（今は指示を決める部品）が入れたチケットは、捨てずに図の実行役が引き受ける。推進役が入れたチケットも同じ条件で待つ
+        // （前のチケットは Claude Desktop へ依頼を送っている最中なので、別のチケットで確かめる）
+        let t = stuck(&core, "引き継ぐ", TaskStatus::Blocked, Executor::Desktop);
+        core.store.update_task(t.id, TaskPatch { session_id: Some("s2".into()), ..Default::default() }).unwrap();
+        core.store.queue_work(t.id, "fix_it", "直して").unwrap();
+        let wf = gate(&core, json!({ "rate_ceiling": 60 }));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert_eq!(queued_work(&core), vec![(t.id, "fix_it".to_string())]);
+        core.store.unqueue_work(t.id).unwrap();
+        core.store.queue_work(t.id, PUSHED, "直して").unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        let wf = gate(&core, json!({}));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+    }
+
+    fn agent_on(core: &Core) {
+        core.store
+            .update_settings(crate::models::SettingsPatch { onboarding_done: Some(true), autopilot: Some(true), ..Default::default() })
+            .unwrap();
+    }
+
+    fn stuck(core: &Core, title: &str, status: TaskStatus, executor: Executor) -> Task {
+        // 段階を踏まないと決まっているチケット（計画役を通らない）
+        let t = core.store.create_task(NewTask { title: title.into(), executor: Some(executor), plan: Some(vec![]), ..Default::default() }).unwrap();
+        let patch = TaskPatch {
+            status: Some(status),
+            needs: (status == TaskStatus::NeedsYou).then(|| "結果を確認してください".into()),
+            blocker: (status == TaskStatus::Blocked).then(|| "api#1 のマージ待ち".into()),
+            ..Default::default()
+        };
+        core.store.update_task(t.id, patch).unwrap()
+    }
+
+    /// AI エージェント node にたまったチケット（id, 渡す理由）
+    /// 実行役の順番待ち（チケットと、動かすと決めたノード）
+    fn queued_work(core: &Core) -> Vec<(i64, String)> {
+        core.store.queued_work().unwrap().into_iter().map(|w| (w.task_id, w.worker)).collect()
+    }
+
+    fn instructions(core: &Core, id: i64) -> String {
+        core.store.queued_work().unwrap().into_iter().find(|w| w.task_id == id).map(|w| w.instructions).unwrap_or_default()
+    }
+
+    fn queued(core: &Core, node: &str) -> Vec<(i64, String)> {
+        core.agent_queue.lock().unwrap().get(node).map(|q| q.iter().filter_map(|i| Some((i.task?, i.note.clone()))).collect()).unwrap_or_default()
+    }
+
+    /// AI エージェント node にたまった GitHub の変化
+    fn queued_changes(core: &Core, node: &str) -> Vec<String> {
+        core.agent_queue
+            .lock()
+            .unwrap()
+            .get(node)
+            .map(|q| q.iter().filter_map(|i| i.fields.get("text").and_then(Value::as_str).map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+
+    fn save(core: &Core, f: impl FnOnce(&mut Workflow)) {
+        // 平らに展開した既定の図を組み替える（ファンクションの境を気にせずに線を足せる。昔の保存と同じ形）
+        let mut wf = workflow::default_workflow().flatten().unwrap();
+        f(&mut wf);
+        core.store.set_workflow(Some(&workflow::validate(wf).unwrap())).unwrap();
+    }
+
+    fn remove(wf: &mut Workflow, id: &str) {
+        wf.nodes.retain(|n| n.id != id);
+        wf.edges.retain(|e| e.from != id && e.to != id);
+    }
+
+    fn node_mut<'a>(wf: &'a mut Workflow, id: &str) -> &'a mut Node {
+        wf.nodes.iter_mut().find(|n| n.id == id).unwrap()
+    }
+
+    fn rules(node: &mut Node, rules: Value) {
+        node.config.insert("rules".into(), rules);
+    }
+
+    /// 今の図の5分ごとのきっかけを、GitHub を obs と見た体で流す（GitHub の変化・ブロックのチケット）
+    async fn beat(core: &SharedCore, obs: Observation) {
+        let wf = engine_workflow(core).unwrap();
+        let mut w = Walk::new(core, &wf, Sw::read(core).unwrap());
+        if let Some(g) = wf.node("github") {
+            w.observed(g, &wf.node("every_5min").unwrap().text("note"), obs).await.unwrap();
+        }
+        if let Some(b) = wf.node("blocked") {
+            w.step(b, "in", Batch::tick(String::new(), false)).await.unwrap();
+        }
+        w.finish();
+    }
+
+    #[tokio::test]
+    async fn github_changes_reach_the_collector_but_pending_results_and_the_first_look_do_not() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let base = obs_with(pr("SUCCESS"));
+        // 初回: 基準を作るだけで流さない
+        beat(&core, base.clone()).await;
+        let st = core.store.get_automaton().unwrap();
+        assert_eq!(st.baselines.get("github"), Some(&base));
+        assert!(st.last_beat_at.is_some() && core.engine.lock().unwrap().last_beat_at.is_some());
+        assert!(queued_changes(&core, "collector").is_empty());
+        // CI が実行中に入っても流さず、基準は前回の結果のまま
+        beat(&core, obs_with(pr("PENDING"))).await;
+        assert_eq!(core.store.get_automaton().unwrap().baselines.get("github"), Some(&base));
+        // 落ちたら変化として収集役にためる。収集役が動いている・claude が使えない間もためたまま（変化を捨てない）
+        beat(&core, obs_with(pr("FAILURE"))).await;
+        assert_eq!(queued_changes(&core, "collector"), vec!["PR o/r#7「直す」 の CI: SUCCESS → FAILURE"]);
+        let wf = engine_workflow(&core).unwrap();
+        assert_eq!(flush_agents(&core, &wf, Sw::read(&core).unwrap(), None).await.unwrap(), 0, "claude が無い");
+        assert_eq!(queued_changes(&core, "collector").len(), 1);
+        assert!(core.engine.lock().unwrap().nodes.contains_key("github"), "働いたノードを画面に出す");
+    }
+
+    #[tokio::test]
+    async fn the_github_node_reports_only_what_it_is_set_to_watch() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        save(&core, |wf| {
+            node_mut(wf, "github").config.insert("pr_ci".into(), json!(false));
+        });
+        beat(&core, obs_with(pr("SUCCESS"))).await;
+        beat(&core, obs_with(pr("FAILURE"))).await;
+        assert!(queued_changes(&core, "collector").is_empty(), "CI は見ない設定");
+        let f = DiffFilter { pr_ci: false, ..DiffFilter::ALL };
+        let mut reviewed = pr("FAILURE");
+        reviewed.review = "APPROVED".into();
+        assert_eq!(diff_with(&obs_with(pr("SUCCESS")), &obs_with(reviewed), &f).len(), 1, "レビューは見る");
+    }
+
+    #[test]
+    fn a_task_that_stops_goes_to_the_pusher_before_the_human() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "止まった", TaskStatus::NeedsYou, Executor::Background);
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher"), vec![(t.id, "止まったばかり".to_string())]);
+        // 同じチケットが何度止まっても1件にまとまる
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher").len(), 1);
+        // 完了の知らせでは回さない
+        let done = stuck(&core, "終わった", TaskStatus::Done, Executor::Background);
+        core.toast("done", "x", Some(done.id));
+        assert_eq!(queued(&core, "pusher").len(), 1);
+        for id in ["settled", "pushable", "push_cap", "pusher"] {
+            assert!(core.engine.lock().unwrap().nodes.contains_key(id), "{id} を働いたノードとして出す");
+        }
+    }
+
+    #[test]
+    fn the_pusher_leaves_alone_what_others_own() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        // 秘書が結果を待っているチケット（秘書が受け答えする）
+        let awaited = stuck(&core, "秘書が待つ", TaskStatus::NeedsYou, Executor::Background);
+        core.secretary.await_result(awaited.id);
+        core.toast("needs_you", "x", Some(awaited.id));
+        // PR レビューのチケット（検品の仕組みが回す）
+        let gate_task = core.store.create_task(NewTask { title: "検品".into(), source: Some(gate::SOURCE_GATE.into()), ..Default::default() }).unwrap();
+        core.store.update_task(gate_task.id, TaskPatch { status: Some(TaskStatus::NeedsYou), ..Default::default() }).unwrap();
+        core.toast("needs_you", "x", Some(gate_task.id));
+        // 人が手で止めたチケット
+        let stopped = stuck(&core, "止めた", TaskStatus::Blocked, Executor::Background);
+        let blocker = format!("手動で停止しました{}", orchestrator::STOPPED_BLOCKER_SUFFIX);
+        core.store.update_task(stopped.id, TaskPatch { blocker: Some(blocker), ..Default::default() }).unwrap();
+        core.toast("blocked", "x", Some(stopped.id));
+        // 見張り中のブロック（トークンを使わずに見張る）
+        let watched = stuck(&core, "見張り中", TaskStatus::Blocked, Executor::Background);
+        core.store.set_watch(watched.id, Some(&Watch { url: PR_URL.into(), until: WatchUntil::Merged })).unwrap();
+        core.toast("blocked", "x", Some(watched.id));
+        assert_eq!(queued(&core, "pusher"), vec![]);
+        // 自動実行が OFF なら流さない
+        let (off, _) = core_with_sink();
+        let t = stuck(&off, "OFF", TaskStatus::NeedsYou, Executor::Background);
+        off.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&off, "pusher"), vec![]);
+    }
+
+    #[test]
+    fn pushing_without_progress_has_a_ceiling_then_the_human_owns_it() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "進まない", TaskStatus::NeedsYou, Executor::Background);
+        for _ in 0..2 {
+            core.store.add_event(t.id, "push", "次の一手").unwrap();
+        }
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher"), vec![], "上限に達したら推進役に回さない");
+        assert_eq!(core.store.drive_stats("").unwrap().handed_off, 1);
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().needs.as_deref(), Some("結果を確認してください"), "人への頼みはそのまま");
+        // 人に回した後は、人の返事（前進）が来るまで何度止まっても回さない
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(core.store.drive_stats("").unwrap().handed_off, 1);
+        core.store.add_event(t.id, "note", "自分: B案で").unwrap();
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher"), vec![(t.id, "止まったばかり".to_string())], "人が返事をしたらまた推進役が見る");
+    }
+
+    #[tokio::test]
+    async fn pushing_hands_the_task_to_the_worker_with_the_pushers_instructions() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "人の担当", TaskStatus::NeedsYou, Executor::Human);
+        let err = push_task(&core, t.id, "PR を作る", None).await.unwrap_err();
+        assert!(err.to_string().contains("executor=background"), "{err}");
+        let pushed = push_task(&core, t.id, "設定変更の PR を作る", Some(Executor::Background)).await.unwrap();
+        assert_eq!(pushed.executor, Executor::Background);
+        // 推進役の指示で実行役に渡す（同時実行の上限を守るため、空き枠ができ次第動かす）
+        assert_eq!(queued_work(&core), vec![(t.id, "push".to_string())]);
+        let next = instructions(&core, t.id);
+        assert!(next.contains("推進役が送っています。利用者の返事ではありません") && next.ends_with("設定変更の PR を作る"), "{next}");
+        assert_eq!(core.store.drive_stats("").unwrap().pushed, 1);
+        assert!(push_task(&core, t.id, "PR を直す", None).await.is_err(), "実行役に渡し済みのチケットは重ねて扱わない");
+        let fresh = stuck(&core, "新着", TaskStatus::Todo, Executor::Background);
+        assert!(push_task(&core, fresh.id, "  ", None).await.is_err(), "空の指示は断る");
+    }
+
+    #[test]
+    fn handing_off_narrows_the_ask_and_does_not_loop_back_to_the_pusher() {
+        let (core, sink) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "承認待ち", TaskStatus::NeedsYou, Executor::Background);
+        let h = hand_off_task(&core, t.id, "PR #1080 を approve してマージしてください").unwrap();
+        assert_eq!((h.status, h.needs.as_deref()), (TaskStatus::NeedsYou, Some("PR #1080 を approve してマージしてください")));
+        assert!(sink.names().iter().any(|n| n == crate::events::TOAST), "人には知らせる");
+        assert_eq!(queued(&core, "pusher"), vec![], "人に回したものを推進役に戻さない");
+        assert!(hand_off_task(&core, t.id, " ").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_watched_pr_reaching_its_state_has_the_worker_continue() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let bg = stuck(&core, "AI が待つ", TaskStatus::Blocked, Executor::Background);
+        let human = stuck(&core, "人が待つ", TaskStatus::Blocked, Executor::Human);
+        let other = stuck(&core, "まだ", TaskStatus::Blocked, Executor::Background);
+        let merged = Watch { url: PR_URL.into(), until: WatchUntil::Merged };
+        core.store.set_watch(bg.id, Some(&merged)).unwrap();
+        core.store.set_watch(human.id, Some(&merged)).unwrap();
+        core.store.set_watch(other.id, Some(&Watch { url: "https://github.com/o/r/pull/8".into(), until: WatchUntil::Merged })).unwrap();
+        let mut obs = Observation::default();
+        obs.watched.insert(PR_URL.into(), WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
+        obs.watched.insert("https://github.com/o/r/pull/8".into(), WatchedState { state: "OPEN".into(), checks: "SUCCESS".into() });
+        beat(&core, obs).await;
+
+        // 待っていたことを書いた指示で、実行役に続きをさせる
+        assert_eq!(queued_work(&core), vec![(bg.id, "worker".to_string())]);
+        assert!(instructions(&core, bg.id).contains(&format!("待っていたこと（{PR_URL} がマージ）が起きた")), "{}", instructions(&core, bg.id));
+        // 担当が人のままでは着手されないので、推進役に担当を見直させる
+        assert_eq!(queued(&core, "pusher"), vec![(human.id, "待っていたことが起きたが、担当が AI ではない".to_string())]);
+        assert_eq!(core.store.get_task(other.id).unwrap().unwrap().status, TaskStatus::Blocked, "まだ満たさないものは待つ");
+        // 見張りは比べる様子に入れない
+        assert!(core.store.get_automaton().unwrap().baselines["github"].watched.is_empty());
+    }
+
+    #[test]
+    fn watched_states_are_read_from_the_same_gh_call() {
+        let watched = vec![PR_URL.to_string(), ISSUE_URL.to_string(), "https://github.com/o/gone/pull/1".to_string()];
+        let args = gh_args(&[], &watched);
+        let q = &args[3];
+        assert!(q.contains("$w0: URI!") && q.contains("w2: resource(url: $w2)"), "{q}");
+        assert!(args.windows(2).any(|w| w == ["-f".to_string(), format!("w1={ISSUE_URL}")]));
+        let json = r#"{"data":{"viewer":{"login":"me"},"prs":{"nodes":[]},"assigned":{"issueCount":0,"nodes":[]},
+          "w0":{"state":"MERGED","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},
+          "w1":{"state":"OPEN"},"w2":null},
+          "errors":[{"type":"NOT_FOUND","path":["w2"],"message":"x"}]}"#;
+        let o = parse_observation(json, &[], &watched).unwrap();
+        assert_eq!(o.watched[PR_URL], WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
+        assert_eq!(o.watched[ISSUE_URL], WatchedState { state: "OPEN".into(), checks: String::new() });
+        assert!(!o.watched.contains_key("https://github.com/o/gone/pull/1"), "見られない見張りは1件だけ飛ばす");
+    }
+
+    #[test]
+    fn watch_targets_are_github_prs_and_issues_with_a_reachable_state() {
+        assert_eq!(normalize_watch_url("https://github.com/o/r/pull/12#issuecomment-1"), Some("https://github.com/o/r/pull/12".into()));
+        assert_eq!(normalize_watch_url("https://github.com/o/r/issues/3"), Some(ISSUE_URL.into()));
+        for bad in ["https://example.com/o/r/pull/1", "https://github.com/-o/r/pull/1", "https://github.com/o/r/pull/x", "https://github.com/o/r/tree/main"] {
+            assert_eq!(normalize_watch_url(bad), None, "{bad}");
+        }
+        assert_eq!(parse_watch(None, None).unwrap(), None);
+        assert!(parse_watch(Some(PR_URL), None).is_err(), "片方だけは断る");
+        assert!(parse_watch(Some(ISSUE_URL), Some("merged")).is_err(), "Issue はマージされない");
+        assert_eq!(parse_watch(Some(ISSUE_URL), Some("closed")).unwrap().unwrap().until, WatchUntil::Closed);
+        let open = WatchedState { state: "OPEN".into(), checks: "SUCCESS".into() };
+        assert!(open.satisfies(WatchUntil::ChecksPassed) && !open.satisfies(WatchUntil::Merged) && !open.satisfies(WatchUntil::Closed));
+        let closed = WatchedState { state: "CLOSED".into(), checks: String::new() };
+        assert!(closed.satisfies(WatchUntil::Closed) && !closed.satisfies(WatchUntil::Merged));
+    }
+
+    /// AI エージェントにたまった、チケットの無い項目の一言
+    fn queued_notes(core: &Core, node: &str) -> Vec<String> {
+        core.agent_queue.lock().unwrap().get(node).map(|q| q.iter().filter(|i| i.task.is_none()).map(|i| i.note.clone()).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn twelve_quiet_looks_in_a_row_make_the_rethinker_think_and_a_change_starts_the_count_over() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let quiet = obs_with(pr("SUCCESS"));
+        // 初めて見た時は、出ている PR を出た PR として伝える（変化なので数えない）
+        beat(&core, quiet.clone()).await;
+        for _ in 0..11 {
+            beat(&core, quiet.clone()).await;
+        }
+        assert_eq!(queued_notes(&core, "rethink"), Vec::<String>::new(), "11回ではまだ");
+        assert_eq!(core.store.get_automaton().unwrap().counters["quiet"], 11, "数えた回数は再起動しても残る");
+        // 変化があったら数え直す
+        beat(&core, obs_with(pr("FAILURE"))).await;
+        assert_eq!(core.store.get_automaton().unwrap().counters["quiet"], 0);
+        let still = obs_with(pr("FAILURE"));
+        for _ in 0..11 {
+            beat(&core, still.clone()).await;
+        }
+        assert_eq!(queued_notes(&core, "rethink"), Vec::<String>::new());
+        beat(&core, still.clone()).await;
+        assert_eq!(queued_notes(&core, "rethink"), vec![prompts::DEFAULT_NOTE_QUIET.to_string()], "12回続いたら見直し役に考えさせる");
+        assert_eq!(core.store.get_automaton().unwrap().counters["quiet"], 0, "達したら0に戻る");
+        assert!(core.engine.lock().unwrap().nodes.contains_key("quiet"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_ci_on_a_task_pr_goes_back_to_the_worker_and_other_changes_to_the_pushers() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = core.store.create_task(NewTask { title: "直す".into(), source_url: Some(PR_URL.into()), ..Default::default() }).unwrap();
+        core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::Blocked), ..Default::default() }).unwrap();
+        // PR レビューのチケットは扱うチケットに数えない
+        core.store.create_task(NewTask { title: "検品".into(), source: Some(gate::SOURCE_GATE.into()), source_url: Some(PR_URL.into()), ..Default::default() }).unwrap();
+        beat(&core, obs_with(pr("SUCCESS"))).await;
+        // CI が落ちた: 推進役を通さず、変化を書いた指示で実行役に直させる
+        beat(&core, obs_with(pr("FAILURE"))).await;
+        // 出ている PR は、同じ自動実行のスイッチでレビューにも回る
+        let review = core.store.get_pr_gate(PR_URL).unwrap().expect("レビューのチケット").task_id;
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (review, "worker".to_string())]);
+        let next = instructions(&core, t.id);
+        assert!(next.contains("このチケットの PR で次のことが起きました: PR o/r#7「直す」 の CI: SUCCESS → FAILURE"), "{next}");
+        assert!(queued(&core, "pusher").is_empty() && queued_changes(&core, "collector").is_empty(), "推進役・収集役は起こさない");
+        core.store.unqueue_work(t.id).unwrap();
+
+        // 承認された: 工程の無いチケットは推進役、工程の付いたチケットは開発の推進役に、変化を添えて渡す
+        let mut approved = pr("FAILURE");
+        approved.review = "APPROVED".into();
+        beat(&core, obs_with(approved.clone())).await;
+        assert_eq!(queued(&core, "pusher"), vec![(t.id, "GitHub で変化があった".to_string())]);
+        core.store.update_task(t.id, TaskPatch { phase: Some(Some(crate::models::DevPhase::Qa)), plan: Some(phases::default_rules()), ..Default::default() }).unwrap();
+        let mut commented = approved;
+        commented.others_at = "2026-12-18T01:00:00Z".into();
+        beat(&core, obs_with(commented)).await;
+        assert_eq!(queued(&core, "dev_pusher"), vec![(t.id, "GitHub で変化があった".to_string())]);
+        let q = core.agent_queue.lock().unwrap();
+        let item = &q["dev_pusher"][0];
+        assert_eq!((item.fields["change"].as_str(), item.fields["phase"].as_str()), (Some("pr_comment"), Some("qa")));
+        let line = task_line(&core.store.get_task(t.id).unwrap().unwrap(), item);
+        assert!(line.contains("\"phase\":\"QA\"") && line.contains("自分以外から新しいコメント"), "{line}");
+    }
+
+    #[test]
+    fn schedules_of_a_minute_or_more_keep_their_interval_across_restarts() {
+        let (core, _) = core_with_sink();
+        let wf = workflow::default_workflow();
+        let slow = wf.node("every_5min").unwrap();
+        assert!(Clock::default().due(&core, slow).unwrap());
+        assert!(!Clock::default().due(&core, slow).unwrap(), "再起動しても5分たつまで動かない");
+        let fast = wf.node("every_10sec").unwrap();
+        let mut clock = Clock::default();
+        assert!(clock.due(&core, fast).unwrap());
+        assert!(!clock.due(&core, fast).unwrap());
+    }
+
+
+    #[tokio::test]
+    async fn new_tasks_are_started_only_as_the_workflow_says() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let review = core.store.create_task(NewTask { title: "検品".into(), source: Some(gate::SOURCE_GATE.into()), plan: Some(vec![]), ..Default::default() }).unwrap();
+        let human = stuck(&core, "人", TaskStatus::Todo, Executor::Human);
+        // 条件が通したチケットだけが「実行役: 新着のチケットに着手する」に届く
+        let wf = engine_workflow(&core).unwrap();
+        let globals = global_fields(&core).unwrap();
+        let startable = wf.node("startable").unwrap();
+        let watched = BTreeMap::new();
+        let pass = |t: &Task| filter_holds(startable, &task_item(&core, t, "", &watched).unwrap(), &globals);
+        let bg = stuck(&core, "AI", TaskStatus::Todo, Executor::Background);
+        assert!(pass(&bg));
+        assert!(pass(&review), "PR レビューのチケットも同じ条件で着手させる");
+        assert!(!pass(&human));
+        // 届いたチケットは、チケットの中身から作る最初の指示で順番待ちに入る
+        let mut w = Walk::new(&core, &wf, Sw::read(&core).unwrap());
+        w.step(wf.node("todo").unwrap(), "in", Batch::tick(String::new(), false)).await.unwrap();
+        // PR レビューのチケットも、自動実行のスイッチで同じように着手する
+        assert_eq!(queued_work(&core), vec![(review.id, "worker".to_string()), (bg.id, "worker".to_string())]);
+        assert_eq!(instructions(&core, bg.id), "");
+    }
+
+    /// 新着のチケットを1回見る（10秒ごとの刻みの、新着の分）
+    async fn look_at_new_tasks(core: &SharedCore) {
+        let wf = engine_workflow(core).unwrap();
+        let mut w = Walk::new(core, &wf, Sw::read(core).unwrap());
+        w.step(wf.node("todo").unwrap(), "in", Batch::tick(String::new(), false)).await.unwrap();
+        w.finish();
+    }
+
+    fn undecided(core: &Core, title: &str) -> Task {
+        core.store.create_task(NewTask { title: title.into(), executor: Some(Executor::Background), ..Default::default() }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_task_without_stages_goes_to_the_planner_first_and_starts_once_decided() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = undecided(&core, "通知の文言を直す");
+        let decided = stuck(&core, "返信する", TaskStatus::Todo, Executor::Background);
+        // 段階が決まっているチケットはそのまま着手へ、未決定のチケットは計画役へ（実行役には流さない）
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), vec![(decided.id, "worker".to_string())]);
+        assert_eq!(queued(&core, "planner").iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![t.id]);
+        // 計画役に渡る前に何度見ても、1件のまま・人にも回さない
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued(&core, "planner").len(), 1);
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
+
+        // 計画役が plan_task で決めた（mcp の道具と同じ道）
+        core.agent_queue.lock().unwrap().clear();
+        let types = core.store.get_settings().unwrap().phase_rules;
+        let plan = phases::resolve_plan(&types, &[], serde_json::from_value(json!([{ "label": "直す", "acceptance": [{ "title": "直っている" }] }, "review"])).unwrap()).unwrap();
+        phases::set_plan(&core, t.id, plan, None, "計画役").unwrap();
+        // 計画役が終わると、渡してあったチケットが出口から流れ、決まったチケットは見回りを待たずに着手へ入る
+        core.agent_given.lock().unwrap().insert("planner".into(), vec![t.id]);
+        let wf = engine_workflow(&core).unwrap();
+        agents_done(&core, &wf, Sw::read(&core).unwrap()).await.unwrap();
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (decided.id, "worker".to_string())], "ボードの並び順");
+        assert!(core.agent_given.lock().unwrap().is_empty(), "出口から流すのは1回だけ");
+        // 次の見回りでも同じ（二重に入れない）。計画役にはもう渡さない
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (decided.id, "worker".to_string())], "ボードの並び順");
+        assert!(queued(&core, "planner").is_empty());
+    }
+
+    #[cfg_attr(windows, ignore = "偽の claude がシェルスクリプトなので Windows では動かせない")]
+    #[tokio::test]
+    async fn a_task_the_planner_left_undecided_goes_to_the_human_not_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::state::testing::core_with_fake_claude(dir.path(), "sleep 5");
+        crate::mcp::serve(core.clone()).await.unwrap();
+        agent_on(&core);
+        let t = undecided(&core, "何かいい感じにする");
+        look_at_new_tasks(&core).await;
+        // 計画役を起こすと、渡したチケットに印が付く
+        let wf = engine_workflow(&core).unwrap();
+        let planner = wf.node("planner").unwrap();
+        let items = core.agent_queue.lock().unwrap().remove("planner").unwrap();
+        assert!(run_one(&core, planner, &items).unwrap());
+        assert_eq!(core.store.count_events_since_progress(t.id, PLAN_ASKED, "").unwrap(), 1);
+        // 計画役が動いている間は、渡し直さない・人にも回さない（今まさに決めているかもしれない）
+        assert!(core.runs.is_agent_running("planner"));
+        look_at_new_tasks(&core).await;
+        assert!(queued(&core, "planner").is_empty());
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
+        // 計画役が終わると、渡したチケットが出口から流れる。決まっていないチケットは「段階が決まった？」で止まり、実行役へは流れない
+        // 計画役が決めずに終わった: 黙って段階なしにせず、人に回す。実行役へは流さない
+        core.runs.end_agent("planner");
+        assert_eq!(core.agent_given.lock().unwrap().get("planner"), Some(&vec![t.id]), "起こした時に、渡したチケットを覚えている");
+        agents_done(&core, &wf, Sw::read(&core).unwrap()).await.unwrap();
+        assert!(queued_work(&core).is_empty(), "決まっていないチケットは「計画役が段階を決めた？」で止まる");
+        look_at_new_tasks(&core).await;
+        let asked = core.store.get_task(t.id).unwrap().unwrap();
+        assert_eq!((asked.status, asked.needs.as_deref(), asked.plan.clone()), (TaskStatus::NeedsYou, Some(prompts::PLAN_UNDECIDED), None));
+        assert!(queued_work(&core).is_empty() && queued(&core, "planner").is_empty());
+        look_at_new_tasks(&core).await;
+        assert!(queued(&core, "planner").is_empty(), "人に回したチケットは、もう新着ではない");
+
+        // 人が詳細パネルで段階を決めると、新着に戻って着手へ流れる
+        phases::set_plan(&core, t.id, vec![], None, "利用者").unwrap();
+        let back = core.store.get_task(t.id).unwrap().unwrap();
+        assert_eq!((back.status, back.needs, back.plan), (TaskStatus::Todo, None, Some(vec![])));
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string())]);
+    }
+
+    /// 計画役の質問に人が返事をすると、質問と返事がチケットに残り、計画役がもう一度決める
+    #[tokio::test]
+    async fn an_answer_to_the_planners_question_goes_back_to_the_planner() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::state::testing::core_with_fake_claude(dir.path(), "sleep 5");
+        crate::mcp::serve(core.clone()).await.unwrap();
+        agent_on(&core);
+        let t = undecided(&core, "例の画面を直す");
+        core.store.add_event(t.id, PLAN_ASKED, "計画役が段階を決める").unwrap();
+        ask_human_to_plan(&core, &t, &prompts::plan_failed("どの画面ですか")).unwrap();
+        assert!(orchestrator::reply_to_task(&core, t.id, " ".into()).await.is_err());
+        let back = orchestrator::reply_to_task(&core, t.id, "注文一覧です".into()).await.unwrap();
+        assert_eq!((back.status, back.needs.clone(), back.plan.clone()), (TaskStatus::Todo, None, None));
+        assert!(back.detail.ends_with("## 着手前の質問と利用者の返事\n質問: どの画面ですか\n\n返事: 注文一覧です"), "{}", back.detail);
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued(&core, "planner").len(), 1, "人に回し直さず、計画役に渡す");
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
+    }
+
+    #[cfg_attr(windows, ignore = "偽の claude がシェルスクリプトなので Windows では動かせない")]
+    #[tokio::test]
+    async fn a_crashed_planner_is_told_to_the_human_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::state::testing::core_with_fake_claude(dir.path(), "echo 'Error: MCP tool not found.' >&2; exit 1");
+        crate::mcp::serve(core.clone()).await.unwrap();
+        agent_on(&core);
+        let t = undecided(&core, "通知の文言を直す");
+        look_at_new_tasks(&core).await;
+        let wf = engine_workflow(&core).unwrap();
+        let items = core.agent_queue.lock().unwrap().remove("planner").unwrap();
+        assert!(run_one(&core, wf.node("planner").unwrap(), &items).unwrap());
+        for _ in 0..200 {
+            if !core.runs.is_agent_running("planner") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        look_at_new_tasks(&core).await;
+        let asked = core.store.get_task(t.id).unwrap().unwrap();
+        let needs = asked.needs.unwrap_or_default();
+        assert_eq!(asked.status, TaskStatus::NeedsYou);
+        assert!(needs.contains("失敗しました: Error: MCP tool not found."), "決められなかったのではなく、落ちたと分かる: {needs}");
+        // 人が段階を決めると、新着に戻る
+        phases::set_plan(&core, t.id, vec![], None, "利用者").unwrap();
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
+    }
+
+    #[tokio::test]
+    async fn the_worker_does_not_start_a_new_task_whose_stages_are_undecided() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let sw = Sw::read(&core).unwrap();
+        // Claude Desktop の会話があるチケット（claude が無くても、すぐ促せる）
+        let desktop = |title: &str, plan: Option<Vec<crate::models::PhaseRule>>, source: Option<&str>| {
+            let t = core
+                .store
+                .create_task(NewTask { title: title.into(), executor: Some(Executor::Desktop), plan, source: source.map(str::to_string), ..Default::default() })
+                .unwrap();
+            core.store.update_task(t.id, TaskPatch { session_id: Some("s".into()), ..Default::default() }).unwrap();
+            core.store.queue_work(t.id, "worker", "進めて").unwrap();
+            t
+        };
+        let t = desktop("未決定", None, None);
+        let wf = engine_workflow(&core).unwrap();
+        // 図に計画役がある間は、決まるのを待つ
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string())]);
+        // 決まれば動かす（段階なしと決めても）
+        phases::set_plan(&core, t.id, vec![], None, "利用者").unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+
+        // 計画役の居ない図（前に保存した図）では、待っても決まらないので人に回す
+        let u = desktop("未決定2", None, None);
+        save(&core, |wf| remove(wf, "planner"));
+        let old = engine_workflow(&core).unwrap();
+        assert_eq!(flush_workers(&core, &old, sw).await.unwrap(), 0);
+        let asked = core.store.get_task(u.id).unwrap().unwrap();
+        assert_eq!((asked.status, asked.needs.as_deref()), (TaskStatus::NeedsYou, Some(prompts::PLAN_NO_PLANNER)));
+        assert!(queued_work(&core).is_empty());
+        // PR のレビュー・修正のチケットは、段階の決まりの外
+        desktop("修正", None, Some(gate::SOURCE_FIX));
+        assert_eq!(flush_workers(&core, &old, Sw::read(&core).unwrap()).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_waiting_for_its_review_is_not_resumed_by_the_watch_or_the_pushers() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "レビュー待ち", TaskStatus::Blocked, Executor::Background);
+        let blocker = gate::wait_for_review(&core, t.id, PR_URL).unwrap();
+        let t = core.store.update_task(t.id, TaskPatch { blocker: Some(blocker), ..Default::default() }).unwrap();
+        let mut watched = BTreeMap::new();
+        let fields = task_fields(&core, &t, &watched).unwrap();
+        assert_eq!((fields["watching"].as_bool(), fields["watch_met"].as_bool(), fields["planned"].as_bool()), (Some(true), Some(false), Some(true)));
+        // PR が閉じても「待っていたことが起きた」にはしない（次の段階へ進めるのは gate::advance_reviewed）
+        watched.insert(PR_URL.to_string(), WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
+        let fields = task_fields(&core, &t, &watched).unwrap();
+        assert_eq!((fields["watching"].as_bool(), fields["watch_met"].as_bool()), (Some(true), Some(false)));
+        assert!(!pushable(&core, &t).unwrap());
+    }
+
+    #[test]
+    fn rules_compare_numbers_flags_text_and_choices() {
+        let r = |field: &str, op: &str, value: Value| Rule { field: field.into(), op: op.into(), value };
+        assert!(rule_holds(&r("pushes", "lt", json!(2)), Some(&json!(1))));
+        assert!(!rule_holds(&r("pushes", "lt", json!(2)), Some(&json!(2))));
+        assert!(rule_holds(&r("idle_min", "ge", json!(60)), Some(&json!(60))));
+        assert!(!rule_holds(&r("idle_min", "ge", json!(60)), None), "値が無ければ満たさない");
+        assert!(rule_holds(&r("paused", "is_false", Value::Null), None), "「でない」は値が無くても満たす");
+        assert!(rule_holds(&r("error", "contains", json!("529")), Some(&json!("API Error: 529 Overloaded"))));
+        assert!(rule_holds(&r("status", "in", json!(["needs_you", "blocked"])), Some(&json!("blocked"))));
+        assert!(rule_holds(&r("status", "not_in", json!(["done"])), Some(&json!("blocked"))));
+    }
+
+    #[test]
+    fn a_stopped_task_follows_the_saved_workflow() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        // 「チケットが要対応・ブロックになった」を要対応だけにすると、ブロックでは推進役に回らない
+        save(&core, |wf| {
+            node_mut(wf, "settled").config.insert("statuses".into(), json!(["needs_you"]));
+        });
+        let blocked = stuck(&core, "ブロック", TaskStatus::Blocked, Executor::Background);
+        core.toast("blocked", "x", Some(blocked.id));
+        assert_eq!(queued(&core, "pusher"), vec![]);
+        let needs = stuck(&core, "要対応", TaskStatus::NeedsYou, Executor::Background);
+        core.toast("needs_you", "x", Some(needs.id));
+        assert_eq!(queued(&core, "pusher"), vec![(needs.id, "止まったばかり".to_string())]);
+
+        // 条件のルールを差し替える: 再開の上限を 0 回にすると、推進役を通さずに人に回す
+        core.agent_queue.lock().unwrap().clear();
+        save(&core, |wf| rules(node_mut(wf, "push_cap"), json!([{ "field": "pushes", "op": "lt", "value": 0 }])));
+        let t = stuck(&core, "すぐ人へ", TaskStatus::NeedsYou, Executor::Background);
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher"), vec![]);
+        assert_eq!(core.store.drive_stats("").unwrap().handed_off, 1);
+
+        // 部品を組み替える: タイトルに「急ぎ」を含むチケットは、推進役に回さずに状態を変える
+        save(&core, |wf| {
+            wf.nodes.push(Node {
+                id: "urgent".into(),
+                kind: NodeKind::Filter,
+                title: "急ぎ".into(),
+                config: Map::from_iter([("rules".to_string(), json!([{ "field": "title", "op": "contains", "value": "急ぎ" }]))]),
+                x: 0.0,
+                y: 0.0,
+                enabled: true,
+                parent: String::new(),
+            });
+            wf.nodes.push(Node {
+                id: "to_todo".into(),
+                kind: NodeKind::TaskAction,
+                title: String::new(),
+                config: Map::from_iter([("op".to_string(), json!("set_status")), ("status".to_string(), json!("todo")), ("message".to_string(), json!("急ぎなので新着へ"))]),
+                x: 0.0,
+                y: 0.0,
+                enabled: true,
+                parent: String::new(),
+            });
+            wf.edges.retain(|e| e.from != "settled");
+            for (from, port, to) in [("settled", "out", "urgent"), ("urgent", "yes", "to_todo"), ("urgent", "no", "pushable")] {
+                wf.edges.push(workflow::Edge { from: from.into(), port: port.into(), to: to.into(), to_port: "in".into() });
+            }
+        });
+        let urgent = stuck(&core, "急ぎの返信", TaskStatus::NeedsYou, Executor::Human);
+        core.toast("needs_you", "x", Some(urgent.id));
+        let u = core.store.get_task(urgent.id).unwrap().unwrap();
+        assert_eq!((u.status, u.status_line.as_str()), (TaskStatus::Todo, "急ぎなので新着へ"));
+        assert_eq!(queued(&core, "pusher"), vec![]);
+
+        // 線を外すと、その先は動かない
+        save(&core, |wf| wf.edges.retain(|e| e.from != "settled"));
+        let t = stuck(&core, "線なし", TaskStatus::NeedsYou, Executor::Background);
+        core.toast("needs_you", "x", Some(t.id));
+        assert_eq!(queued(&core, "pusher"), vec![]);
+    }
+
+    #[test]
+    fn errors_are_retried_only_as_the_workflow_says() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "混雑", TaskStatus::Running, Executor::Background);
+        save(&core, |wf| {
+            rules(node_mut(wf, "transient"), json!([{ "field": "transient", "op": "is_true" }, { "field": "retries", "op": "lt", "value": 1 }]));
+            node_mut(wf, "retry").config.insert("backoff_min".into(), json!(5));
+        });
+        assert!(on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap());
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status_line, "5分後にやり直す");
+        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap(), "1回使い切ったら人に回す");
+        assert!(!on_run_error(&core, t.id, "boom").unwrap(), "一時的でないエラーはやり直さない");
+        // エラー文で分ける条件にも差し替えられる
+        core.store.add_event(t.id, "note", "自分: もう一度").unwrap();
+        save(&core, |wf| rules(node_mut(wf, "transient"), json!([{ "field": "error", "op": "contains", "value": "boom" }])));
+        assert!(on_run_error(&core, t.id, "boom").unwrap());
+        save(&core, |wf| remove(wf, "run_error"));
+        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap(), "きっかけが無ければ引き受けない");
+    }
+
+    #[tokio::test]
+    async fn a_request_needs_its_trigger_and_waits_while_the_agent_runs() {
+        let (core, _) = core_with_sink();
+        save(&core, |wf| remove(wf, "requested"));
+        let err = request_collect(&core).await.unwrap_err();
+        assert!(err.to_string().contains("「チャットで収集を頼まれた」のきっかけがありません"), "{err}");
+        core.store.set_workflow(None).unwrap();
+        assert!(core.runs.try_begin_agent("collector"));
+        assert!(!request_collect(&core).await.unwrap(), "動いている間は起こさず、ためておく（自動実行が OFF でも依頼は受ける）");
+        let q = core.agent_queue.lock().unwrap();
+        assert!(q["collector"].iter().any(|i| i.manual && i.note == prompts::DEFAULT_NOTE_REQUESTED));
+    }
+
+    #[tokio::test]
+    async fn agents_skip_tasks_that_are_already_running_or_done() {
+        let (core, _) = core_with_sink();
+        let wf = workflow::default_workflow();
+        let pusher = wf.node("pusher").unwrap();
+        let t = stuck(&core, "終わった", TaskStatus::Done, Executor::Background);
+        let item = task_item(&core, &t, "止まったばかり", &BTreeMap::new()).unwrap();
+        assert!(!run_one(&core, pusher, &[item]).unwrap(), "渡すチケットが無ければ起こさない");
+        assert_eq!(core.store.count_events_since_progress(t.id, "drive", "").unwrap(), 0);
+    }
+}
