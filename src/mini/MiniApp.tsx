@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type ComponentType, type MouseEvent, type 
 import { ArrowUpRight, Ban, CircleAlert, CircleCheck, CirclePlus, Info, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { BelphClient } from "../api/client";
 import type { Approval, Snapshot, Task, Toast, ToastKind } from "../api/types";
-import Sloth from "../components/Sloth";
+import BelphMark from "../components/BelphMark";
 import { APPROVAL_ARM_MS, approvalDetail } from "../lib/approval";
 import { computeOverview, type Overview } from "../lib/overview";
 import { useBelph } from "../state/useBelph";
@@ -84,7 +84,7 @@ export default function MiniApp({ client }: { client: BelphClient }) {
       <div className="mini-mascot">
         <div className="mini-grip" data-tauri-drag-region title="ドラッグで移動" />
         <button type="button" className="mini-mark" onClick={openBoard} title="ボードを開く" aria-label="ボードを開く">
-          <Sloth mood={overview?.mood ?? "sleeping"} size={22} />
+          <BelphMark mood={overview?.mood ?? "sleeping"} size={22} />
         </button>
       </div>
     </div>

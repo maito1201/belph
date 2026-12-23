@@ -272,7 +272,7 @@
   border-color: var(--line-focus);
 }
 
-.mini-mark .sloth__status {
+.mini-mark .belph-mark__status {
   stroke: var(--bg-panel);
 }
 

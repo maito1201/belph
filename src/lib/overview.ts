@@ -1,7 +1,7 @@
 // 「今どうなっているか」の要約。ヘッダーとミニ表示が使う。
 
 import type { Snapshot, Task } from "../api/types";
-import type { SlothMood } from "../components/Sloth";
+import type { MarkMood } from "../components/BelphMark";
 
 export interface Overview {
   running: number;
@@ -15,7 +15,7 @@ export interface Overview {
   externalBusy: number;
   /** 一言の要約（目安25字）。例: "2件実行中・要対応1件" */
   headline: string;
-  mood: SlothMood;
+  mood: MarkMood;
 }
 
 /** エラー文は吹き出しに収まるよう1行目の先頭だけ出す */
@@ -59,7 +59,7 @@ function headlineOf(s: Snapshot, c: Counts): string {
   return "タスクはありません";
 }
 
-function moodOf(s: Snapshot, c: Counts): SlothMood {
+function moodOf(s: Snapshot, c: Counts): MarkMood {
   const { lastError, secretaryBusy } = s.engine;
   const agents = Object.keys(s.engine.agents).length;
   if (lastError || c.pendingApprovals > 0 || c.needsYou > 0) return "alert";

@@ -2,7 +2,7 @@
 import { Info, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BelphClient } from "../api/client";
-import Sloth from "../components/Sloth";
+import BelphMark from "../components/BelphMark";
 import { computeOverview } from "../lib/overview";
 import { useBelph } from "../state/useBelph";
 import AutomationView from "./AutomationView";
@@ -40,7 +40,7 @@ export default function FullApp({ client }: { client: BelphClient }) {
   if (!snapshot) {
     return (
       <div className="full-loading">
-        <Sloth mood="sleeping" size={32} />
+        <BelphMark mood="sleeping" size={32} />
         <p>読み込み中</p>
       </div>
     );

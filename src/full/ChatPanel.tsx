@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 import type { ChatMessage } from "../api/types";
 import { ArrowUp, ChevronRight, LoaderCircle } from "lucide-react";
-import Sloth from "../components/Sloth";
+import BelphMark from "../components/BelphMark";
 import { formatTime } from "./board";
 import "./chat.css";
 
@@ -68,7 +68,7 @@ export default function ChatPanel(props: ChatPanelProps) {
       <div className="chat-log" ref={logRef} aria-live="polite">
         {messages.length === 0 && !streaming && (
           <div className="chat-empty">
-            <Sloth mood="sleeping" size={20} />
+            <BelphMark mood="sleeping" size={20} />
             <p>
               {onboarding
                 ? "最初に普段の業務を聞き取り、タスクの取得元を設定します。"
