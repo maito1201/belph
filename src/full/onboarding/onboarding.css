@@ -1,0 +1,287 @@
+/* 初期設定とパーソナライズ設定の対話の画面。上にステージ、下に帯。配置と動きだけを書き、色・線・角丸は tokens.css の変数と部品に任せる */
+
+/* ---------- 配置: ステージと帯は、画面中央の同じ列に置く ---------- */
+
+.ob-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ob-stage {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  min-height: 0;
+  view-transition-name: stage;
+}
+
+.ob-main > .ob-chat {
+  view-transition-name: chat;
+}
+
+.ob-scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* 最初の拍は、アイコンの後ろの光を帯の上まで続ける */
+.ob-scene.is-intro {
+  overflow: visible;
+}
+
+/* 利用者が段階を選んだ後は、下に隠れた項目まで送れる */
+.ob-scene.is-free {
+  overflow: hidden auto;
+}
+
+/* 中身は列の中央。下端を帯の境のすぐ上に固定し、行が足されたら上へ伸ばす（読む場所を拍ごとに動かさない） */
+.ob-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ob-scene > .ob-center {
+  height: 100%;
+}
+
+.ob-scene.is-free > .ob-center {
+  height: auto;
+  min-height: 100%;
+}
+
+.ob-center::before {
+  content: "";
+  flex: 1 0 12px;
+}
+
+.ob-center::after {
+  content: "";
+  flex: 0 0 8px;
+}
+
+.ob-pos {
+  flex: none;
+}
+
+.ob-w760 {
+  width: min(760px, calc(100% - 48px));
+}
+
+.ob-w1040 {
+  width: min(1040px, calc(100% - 48px));
+}
+
+.ob-stack {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+}
+
+/* ---------- 仕事1件の行（開発ビューの行の見た目）。図の下と、段階の型の上に出す ---------- */
+
+/* マスを右に寄せる（図では、遂行のノードの下に来る） */
+.ob-ticket .dev-steps {
+  justify-content: flex-end;
+  padding-right: 0;
+}
+
+.ob-ticket .dev-row-main,
+.ob-ticket .dev-cell {
+  cursor: default;
+  pointer-events: none;
+}
+
+.ob-ticket {
+  transition: opacity 320ms var(--ease);
+}
+
+/* 行の文とマスは、変わった所だけ薄く現れ直す */
+.ob-ticket .ob-swap {
+  animation: ob-fade 320ms var(--ease) backwards;
+}
+
+/* 文書と段階の行は、帯の発言と同じクラス名を使う。発言が現れる動きを、ステージの行には付けない */
+.ob-stage .ob-line:not([data-in]) {
+  animation: none;
+}
+
+/* ---------- 最初の拍: アイコンと、その後ろの淡い光 ---------- */
+
+.ob-hello {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  margin-bottom: -44px;
+}
+
+.ob-hello img {
+  position: relative;
+  display: block;
+}
+
+.ob-glow {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 560px;
+  height: 560px;
+  margin: -280px 0 0 -280px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in srgb, var(--fg-strong) 16%, transparent),
+    color-mix(in srgb, var(--fg-strong) 5%, transparent) 45%,
+    transparent
+  );
+  animation: ob-breathe 7s ease-in-out infinite;
+}
+
+/* 発言とボタンが消えるのに合わせて、アイコンも消す */
+.ob-stage.is-leaving .ob-scene {
+  opacity: 0;
+  transition: opacity 160ms var(--ease);
+}
+
+/* ---------- ボード: 列を下に詰めて、チケットを発言の近くに置く ---------- */
+
+.ob-scene > .board {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+.ob-scene .bcols {
+  min-height: 0;
+}
+
+.ob-scene .bcol-body {
+  padding-bottom: 0;
+}
+
+/* ---------- 動き ---------- */
+
+@keyframes ob-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-breathe {
+  0%,
+  100% {
+    opacity: 0.6;
+    transform: scale(0.97);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
+/* 場面が替わったら、次の場面は薄く現れる */
+.ob-scene.is-play {
+  animation: ob-fade 240ms var(--ease) backwards;
+}
+
+.ob-scene.is-play.is-intro {
+  animation-delay: 150ms;
+}
+
+/* 前の場面は、薄く消えてから外す */
+.ob-scene[data-exit] {
+  pointer-events: none;
+  animation: ob-off 240ms var(--ease) forwards;
+}
+
+@keyframes ob-off {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+/* ---------- ふだんの画面との行き来 ---------- */
+
+/* 帯は右のチャットの列と、ステージはボードの場所（入る時は設定のダイアログ）と、形を繋ぐ */
+::view-transition-group(chat),
+::view-transition-group(stage) {
+  animation-duration: 560ms;
+  animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+  overflow: clip;
+}
+
+::view-transition-group(chat) {
+  background: var(--bg-sidebar);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+::view-transition-group(stage) {
+  border-radius: var(--radius-m);
+}
+
+/* 中の絵は引き伸ばさない。前の絵が先に消え、形が変わり終える頃に次の絵が現れる */
+::view-transition-old(chat),
+::view-transition-new(chat),
+::view-transition-old(stage),
+::view-transition-new(stage) {
+  width: 100%;
+  height: 100%;
+  object-fit: none;
+  object-position: left top;
+}
+
+::view-transition-old(stage),
+::view-transition-new(stage) {
+  object-position: center top;
+}
+
+::view-transition-old(chat),
+::view-transition-old(stage) {
+  animation: ob-vt-out 180ms var(--ease) both;
+}
+
+::view-transition-new(chat),
+::view-transition-new(stage) {
+  animation: ob-vt-in 300ms var(--ease) 260ms both;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 240ms;
+}
+
+@keyframes ob-vt-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-vt-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-glow {
+    animation: none;
+  }
+
+  .ob-stage.is-leaving .ob-scene,
+  .ob-ticket {
+    transition: none;
+  }
+
+  .ob-ticket .ob-swap {
+    animation: none;
+  }
+}

@@ -1,6 +1,7 @@
 //! エージェントへの指示文（日本語）。担当: Agent F（prompts）
 
 use crate::models::{AutoPrompts, DevPhase, PhaseRule, Settings, Task, TaskStatus};
+use anyhow::{bail, Result};
 use chrono::Datelike;
 
 /// チケットに個人情報・認証情報を書かせないための共通の注意
@@ -48,7 +49,8 @@ Belph は、利用者の仕事をチケットにして AI に進めてもらう�
 状況は変わっているので、話す前に毎回ツールで見てください。覚えている内容だけで答えないでください。
 - チケット: mcp__belph__list_tasks と mcp__belph__get_task
 - 動いている Claude のセッション（Claude Desktop も含む）: mcp__belph__list_claude_sessions
-- 業務の説明、自動運転の設定、初回インタビューの状態、今の日時: mcp__belph__get_profile
+- 業務の説明、自動運転の設定、初期設定が済んだか、今の日時: mcp__belph__get_profile
+- 自走方針、段階の型と受け入れ要件、オートメーションのステップ: mcp__belph__get_personalization（part に autonomy / stages / automation のどれかを渡す。automation は、parent を省くと見取り図、parent にファンクションの id を渡すとその中の設定値と線）
 
 # 仕事の目的
 {OUTCOME_RULE}
@@ -85,7 +87,10 @@ background のチケットを利用者が自分で見たい時は、mcp__belph__
 - 「止めて」: mcp__belph__stop_task に理由を付けて止めます。もうやらない仕事なら、update_task で status=dropped にします。
 - 「仕事を拾ってきて」: collect_tasks_now を使います。
 - 設定の変更（自動運転・収集間隔・同時実行数・作業ディレクトリ・業務の説明・pstack・Claude Desktop の会話で進めるか（desktop_sessions））: mcp__belph__save_profile で変えます。
-- 「PR を見張って」「マージできる状態にして」: 自動運転が ON なら、もう動いています。利用者の open な PR ごとに確認役が調べ、直す所があれば別の担当が直して push し、もう一度調べます。直す場所は、desktop_sessions が ON なら Claude Desktop の会話、OFF なら裏の会話です。自動運転が OFF なら、PR ごとにトークンを使うことと、修正が push されることを伝え、了承をもらってから autopilot=true にします。PR のレビューだけ止めたいと言われたら、設定では止められないので、オートメーションの図の「PR レビューを回す」を無効にするよう案内してください。
+- 自走方針、段階の型と受け入れ要件の変更: 先に get_personalization で今の中身を読みます。自走方針は save_profile の autonomy（全文）、段階の型は mcp__belph__update_stage_type で変え、どこをどう変えたかを1〜2文で伝えます。
+- オートメーションのステップを足す・変える・消す:
+{AUTOMATION_EDIT}
+- 「PR を見張って」「マージできる状態にして」: 自動運転が ON なら、もう動いています。利用者の open な PR ごとに確認役が調べ、直す所があれば別の担当が直して push し、もう一度調べます。直す場所は、desktop_sessions が ON なら Claude Desktop の会話、OFF なら裏の会話です。自動運転が OFF なら、PR ごとにトークンを使うことと、修正が push されることを伝え、了承をもらってから autopilot=true にします。PR のレビューだけ止めたいと言われたら、get_personalization（part=automation）で名前が「PR レビューを回す」のノードの id を調べ、update_node で enabled=false にします。
 
 # 守ること
 - 自分で調べられることを利用者に聞いたり、push の承認を求めたりしないでください。利用者に聞くのは、調べても決められないことだけです。
@@ -95,8 +100,11 @@ background のチケットを利用者が自分で見たい時は、mcp__belph__
 - 利用者が個人情報や認証情報を貼ったら、記録せずに、扱いに気を付けるよう一言伝えてください。
 - 分からないことは推測で埋めずに、1つだけ短く聞いてください。
 
-# 初回インタビュー
-get_profile の onboardingDone が false の間は、Belph から届く手順に沿って1回に1問ずつ聞きます。途中で依頼が来たら、先にそちらに応えてから戻ってください。",
+# 初期設定とパーソナライズ設定
+初めて使う時の設定（初期設定）と、あとから設定を変える対話（パーソナライズ設定）は、Belph の画面が進めます。決めるのは、業務の説明、自走方針、オートメーション、段階と受け入れ要件の4つです。
+- 利用者の答えは、Belph からの内部メッセージに、場面と「やること」を付けて届きます。「やること」のとおりに道具で読み、保存して、何をしたかを1〜2文で言ってください。
+- 次に何を聞くかは画面が決めます。あなたから次の質問をしないでください。
+- 初期設定を終えるのは画面です。あなたは終わりにしません。",
         stages_on_create = stages_on_create(),
     )
 }
@@ -113,24 +121,9 @@ mcp__belph__get_task で結果を読み、元の依頼への答えを伝えて�
     )
 }
 
-/// 初回起動時に秘書へ送る（チャットには出さない）きっかけ
-pub fn interview_kickoff() -> String {
-    "\
-（Belph からの内部メッセージです。利用者には見えていません）
-初回インタビューを始めてください。利用者がふだんどんな仕事をしているかを聞き、仕事を拾うための説明書（work_profile）を作ります。
-
-1. 何も話さずに、mcp__belph__analyze_claude_history（days=30）で、利用者がふだん Claude に頼んでいることを調べます。
-2. Belph が何をするアプリかを2文で紹介します。続けて、履歴から分かった仕事の様子を1〜2文で伝えます。
-3. 足りないことを、1回に1つずつ、全部で5問くらいまで聞きます。履歴から見当がつくことは、「〜だと思いますが、合っていますか？」と確かめるだけにしてください。
-   - 役割
-   - 仕事がどこから来るか（GitHub のリポジトリや検索条件、Slack のチャンネル、Notion、決まった曜日の作業）
-   - AI に任せてよいことと、任せたくないこと
-   - 主な作業ディレクトリ
-   - 自動運転を ON にしてよいか（ON にすると、定期的に仕事を拾い、AI 担当のチケットを自動で始める）
-4. 聞き終えたら、mcp__belph__save_profile で work_profile（下の形）、default_cwd、autopilot（答えに合わせる）、onboarding_done=true を保存します。
-5. 「さっそく今のタスクを拾ってきますね」と伝えて、mcp__belph__collect_tasks_now を呼びます。
-
-work_profile は markdown で書きます。収集役はこれだけを読んで仕事を拾うので、見る場所と条件を具体的に書いてください。
+/// 業務の説明（work_profile）の形。収集役はこの見出しを頼りに仕事を拾う
+const WORK_PROFILE_FORMAT: &str = "\
+work_profile は markdown で、次の5つの見出しをこの順に並べます。収集役はこれだけを読んで仕事を拾うので、見る場所と条件を具体的に書いてください。
 ## 役割
 ## タスクの出どころ
 場所ごとに、どこを、どう見て、何をチケットにするかを書きます。
@@ -140,9 +133,234 @@ PR のレビュー依頼は、Belph では拾わないので書きません。
 曜日と時刻、内容を書きます。例: 毎週月曜の10時に週次レポートを作る。
 ## 任せてよいこと・任せないこと
 ## 作業ディレクトリ
+save_profile の work_profile は全体を置き換えます。今の workProfile に、今回の見出しとその中身だけを書き足した全文を渡してください。ほかの見出しの中身は変えず、まだ聞いていない見出しは書きません。";
 
-すでにインタビューの途中なら、紹介は省いて続きから始めてください。"
-        .to_string()
+/// オートメーションのステップを足す・変える・消す手順。秘書のシステムプロンプトと、対話の指示（automation・edit）で同じ文を使う
+const AUTOMATION_EDIT: &str = "\
+   - 読む: mcp__belph__get_personalization（part=automation）で見取り図（全部のノードの id と名前）を読み、関係する階層を決めます。次に、parent にその階層のファンクションの id（最上位は \"\"）を渡して、その中のノードの設定値、線、足せる部品の決まり（kinds）を読みます。
+   - 今あるステップを止める・動かす・設定値を変える: mcp__belph__update_node を使います。止めるなら enabled=false、動かすなら enabled=true、設定値を変えるなら config に変えるキーだけを渡します。
+   - ステップを足す・消す、線をつなぎ直す: mcp__belph__edit_automation を使います。足すノードには ref で仮の名前を付け、add_edges の from と to にその名前を書いて、前後のノードとつなぎます。足す物と消す物は、1回の呼び出しにまとめて書きます。エラーが返った時は何も保存されていないので、エラーの文に合わせて直し、呼び直します。
+   - どの部品をどうつなげば頼まれた振る舞いになるかが、読んでも分からない時は、推測で足さないでください。何も変えずに、分からない点を1文で聞きます（頼まれたことを確かめるための問いは、聞いて構いません）。
+   - 直したら、何をどこに足したか（変えたか、消したか）を1〜2文で言います。例:「止まった仕事の次の一手を決める所に、3日動いていないチケットを人に回すステップを足しました。」";
+
+/// 対話のどの指示にも付ける決まり。問いは画面が持つので、アシスタントには次を聞かせない
+const STEP_RULES: &str = "\
+- 次の質問はしないでください。次に何を聞くかは Belph の画面が決めます。
+- 設定を変えたら、どこをどう変えたかを1〜2文で言ってください。変えなかった時は、変えなかったと言います。道具で保存していないのに「保存しました」と言わないでください。
+- 道具がエラーを返したら、理由を読んで直し、呼び直します。それでも保存できなければ、保存できなかったことと理由を言ってください。";
+
+/// 自分から問いを言う場面（裏で先に送る指示）の決まり
+const STEP_RULES_ASKING: &str = "\
+- 「やること」に書いた問いのほかに、次の質問はしないでください。次に何を聞くかは Belph の画面が決めます。
+- 設定を変えたら、どこをどう変えたかを1〜2文で言ってください。道具で保存していないのに「足しました」「保存しました」と言わないでください。
+- 道具がエラーを返したら、理由を読んで直し、呼び直します。それでも保存できなければ、保存できなかったことと理由を言ってください。";
+
+/// 初期設定・パーソナライズ設定の対話の1手を、アシスタントへ送る（チャットには出さない）指示にする。
+/// 進行と問いの文は画面が持つので、場面ごとに、何を読み、どの道具で何を保存し、何を言うかだけを書く。
+/// asked は画面が聞いた文、text は利用者の答え。知らない step と、答えが要る step に答えが無い時は Err
+pub fn onboarding_step(step: &str, asked: Option<&str>, text: Option<&str>) -> Result<String> {
+    // (場面, 利用者の答えが要るか, やること, 決まり)
+    let (scene, needs_answer, todo, rules) = match step {
+        "profile_guess" => (
+            "業務の説明",
+            false,
+            "\
+利用者はいま、Belph の紹介を画面で読んでいます。その間に、利用者の仕事の見当をつけてください。
+1. 何も話さずに、mcp__belph__analyze_claude_history（days=30）で、利用者がふだん Claude に頼んでいることを調べます。
+2. 分かった仕事の様子を1文で言い、「合っていますか？」で終えます。全部で1〜2文です。例:「Claude の利用履歴を見ると、ネット書店の注文 API の開発が中心のようです。合っていますか？」
+3. 履歴から見当がつかなければ、「Claude の利用履歴からは、仕事の様子が分かりませんでした。ふだんどんな仕事をしていますか？」と聞きます。
+何も保存しないでください。Belph の紹介も要りません。"
+                .to_string(),
+            STEP_RULES_ASKING,
+        ),
+        "profile_role" => (
+            "業務の説明",
+            true,
+            format!(
+                "\
+利用者の答えと Claude の利用履歴から、業務の説明（work_profile）の「## 役割」と「## タスクの出どころ」を書いて保存します。
+1. mcp__belph__get_profile で今の workProfile を読みます。利用履歴を覚えていなければ、mcp__belph__analyze_claude_history（days=30）で調べ直します。
+2. 「## 役割」に、利用者の役割を1〜2文で書きます。「## タスクの出どころ」に、仕事が来る場所ごとに、どこを、どう見て、何をチケットにするかを書きます。答えにも履歴にも無いことは、推測で埋めないでください。
+3. mcp__belph__save_profile の work_profile に全文を渡して保存します。
+4. 「役割とタスクの出どころを書きました。」のように、書いた見出しを1〜2文で言います。
+
+{WORK_PROFILE_FORMAT}"
+            ),
+            STEP_RULES,
+        ),
+        "profile_routine" => (
+            "業務の説明",
+            true,
+            format!(
+                "\
+利用者の答えから、業務の説明（work_profile）の「## ルーチン」を書いて保存します。
+1. mcp__belph__get_profile で今の workProfile を読みます。
+2. 「## ルーチン」に、決まった曜日や時刻にやる作業を、曜日、時刻、内容が分かるように書きます。無いと答えたら「なし」と書きます。
+3. mcp__belph__save_profile の work_profile に全文を渡して保存します。
+4. 「ルーチンを書きました。」のように、書いた見出しを1〜2文で言います。
+
+{WORK_PROFILE_FORMAT}"
+            ),
+            STEP_RULES,
+        ),
+        "profile_delegate" => (
+            "業務の説明",
+            true,
+            format!(
+                "\
+利用者の答えから、業務の説明（work_profile）の「## 任せてよいこと・任せないこと」と「## 作業ディレクトリ」を書いて保存します。これで業務の説明は書き終わりです。
+1. mcp__belph__get_profile で今の workProfile を読みます。利用履歴を覚えていなければ、mcp__belph__analyze_claude_history（days=30）で調べ直します。
+2. 「## 任せてよいこと・任せないこと」に、答えにあった任せないことを書きます。任せてよいことは、答えにあれば書きます。
+3. 「## 作業ディレクトリ」に、利用履歴でいちばん使っているプロジェクトの絶対パスを書きます。分からなければ「未設定」と書きます。
+4. mcp__belph__save_profile で、work_profile（全文）と default_cwd（3 の絶対パス）を保存します。パスが分からなければ default_cwd は渡しません。
+5. 「業務の説明ができました。」と言います。
+
+{WORK_PROFILE_FORMAT}"
+            ),
+            STEP_RULES,
+        ),
+        "policy_carry" => (
+            "自走方針",
+            false,
+            "\
+利用者はいま、自走方針の説明を画面で読んでいます。自走方針は、AI がどこまで確認なしで進めてよいかを書いた文です。その間に、業務の説明で聞いた「任せないこと」を自走方針に写します。
+1. mcp__belph__get_profile で、workProfile の「## 任せてよいこと・任せないこと」を読みます。
+2. mcp__belph__get_personalization（part=autonomy）で、自走方針の今の全文を読みます。
+3. 任せないことがあり、自走方針にまだ書かれていなければ、今の全文の最後に「- 」で始まる1行を足し、その全文を mcp__belph__save_profile の autonomy に渡して保存します。今ある行は変えません。
+4. 足した時は、「さっき聞いた、本番のデータは自分でやる、を1行足しました。ほかに変えたい所はありますか？」の形で言います。読点の間には、足した内容を入れます。
+5. 足す物が無ければ、何も保存せずに「自走方針は、今の内容のままです。変えたい所はありますか？」と言います。"
+                .to_string(),
+            STEP_RULES_ASKING,
+        ),
+        "policy" => (
+            "自走方針",
+            true,
+            "\
+利用者が、自走方針の変えたい所を答えました。
+1. 「これでいい」「特にない」のように、変更を求めていなければ、何も保存せずに「自走方針は、今の内容のままにします。」と言います。
+2. 変えたい所があれば、mcp__belph__get_personalization（part=autonomy）で今の全文を読みます。
+3. 求められた所だけを直した全文を、mcp__belph__save_profile の autonomy に渡して保存します。ほかの行は変えません。
+4. どの行をどう変えたかを1〜2文で言います。"
+                .to_string(),
+            STEP_RULES,
+        ),
+        "automation" => (
+            "オートメーション",
+            true,
+            format!(
+                "\
+利用者が、オートメーション（Belph が5分ごとに進めるステップの図）の変えたい所を答えました。
+1. 変更を求めていなければ、何も変えずに「オートメーションは、今の内容のままにします。」と言います。
+2. ステップを足す・変える・消すことを求めていれば、次のとおりに直します。
+{AUTOMATION_EDIT}
+AI による PR のレビューを止めたいと言われたら、名前が「PR レビューを回す」のノードを update_node で enabled=false にし、「AI による PR のレビューを止めました。いつでも戻せます。」と言います。"
+            ),
+            STEP_RULES,
+        ),
+        "stages_rules" => (
+            "段階と受け入れ要件",
+            true,
+            "\
+利用者が、AI に必ず守らせたいことを答えました。それを段階の型に書きます。段階の型は、仕事が踏む段階（実装、レビューなど）ごとの、作業フロー、注意点、受け入れ要件です。
+1. 「特にない」のように、守らせたいことが無ければ、何も変えずに「段階は、今の内容のままにします。」と言います。
+2. mcp__belph__get_personalization（part=stages）で、段階の型の全部を読みます。
+3. 守らせたいことが関係する型を1つ選びます。迷ったら、実装の型にします。その型の cautions の今の文に1行足した全文を、mcp__belph__update_stage_type（phase にその型の id、cautions に全文）で保存します。
+4. 守られたかを確かめられるように、レビューの型にも受け入れ要件を1項目足します。update_stage_type を phase=review、add_acceptance=[{title, how}] で呼びます。title に満たすべきこと、how に確かめ方を書きます。
+5. 「実装の注意点に書きました。守られたかを確かめられるように、レビューの受け入れ要件にも1項目足しています。」のように、書いた型と欄を1〜2文で言います。
+update_stage_type は、型1つにつき1回呼びます。渡さなかった欄と項目は変わりません。"
+                .to_string(),
+            STEP_RULES,
+        ),
+        "stages_examples" => (
+            "段階と受け入れ要件",
+            true,
+            "\
+利用者が、手本にする成果物（よく書けた PR や設計書）を答えました。それと同じ水準になっていることを、受け入れ要件に足します。
+1. 手本が挙がっていなければ、何も変えずに「受け入れ要件は、今の内容のままにします。」と言います。
+2. mcp__belph__get_personalization（part=stages）で、段階の型の全部を読みます。
+3. 手本ごとに、その成果物を作る段階の型を1つ選びます。PR なら実装の型、設計書や仕様書なら、詳細要件や設計に当たる型です。
+4. 選んだ型ごとに、mcp__belph__update_stage_type（phase にその型の id、add_acceptance=[{title, how}]）で1項目足します。title は「お手本の PR と同じ水準になっている」の形にします。how には、手本の場所（利用者が言った名前やパスをそのまま）と、何を比べて同じ水準と言うかを書きます。
+5. 「実装と詳細要件に、1項目ずつ足しました。」のように、足した型の名前を1〜2文で言います。
+update_stage_type は、型1つにつき1回呼びます。渡さなかった欄と項目は変わりません。"
+                .to_string(),
+            STEP_RULES,
+        ),
+        "stages_rest" => (
+            "段階と受け入れ要件",
+            true,
+            "\
+利用者が、段階の型のほかに変えたい所を答えました。
+1. 「これでいい」のように、変更を求めていなければ、何も変えずに「段階は、今の内容のままにします。あとからは、開発の画面でいつでも直せます。」と言います。
+2. 変えたい所があれば、mcp__belph__get_personalization（part=stages）で、段階の型の全部を読みます。
+3. mcp__belph__update_stage_type で、型1つにつき1回ずつ直します。使わない型を消すなら phase と remove=true を渡します（レビューの型は消せません）。新しい型を足すなら、phase を省いて label を渡します。
+4. どの型のどこを変えたかを1〜2文で言います。"
+                .to_string(),
+            STEP_RULES,
+        ),
+        "question" => (
+            "説明を読んでいる途中の発言",
+            true,
+            format!(
+                "\
+利用者は、Belph の画面の説明を読んでいる途中で発言しました。質問か、設定を直してほしいという頼みかを見分けて、応じてください。
+- 質問なら、1〜3文で答えます。今の設定について聞かれたら、mcp__belph__get_profile か mcp__belph__get_personalization で読んでから答えます。質問に答えるだけの時は、設定を変えません。
+- 直してほしい、書き換えてほしい、足してほしい、消してほしい、という頼みなら、断らずに、その場で道具で直します。「この場面では変えられない」「あとで変えられる」とは言いません。
+  - 利用者が入れる文面を書いて渡した時は、要約したり削ったりせずに、渡された内容を入れます。入れなかった部分がある時は、どこを、なぜ入れなかったかを言います。
+  - 業務の説明: mcp__belph__get_profile で今の全文を読み、頼まれた節だけを書き換えた全文を mcp__belph__save_profile の work_profile で保存します。頼まれていない節は変えません。
+  - 自走方針: get_personalization（part=autonomy）で今の全文を読み、変える所だけ変えた全文を save_profile の autonomy で保存します。
+  - 段階の型（作業フロー・注意点・受け入れ要件）: get_personalization（part=stages）で読み、mcp__belph__update_stage_type で直します。
+  - オートメーションのステップを足す・変える・消す時の手順:
+{AUTOMATION_EDIT}"
+            ),
+            STEP_RULES,
+        ),
+        "edit" => (
+            "パーソナライズ設定の変更",
+            true,
+            format!(
+                "\
+利用者が、変えたいことか、困っていることを言いました。原因になっている設定を1つ見つけて、その場で直します。
+1. まず、関係する設定を読みます。
+   - AI の仕事の出来、レビューを通ってしまう物、段階や受け入れ要件の話: mcp__belph__get_personalization（part=stages）
+   - AI が聞きすぎる、勝手に進めすぎる、という話: get_personalization（part=autonomy）
+   - いつ何が動くか、足したい・止めたい・消したいステップの話: get_personalization（part=automation）
+   - 拾ってくる仕事の話: mcp__belph__get_profile の workProfile
+   見当がつかなければ、stages、autonomy、automation の順に読みます。
+2. 原因の設定を1つに決めます。どの型のどの欄かどの項目か、自走方針のどの行か、どのノードか、まで決めてください。
+3. 道具で直します。段階の型は mcp__belph__update_stage_type、自走方針は mcp__belph__save_profile の autonomy（全文）、業務の説明は save_profile の work_profile（全文）です。オートメーションのステップを足す・変える・消す時は、6 のとおりにします。
+4. どこが原因で、どう直したかを1〜2文で言います。例:「原因は、実装の受け入れ要件にありそうです。変えた関数ごとに、それを確かめるテストの名前を書かせるように直しました。」
+5. 設定に原因が見当たらない時と、「それでいい」のように変更を求めていない時は、何も変えずに、そう言います。
+   何も変えずに答える時も、話している設定があるなら、mcp__belph__show_settings でその画面を出してから言います（段階の話なら part=stages と phase、ステップの話なら part=automation と node、自走方針なら part=autonomy、拾ってくる仕事なら part=profile）。利用者は、出た画面を自分の手でも直せます。道具で設定を変えた時は、変えた所が自動で画面に出るので、show_settings は呼びません。
+6. オートメーションのステップを足す・変える・消す時の手順:
+{AUTOMATION_EDIT}"
+            ),
+            STEP_RULES,
+        ),
+        "edit_end" => (
+            "パーソナライズ設定の変更の終わり",
+            false,
+            "\
+利用者が、設定を変える対話を終えました。この前にまとめを言った後で、あなたが道具で変えた設定を、1〜2文でまとめてください。
+例:「変えたのは2つです。実装の受け入れ要件を1つ直し、AI による PR のレビューを止めました。」
+変えた物が無ければ「変えた物はありません。」と言います。道具は呼ばず、設定も変えません。"
+                .to_string(),
+            STEP_RULES,
+        ),
+        other => bail!("知らない step です: {other}"),
+    };
+    let answer = text.map(str::trim).filter(|t| !t.is_empty());
+    if needs_answer && answer.is_none() {
+        bail!("この場面（{step}）には、利用者の答えが要ります");
+    }
+    let mut out = format!("（Belph からの内部メッセージです。利用者には見えていません）\nBelph の画面で進めている、設定の対話の1手です。場面は「{scene}」です。\n");
+    if let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) {
+        out.push_str(&format!("\n# Belph の画面が利用者に聞いたこと\n{asked}\n"));
+    }
+    if let Some(answer) = answer {
+        out.push_str(&format!("\n# 利用者の答え\n---\n{answer}\n---\n"));
+    }
+    out.push_str(&format!("\n# やること\n{todo}\n\n# 決まり\n{rules}"));
+    Ok(out)
 }
 
 /// worker の --append-system-prompt
@@ -1090,6 +1308,27 @@ mod tests {
         "get_profile",
         "save_profile",
         "analyze_claude_history",
+        "get_personalization",
+        "update_stage_type",
+        "update_node",
+        "edit_automation",
+        "show_settings",
+    ];
+    /// 対話の1手の名前（src/api/types.ts の OnboardingStep と同じ並び）と、利用者の答えが要るか
+    const ONBOARDING_STEPS: &[(&str, bool)] = &[
+        ("profile_guess", false),
+        ("profile_role", true),
+        ("profile_routine", true),
+        ("profile_delegate", true),
+        ("policy_carry", false),
+        ("policy", true),
+        ("automation", true),
+        ("stages_rules", true),
+        ("stages_examples", true),
+        ("stages_rest", true),
+        ("question", true),
+        ("edit", true),
+        ("edit_end", false),
     ];
     const COLLECTOR_TOOLS: &[&str] = &["list_tasks", "get_task", "create_task", "update_task", "get_profile"];
     const WORKER_TOOLS: &[&str] = &["report", "create_task", "get_task"];
@@ -1146,7 +1385,6 @@ mod tests {
     fn prompts_only_mention_tools_available_in_their_scope() {
         let t = task();
         assert_tools_in_scope(&secretary_system_prompt(), SECRETARY_TOOLS);
-        assert_tools_in_scope(&interview_kickoff(), SECRETARY_TOOLS);
         assert_tools_in_scope(&agent_system_prompt(&default_collector()), COLLECTOR_TOOLS);
         for text in [
             worker_system_prompt(&t, AUTONOMY, ""),
@@ -1177,19 +1415,115 @@ mod tests {
     }
 
     #[test]
-    fn kickoff_saves_profile_with_sections_the_collector_reads() {
-        let k = interview_kickoff();
-        let tools = tools_mentioned(&k);
-        for name in ["analyze_claude_history", "save_profile", "collect_tasks_now"] {
-            assert!(tools.iter().any(|m| m == name), "{name} が無い");
+    fn every_onboarding_step_carries_the_exchange_and_never_asks_the_next_question() {
+        for &(step, needs_answer) in ONBOARDING_STEPS {
+            let p = onboarding_step(step, Some("決まった曜日にやる作業はありますか？"), Some(" 毎週月曜に注文エラーを集計 ")).unwrap();
+            assert!(p.starts_with("（Belph からの内部メッセージです。利用者には見えていません）"), "{step}: {p}");
+            assert!(p.contains("# Belph の画面が利用者に聞いたこと\n決まった曜日にやる作業はありますか？\n"), "{step}: {p}");
+            assert!(p.contains("# 利用者の答え\n---\n毎週月曜に注文エラーを集計\n---\n"), "{step}: {p}");
+            assert!(p.contains("# やること\n") && p.contains("次の質問はしないでください"), "{step}: {p}");
+            assert!(p.contains("1〜2文で"), "{step}: 変えたことは短く言わせる");
+            for name in tools_mentioned(&p) {
+                assert!(SECRETARY_TOOLS.contains(&name.as_str()), "{step}: アシスタントに無い道具 {name}");
+            }
+            // 初期設定を終えるのも、収集を始めるのも画面（finish_onboarding）で、アシスタントではない
+            assert!(!p.contains("onboarding_done") && !p.contains("collect_tasks_now"), "{step}: {p}");
+            // 答えが要る場面に答えが無ければ、指示を作らない（空の答えで設定を書き換えさせない）
+            for missing in [None, Some("  ")] {
+                let r = onboarding_step(step, None, missing);
+                assert_eq!(r.is_err(), needs_answer, "{step}");
+                if let Ok(p) = r {
+                    assert!(!p.contains("# 利用者の答え") && !p.contains("# Belph の画面が利用者に聞いたこと"), "{step}: {p}");
+                }
+            }
         }
-        assert!(k.contains("onboarding_done=true"));
+        let err = onboarding_step("profile", None, Some("答え")).unwrap_err();
+        assert!(err.to_string().contains("知らない step です: profile"), "{err}");
+    }
+
+    #[test]
+    fn profile_steps_save_the_sections_the_collector_reads() {
         // 収集役は work_profile のこの見出しを頼りに動く
         let c = agent_system_prompt(&default_collector());
-        for heading in ["タスクの出どころ", "ルーチン"] {
-            assert!(k.contains(&format!("## {heading}")));
-            assert!(c.contains(heading));
+        for step in ["profile_role", "profile_routine", "profile_delegate"] {
+            let p = onboarding_step(step, None, Some("答え")).unwrap();
+            let tools = tools_mentioned(&p);
+            for name in ["get_profile", "save_profile"] {
+                assert!(tools.iter().any(|m| m == name), "{step}: {name} が無い");
+            }
+            for heading in ["## 役割", "## タスクの出どころ", "## ルーチン", "## 任せてよいこと・任せないこと", "## 作業ディレクトリ"] {
+                assert!(p.contains(&format!("\n{heading}\n")), "{step}: {heading} が無い");
+            }
+            for heading in ["タスクの出どころ", "ルーチン"] {
+                assert!(c.contains(heading));
+            }
+            assert!(p.contains("全体を置き換えます"), "{step}: ほかの見出しを消させない");
         }
+        assert!(onboarding_step("profile_delegate", None, Some("答え")).unwrap().contains("default_cwd"));
+        // 最初の推定は調べて聞くだけ
+        let guess = onboarding_step("profile_guess", None, None).unwrap();
+        assert!(tools_mentioned(&guess).iter().any(|m| m == "analyze_claude_history") && guess.contains("何も保存しないでください"), "{guess}");
+        assert!(!tools_mentioned(&guess).iter().any(|m| m == "save_profile"));
+    }
+
+    /// ステップを足す・消す頼みは、読む → 道具で直す → 何をどこに足したかを言う。画面へは回さず、分からない時は推測で足さずに聞く
+    fn steps_are_added_by_tool(p: &str) {
+        let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("{needle} が無い: {p}"));
+        assert!(at("mcp__belph__get_personalization（part=automation）で見取り図") < at("mcp__belph__update_node を使います"), "{p}");
+        assert!(at("mcp__belph__update_node を使います") < at("mcp__belph__edit_automation を使います"), "{p}");
+        assert!(at("mcp__belph__edit_automation を使います") < at("何をどこに足したか（変えたか、消したか）を1〜2文で"), "{p}");
+        assert!(p.contains("parent にその階層のファンクションの id") && p.contains("ref で仮の名前"), "{p}");
+        assert!(p.contains("推測で足さないでください。何も変えずに、分からない点を1文で聞きます"), "{p}");
+        assert!(!p.contains("オートメーションの画面で足せます") && !p.contains("あなたにはできない") && !p.contains("あなたにはできません"), "{p}");
+    }
+
+    #[test]
+    fn each_step_names_the_tool_that_reads_and_saves_its_setting() {
+        let mentions = |step: &str, names: &[&str]| {
+            let p = onboarding_step(step, None, Some("答え")).unwrap();
+            let tools = tools_mentioned(&p);
+            for name in names {
+                assert!(tools.iter().any(|m| m == name), "{step}: {name} が無い: {p}");
+            }
+            p
+        };
+        for step in ["policy_carry", "policy"] {
+            let p = mentions(step, &["get_personalization", "save_profile"]);
+            assert!(p.contains("part=autonomy") && p.contains("save_profile の autonomy"), "{p}");
+        }
+        let p = mentions("automation", &["get_personalization", "update_node", "edit_automation"]);
+        assert!(p.contains("part=automation") && p.contains("enabled=false") && p.contains("「PR レビューを回す」"), "{p}");
+        steps_are_added_by_tool(&p);
+        for step in ["stages_rules", "stages_examples", "stages_rest"] {
+            let p = mentions(step, &["get_personalization", "update_stage_type"]);
+            assert!(p.contains("part=stages"), "{p}");
+        }
+        assert!(mentions("stages_rules", &[]).contains("phase=review、add_acceptance"));
+        // 変更の対話: 読む → 原因を1つに決める → 道具で直す → 言う
+        let p = mentions("edit", &["get_personalization", "get_profile", "update_stage_type", "update_node", "edit_automation", "save_profile", "show_settings"]);
+        let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("{needle} が無い: {p}"));
+        assert!(at("まず、関係する設定を読みます") < at("原因の設定を1つに決めます") && at("原因の設定を1つに決めます") < at("道具で直します"), "{p}");
+        assert!(p.contains("どこが原因で、どう直したかを1〜2文で"), "{p}");
+        steps_are_added_by_tool(&p);
+        // 説明の途中の発言: 質問には答え、直してほしいという頼みは断らずにその場で直させる
+        let q = mentions("question", &["get_profile", "get_personalization", "save_profile", "update_stage_type", "update_node", "edit_automation"]);
+        assert!(q.contains("断らずに、その場で道具で直します") && q.contains("渡された内容を入れます") && q.contains("頼まれていない節は変えません"), "{q}");
+        // 終わりのまとめでは道具を呼ばせない
+        let end = onboarding_step("edit_end", None, None).unwrap();
+        assert!(tools_mentioned(&end).is_empty() && end.contains("「変えた物はありません。」"), "{end}");
+    }
+
+    #[test]
+    fn the_secretary_changes_the_personalization_with_tools_and_leaves_the_setup_to_the_screen() {
+        let p = secretary_system_prompt();
+        let tools = tools_mentioned(&p);
+        for name in ["get_personalization", "update_stage_type", "update_node", "edit_automation"] {
+            assert!(tools.iter().any(|m| m == name), "{name} が無い");
+        }
+        assert!(p.contains("名前が「PR レビューを回す」のノードの id を調べ、update_node で enabled=false"), "PR のレビューだけ止める頼みは、道具で止める");
+        steps_are_added_by_tool(&p);
+        assert!(p.contains("あなたから次の質問をしないでください") && p.contains("初期設定を終えるのは画面です"), "進行と完了は画面が持つ");
+        assert!(!p.contains("インタビュー"), "アシスタントから聞き取りを始めさせない");
     }
 
     #[test]

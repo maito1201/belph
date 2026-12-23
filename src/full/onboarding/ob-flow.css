@@ -1,0 +1,272 @@
+/* 対話の画面に出す、オートメーションの図（ObFlow）。図そのものは automation.css、チケットの行は dev.css の見た目を使う */
+
+/* ノードの集まりを列の中央に置く。下端を固定し、足りない高さは上の余白で吸う */
+.ob-flow .wf-main {
+  position: relative;
+}
+
+.ob-flow .wf-scroll {
+  overflow: hidden;
+}
+
+.ob-flow .ob-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ob-flow .ob-center::before {
+  content: "";
+  flex: 1 0 12px;
+}
+
+.ob-flow .ob-center::after {
+  content: "";
+  flex: 0 0 8px;
+}
+
+.ob-flow .ob-pos {
+  flex: none;
+}
+
+.ob-flow .ob-abs {
+  position: absolute;
+}
+
+.ob-group {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
+
+.ob-fit {
+  position: relative;
+  flex: none;
+}
+
+.ob-fit .wf-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+/* 見るだけの図なので、つかめる・押せる見た目にしない */
+.ob-flow .wf-node,
+.ob-flow .wf-port-out {
+  cursor: default;
+}
+
+.ob-flow .wf-port-out:hover {
+  border-color: var(--fg-ghost);
+  background: var(--bg-app);
+}
+
+.ob-flow .wf-crumbs {
+  flex: none;
+}
+
+.ob-crumbs.is-quiet > * {
+  opacity: 0.4;
+}
+
+@media (min-width: 1380px) {
+  .ob-flow.has-panel .wf-scroll {
+    padding-left: 320px;
+  }
+}
+
+/* ---- 図の下: 計と、開発ビューの行 ---- */
+
+.ob-under {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(760px, calc(100% - 48px));
+  margin-top: 6px;
+}
+
+/* 計は、収集のノードの真下から始める。出さない間も場所は取る（図が上下に動かない） */
+.ob-meterline {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 20px;
+  margin-left: var(--mx, 0px);
+  color: var(--fg-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ob-meterline.is-none {
+  visibility: hidden;
+}
+
+.ob-meterline .num {
+  color: var(--fg-strong);
+}
+
+.ob-flow .wf-edges[data-link] {
+  transition: opacity 320ms var(--ease);
+}
+
+/* ---- 主役だけを通常の明るさにする ---- */
+
+.ob-flow [data-k] {
+  transition:
+    opacity 240ms var(--ease),
+    border-color 240ms var(--ease),
+    box-shadow 240ms var(--ease);
+}
+
+.ob-flow .ob-dim {
+  opacity: 0.4;
+}
+
+/* 合図が通っている間 */
+.ob-flow .wf-node.ob-dim.is-on {
+  opacity: 0.7;
+}
+
+.ob-flow .ob-note {
+  overflow: visible;
+  transition: opacity 240ms var(--ease);
+}
+
+.ob-flow .ob-hide {
+  opacity: 0;
+}
+
+/* ---- あなたの番の印 ---- */
+
+.ob-flow .ob-mark.is-ask {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  width: 2px;
+  background: var(--st-needs);
+  transform-origin: 50% 0;
+  animation: ob-askin 260ms var(--ease) backwards;
+}
+
+.ob-flow .wf-node > .ob-mark.is-ask {
+  left: -11px;
+}
+
+.ob-askwrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---- 動き ---- */
+
+@keyframes ob-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes ob-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-dimmed {
+  from {
+    opacity: 1;
+  }
+}
+
+@keyframes ob-draw {
+  from {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+
+  to {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes ob-askin {
+  from {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+}
+
+@keyframes ob-flow {
+  0% {
+    offset-distance: 0%;
+    opacity: 0;
+  }
+
+  8%,
+  92% {
+    opacity: 1;
+  }
+
+  100% {
+    offset-distance: 100%;
+    opacity: 0;
+  }
+}
+
+.ob-flow [data-in="in"] {
+  animation: ob-in 280ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.ob-flow [data-in="fade"] {
+  animation: ob-fade 240ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.ob-flow [data-in="dim"] {
+  animation: ob-dimmed 360ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.ob-flow [data-in="draw"] {
+  animation: ob-draw 320ms var(--ease) var(--d, 0ms) backwards;
+}
+
+/* 合図。図の線の上を、ノードの下を通って流れる */
+.ob-pulse {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fg-strong);
+  opacity: 0;
+  offset-rotate: 0deg;
+  pointer-events: none;
+}
+
+.ob-pulse.is-once {
+  animation: ob-flow var(--dur, 700ms) linear 1 both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-pulse {
+    display: none;
+  }
+
+  .ob-flow [data-k],
+  .ob-flow .ob-note,
+  .ob-flow .wf-edges[data-link] {
+    transition: none;
+  }
+
+  .ob-flow [data-in],
+  .ob-flow .ob-mark.is-ask {
+    animation: none;
+  }
+}

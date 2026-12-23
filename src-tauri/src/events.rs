@@ -22,6 +22,8 @@ pub const ENGINE_CHANGED: &str = "engine-changed";
 pub const TOAST: &str = "toast";
 /// オートメーションの図が保存された（payload: Workflow）
 pub const WORKFLOW_CHANGED: &str = "workflow-changed";
+/// アシスタントが、パーソナライズ設定の対話で見せたい画面（payload: { part, phase?, node? }）
+pub const PERSONALIZE_SHOW: &str = "personalize-show";
 
 /// イベントの送り先。本番は Tauri の AppHandle、テストは RecordingSink。
 pub trait EventSink: Send + Sync {

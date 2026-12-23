@@ -95,6 +95,8 @@ export interface ClaudeSession {
 
 export interface Settings {
   onboardingDone: boolean;
+  /** 初期設定で到達した章（0〜4）。途中でやめた時は、この章の頭から再開する */
+  onboardingChapter: number;
   workProfile: string;
   defaultCwd: string | null;
   autopilot: boolean;
@@ -216,8 +218,44 @@ export interface PrCheck {
 
 export type SettingsPatch = Partial<Omit<Settings, "secretarySessionId">>;
 
+/** 初期設定・パーソナライズ設定の対話の1手が、どの場面の物か。Belph はこれでアシスタントへの指示を選ぶ */
+export type OnboardingStep =
+  /** 裏で先に送る。履歴を調べ、推定と確認の問いを言う。保存しない */
+  | "profile_guess"
+  /** 役割とタスクの出どころを保存 */
+  | "profile_role"
+  | "profile_routine"
+  /** 任せる範囲と作業ディレクトリを保存 */
+  | "profile_delegate"
+  /** 裏で先に送る。任せないことを自走方針に1行足す。足す物が無ければ足さない */
+  | "policy_carry"
+  | "policy"
+  | "automation"
+  | "stages_rules"
+  | "stages_examples"
+  | "stages_rest"
+  /** 読むだけの場面での質問。答えるだけ */
+  | "question"
+  /** 変更の発言。原因の設定を探し、直して言う */
+  | "edit"
+  /** 変更の終わり。変えた物をまとめる */
+  | "edit_end";
+
+/** 設定の対話の1手（onboardingSay）の進み。アシスタントは順番待ちの手やチケットの知らせにも応答するので、
+ *  自分が送った手の応答は、応答中かどうかではなく、これで見分ける */
+export interface OnboardingTurn {
+  /** onboardingSay が返した手の番号 */
+  id: number;
+  /** この手をアシスタントに渡した時の、最後のチャット id。これより後の発言が、この手への応答 */
+  since: number;
+  /** 応答が終わった（アシスタントに渡せずに捨てた時も true） */
+  done: boolean;
+}
+
 export interface EngineState {
   secretaryBusy: boolean;
+  /** 設定の対話の手のうち、最後にアシスタントに渡した（または渡せずに捨てた）物。まだ1つも送っていなければ無い */
+  onboardingTurn?: OnboardingTurn | null;
   /** 動いている AI エージェント（オートメーションのノードの id → 名前） */
   agents: Record<string, string>;
   /** Claude の5時間枠の使用率 0-1 */
@@ -391,3 +429,10 @@ export interface Toast {
 }
 
 export type Mode = "mini" | "full";
+
+/** パーソナライズ設定の対話で開く画面。phase: 開く段階の型 / node: 選ぶノード */
+export interface PersonalizeShow {
+  part: "profile" | "autonomy" | "stages" | "automation";
+  phase?: string;
+  node?: string;
+}

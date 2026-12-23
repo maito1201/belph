@@ -9,6 +9,7 @@ import type {
   ChecklistItem,
   ClaudeSession,
   Mode,
+  OnboardingStep,
   ChecksView,
   PhaseRule,
   TaskCheck,
@@ -19,7 +20,7 @@ import type {
   Task,
   TaskEvent,
   Workflow,
-} from "./types";
+  WorkflowNode, PersonalizeShow } from "./types";
 import fixture from "./workflowFixture.json";
 
 const iso = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
@@ -495,6 +496,7 @@ export function demoSnapshot(): Snapshot {
   ];
   const settings: Settings = {
     onboardingDone: true,
+    onboardingChapter: 4,
     workProfile: "",
     defaultCwd: null,
     autopilot: true,
@@ -533,6 +535,48 @@ export function demoSnapshot(): Snapshot {
   };
 }
 
+/** 初期設定から始まるデモ: 初回の起動と同じく、何も決まっておらず、チャットも空 */
+export function demoFirstRun(s: Snapshot): Snapshot {
+  return { ...s, chat: [], settings: { ...s.settings, onboardingDone: false, onboardingChapter: 0 } };
+}
+
+/** 対話の1手に対する、デモのアシスタントの動き */
+interface Turn {
+  reply: string;
+  /** 応答の前にチャットに出る、道具の実行の行 */
+  activity?: string;
+  /** 設定・図の変更 */
+  apply?: () => void;
+}
+
+const POLICY_LINE = "- 本番のデータを読む・書く操作は行わず、必要になったら理由を添えて人に回す";
+const CAUTION_LINE = "金額は整数の円で計算する。小数を使わない";
+/** 対話で足すステップ。PR のレビューの入口につなぐ */
+const CHECK_STEP: WorkflowNode = {
+  id: "check_orders",
+  kind: "agent",
+  title: "検査役: 注文データを検査する",
+  config: { session: "new", prompt: "PR が変える注文データの項目を挙げ、金額と数量が壊れていないかを確かめてください。" },
+  x: 238,
+  y: 220,
+  enabled: true,
+  parent: "pr_loop",
+};
+const CHECK_STEP_FROM = "pr_in";
+/** ステップを足してほしいという文。「足さずに」のような、足さない話は当てない */
+const asksToAdd = (text: string) => /足(し|す|せ)/.test(text);
+const TESTS_HOW = "変えた関数ごとに、それを確かめるテストの名前を挙げる。テストと lint を実行し、コマンドと結果を書く。";
+
+/** 業務の説明の「## 」見出しの節を書き換える。無ければ末尾に足す */
+function withSection(doc: string, heading: string, body: string): string {
+  const sections = doc.split(/^(?=## )/m).map((x) => x.trim()).filter(Boolean);
+  const section = `${heading}\n${body}`;
+  const at = sections.findIndex((x) => x.split("\n")[0] === heading);
+  if (at >= 0) sections[at] = section;
+  else sections.push(section);
+  return sections.join("\n\n");
+}
+
 type Handlers = { [E in EventName]?: Set<(payload: BackendEvents[E]) => void> };
 
 export interface MockClient extends BelphClient {
@@ -557,6 +601,209 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
   };
   const record = (method: string, ...args: unknown[]) => calls.push({ method, args });
   const now = () => new Date().toISOString();
+  const say = (role: ChatMessage["role"], text: string) => {
+    const msg: ChatMessage = { id: nextChatId++, role, text, at: now() };
+    state.chat.push(msg);
+    emit("chat-message", msg);
+  };
+  // アシスタントへは1通ずつ渡す。応答中に来た分は、前の応答が終わってから始める
+  const waiting: (() => void)[] = [];
+  let lastTurn = 0;
+  /** アシスタントの応答を少しずつ流してから、チャットに足す。before は、応答の文の前に済ませる道具の実行。
+   *  turn は、設定の対話の手の番号 */
+  const respond = (reply: string, before?: () => void, turn?: number) => {
+    if (state.engine.secretaryBusy) {
+      waiting.push(() => respond(reply, before, turn));
+      return;
+    }
+    state.engine.secretaryBusy = true;
+    if (turn !== undefined) state.engine.onboardingTurn = { id: turn, since: state.chat[state.chat.length - 1]?.id ?? 0, done: false };
+    emit("engine-changed", structuredClone(state.engine));
+    for (let i = 1; i <= reply.length; i += 4) {
+      const partial = reply.slice(0, i);
+      setTimeout(() => emit("chat-stream", { text: partial }), 30 * i);
+    }
+    setTimeout(
+      () => {
+        before?.();
+        emit("chat-stream", { text: "" });
+        say("assistant", reply);
+        state.engine.secretaryBusy = false;
+        if (turn !== undefined && state.engine.onboardingTurn) state.engine.onboardingTurn.done = true;
+        emit("engine-changed", structuredClone(state.engine));
+        waiting.shift()?.();
+      },
+      30 * reply.length + 100,
+    );
+  };
+
+  const saveSettings = (patch: Partial<Settings>) => {
+    Object.assign(state.settings, patch);
+    emit("settings-changed", structuredClone(state.settings));
+  };
+  const saveProfile = (sections: [string, string][], rest: Partial<Settings> = {}) =>
+    saveSettings({ workProfile: sections.reduce((doc, [heading, body]) => withSection(doc, heading, body), state.settings.workProfile), ...rest });
+  /** 段階の型を1つだけ直す。型が無ければ何もしない */
+  const editStage = (phase: string, edit: (rule: PhaseRule) => void) => {
+    const rules = structuredClone(state.settings.phaseRules);
+    const rule = rules.find((r) => r.phase === phase);
+    if (!rule) return;
+    edit(rule);
+    saveSettings({ phaseRules: rules });
+  };
+  const addItem = (phase: string, id: string, title: string, how: string) =>
+    editStage(phase, (r) => {
+      if (!r.acceptance.some((a) => a.id === id)) r.acceptance.push({ id, title, how, repos: [], enabled: true });
+    });
+  /** ノードを1つ無効にする。図に無いか、もう無効なら何もしない */
+  const disableNode = (id: string) => {
+    const node = state.workflow.nodes.find((n) => n.id === id);
+    if (!node?.enabled) return false;
+    node.enabled = false;
+    emit("workflow-changed", structuredClone(state.workflow));
+    return true;
+  };
+  /** ステップを1つ足して、線でつなぐ。つなぐ元が図に無いか、もう足してあれば何もしない */
+  const addCheckStep = () => {
+    const wf = state.workflow;
+    if (!wf.nodes.some((n) => n.id === CHECK_STEP_FROM) || wf.nodes.some((n) => n.id === CHECK_STEP.id)) return false;
+    wf.nodes.push(structuredClone(CHECK_STEP));
+    wf.edges.push({ from: CHECK_STEP_FROM, port: "out", to: CHECK_STEP.id, toPort: "in" });
+    emit("workflow-changed", structuredClone(wf));
+    return true;
+  };
+  // 変更の対話で変えた物。終わりのまとめに使う
+  const edited: { mid: string; last: string }[] = [];
+  const ADDED_REPLY = "PR のレビューの前に、注文データを検査するステップを足しました。整理の「PR レビューを回す」の中にあります。";
+
+  // 対話の1手ごとの、アシスタントの応答と設定の変更（架空。題材はネット書店の注文 API）
+  const turns: Record<OnboardingStep, (text: string) => Turn> = {
+    profile_guess: () => ({
+      activity: "Claude の利用履歴を分析",
+      reply: "Claude の利用履歴を見ると、ネット書店の注文 API の開発が中心のようです。合っていますか？",
+    }),
+    profile_role: () => ({
+      activity: "プロフィールを保存",
+      reply: "役割とタスクの出どころを書きました。",
+      apply: () =>
+        saveProfile([
+          ["## 役割", "ネット書店の注文 API を開発するバックエンドエンジニア"],
+          [
+            "## タスクの出どころ",
+            "GitHub: `gh search issues --repo acme/bookstore-api --assignee=@me --state=open` で自分に割り当てられた Issue を見て、Issue ごとにチケットを1件作る",
+          ],
+        ]),
+    }),
+    profile_routine: () => ({
+      activity: "プロフィールを保存",
+      reply: "ルーチンを書きました。",
+      apply: () => saveProfile([["## ルーチン", "毎週月曜 10:00 に、先週の注文エラーを集計してレポートを作る"]]),
+    }),
+    profile_delegate: () => ({
+      activity: "プロフィールを保存",
+      reply: "業務の説明ができました。",
+      apply: () =>
+        saveProfile(
+          [
+            ["## 任せてよいこと・任せないこと", "任せる: 実装、テスト、PR の作成と指摘への対応\n任せない: 本番データを触る作業"],
+            ["## 作業ディレクトリ", "/Users/me/project/bookstore-api"],
+          ],
+          { defaultCwd: "/Users/me/project/bookstore-api" },
+        ),
+    }),
+    policy_carry: () => ({
+      activity: "プロフィールを保存",
+      reply: "さっき聞いた、本番のデータは自分でやる、を1行足しました。ほかに変えたい所はありますか？",
+      apply: () => {
+        const autonomy = state.settings.autoPrompts.autonomy || state.defaultAutoPrompts.autonomy;
+        if (!autonomy.includes(POLICY_LINE)) saveSettings({ autoPrompts: { autonomy: `${autonomy}\n${POLICY_LINE}` } });
+      },
+    }),
+    policy: () => ({ reply: "分かりました。自走方針は、今の内容のままにします。" }),
+    // 足したいと言われたらステップを足し、ほかは PR のレビューを止める
+    automation: (text) =>
+      asksToAdd(text)
+        ? { activity: "オートメーションを変更", reply: ADDED_REPLY, apply: addCheckStep }
+        : {
+            activity: "オートメーションを変更",
+            reply: "AI による PR のレビューを止めました。いつでも戻せます。",
+            apply: () => disableNode("pr_loop"),
+          },
+    stages_rules: () => ({
+      activity: "段階の型を変更",
+      reply: "実装の注意点に書きました。守られたかを確かめられるように、レビューの受け入れ要件にも1項目足しています。",
+      apply: () => {
+        editStage("implementation", (r) => {
+          if (!r.cautions.includes(CAUTION_LINE)) r.cautions = [r.cautions, CAUTION_LINE].filter(Boolean).join("\n");
+        });
+        addItem("review", "integer_yen", "金額の計算に小数を使っていない", "金額を扱う変更を列挙し、整数の円で計算していることをコードとテストで確かめる。");
+      },
+    }),
+    stages_examples: () => ({
+      activity: "段階の型を変更",
+      reply: "実装と詳細要件に、1項目ずつ足しました。",
+      apply: () => {
+        addItem(
+          "implementation",
+          "model_pr",
+          "お手本の PR と同じ水準になっている",
+          "acme/bookstore-api の PR『注文キャンセルの返金』と、説明の書き方とテストの粒度を比べ、同じ水準である根拠を書く",
+        );
+        addItem(
+          "spec",
+          "model_design",
+          "お手本の設計書と同じ水準になっている",
+          "acme/bookstore-api の docs/design/refund.md と、境界条件の洗い出し方を比べ、同じ水準である根拠を書く",
+        );
+      },
+    }),
+    stages_rest: () => ({ reply: "分かりました。段階は、今の内容のままにします。あとからは、開発の画面でいつでも直せます。" }),
+    question: () => ({ reply: "ここで決めた内容は、あとからパーソナライズ設定でいつでも変えられます。" }),
+    // 困りごとの文から、直す設定を選ぶ
+    edit: (text) => {
+      if (asksToAdd(text))
+        return {
+          activity: "オートメーションを変更",
+          reply: ADDED_REPLY,
+          apply: () => {
+            if (addCheckStep()) edited.push({ mid: "注文データを検査するステップを足し", last: "注文データを検査するステップを足しました。" });
+          },
+        };
+      if (text.includes("止め"))
+        return {
+          activity: "オートメーションを変更",
+          reply: "AI による PR のレビューを止めました。オートメーションの中では、整理のこのステップです。いつでも戻せます。",
+          apply: () => {
+            if (disableNode("pr_loop")) edited.push({ mid: "AI による PR のレビューを止め", last: "AI による PR のレビューを止めました。" });
+          },
+        };
+      if (text.includes("テスト"))
+        return {
+          activity: "段階の型を変更",
+          reply:
+            "原因は、実装の受け入れ要件にありそうです。1つめの確かめ方が、テストと lint を実行する、だけなので、テストを足さなくても満たせます。変えた関数ごとに、それを確かめるテストの名前を書かせるように直しました。これでいいですか？",
+          apply: () => {
+            const first = state.settings.phaseRules.find((r) => r.phase === "implementation")?.acceptance[0];
+            if (!first || first.how === TESTS_HOW) return;
+            editStage("implementation", (r) => {
+              r.acceptance[0].how = TESTS_HOW;
+            });
+            edited.push({ mid: "実装の受け入れ要件を1つ直し", last: "実装の受け入れ要件を1つ直しました。" });
+          },
+        };
+      // 何も変えずに答える時も、話している設定の画面を出す
+      if (text.includes("どこ") || text.includes("見せて")) {
+        const show: PersonalizeShow = text.includes("レビュー") ? { part: "stages", phase: "review" } : text.includes("方針") ? { part: "autonomy" } : { part: "automation", node: "pr_loop" };
+        return { reply: "この画面で直せます。変えたい所を言ってもらっても、ここで直接直してもらっても構いません。", apply: () => emit("personalize-show", show) };
+      }
+      return { reply: "分かりました。設定は、今の内容のままにします。" };
+    },
+    edit_end: () => {
+      const done = edited.splice(0);
+      if (done.length === 0) return { reply: "変えた物はありません。" };
+      return { reply: `変えたのは${done.length}つです。${done.map((d, i) => (i < done.length - 1 ? `${d.mid}、` : d.last)).join("")}` };
+    },
+  };
 
   return {
     calls,
@@ -575,30 +822,37 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       };
       state.chat.push(user);
       emit("chat-message", user);
-      state.engine.secretaryBusy = true;
-      emit("engine-changed", { ...state.engine });
-      const reply = "タスクに追加して着手します。";
-      // アシスタントの応答を少しずつ流す
-      for (let i = 1; i <= reply.length; i += 4) {
-        const partial = reply.slice(0, i);
-        setTimeout(() => emit("chat-stream", { text: partial }), 30 * i);
-      }
-      setTimeout(
+      respond("タスクに追加して着手します。");
+    },
+    async onboardingSay(step, asked, text) {
+      record("onboardingSay", step, asked, text);
+      const turn = turns[step];
+      if (!turn) throw new Error(`知らない step です: ${step}`);
+      if (asked !== null) say("assistant", asked);
+      if (text !== null) say("user", text);
+      const { reply, activity, apply } = turn(text ?? "");
+      const id = ++lastTurn;
+      respond(
+        reply,
         () => {
-          const msg: ChatMessage = {
-            id: nextChatId++,
-            role: "assistant",
-            text: reply,
-            at: now(),
-          };
-          state.chat.push(msg);
-          emit("chat-stream", { text: "" });
-          emit("chat-message", msg);
-          state.engine.secretaryBusy = false;
-          emit("engine-changed", { ...state.engine });
+          apply?.();
+          if (activity) say("activity", activity);
         },
-        30 * reply.length + 100,
+        id,
       );
+      return id;
+    },
+    async finishOnboarding() {
+      record("finishOnboarding");
+      state.settings.onboardingDone = true;
+      emit("settings-changed", { ...state.settings });
+      const collects = state.settings.workProfile.trim() !== "";
+      say(
+        "assistant",
+        `初期設定が終わりました。${collects ? "今ある仕事を集めています。集まった仕事はボードに出ます。" : ""}決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。`,
+      );
+      if (collects) say("activity", "タスクを収集");
+      return { ...state.settings };
     },
     async decideApproval(id, allow, message) {
       record("decideApproval", id, allow, message);

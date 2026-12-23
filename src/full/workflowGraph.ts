@@ -80,6 +80,85 @@ export const outPorts = (wf: Workflow, n: WorkflowNode, specs: Specs): Port[] =>
 /** ノードの入口。ファンクションの入口は、中に置いた「入口」 */
 export const inPorts = (wf: Workflow, n: WorkflowNode, specs: Specs): Port[] => (n.kind === "function" ? boundary(wf, n, specs, "fn_input") : specs.get(n.kind)!.inputs);
 
+// ---- 図の座標（ノードの左上が x, y。線は出口の点から入口の点へ引く） ----
+
+export const NODE_W = 208;
+export const NODE_H = 96;
+/** ファンクションは、入口・出口の名前をカードの中に1行ずつ並べる（この高さから下） */
+const FN_PORTS_TOP = 84;
+const FN_ROW = 22;
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** 入口・出口の点の高さ（ノードの上端から）。ファンクションは名前の行に合わせ、ほかは等間隔 */
+export const portY = (kind: NodeKind, i: number, n: number) => (kind === "function" ? FN_PORTS_TOP + FN_ROW * i + FN_ROW / 2 : (NODE_H * (i + 1)) / (n + 1));
+
+/** ノードの高さ。ファンクションは、入口・出口の多い方の行数だけ伸びる */
+export const heightOf = (wf: Workflow, n: WorkflowNode, specs: Specs) =>
+  n.kind === "function" ? Math.max(NODE_H, FN_PORTS_TOP + FN_ROW * Math.max(inPorts(wf, n, specs).length, outPorts(wf, n, specs).length) + 8) : NODE_H;
+
+/** 出口の点（ノードの右の辺）。無い出口は最初の出口の位置 */
+export function outPoint(wf: Workflow, n: WorkflowNode, port: string, specs: Specs): Point {
+  const ports = outPorts(wf, n, specs);
+  const i = Math.max(0, ports.findIndex((p) => p.id === port));
+  return { x: n.x + NODE_W, y: n.y + portY(n.kind, i, ports.length) };
+}
+
+/** 入口の点（ノードの左の辺）。無い入口は最初の入口の位置 */
+export function inPoint(wf: Workflow, n: WorkflowNode, port: string, specs: Specs): Point {
+  const ports = inPorts(wf, n, specs);
+  const i = Math.max(0, ports.findIndex((p) => p.id === port));
+  return { x: n.x, y: n.y + portY(n.kind, i, ports.length) };
+}
+
+/** 2点を結ぶ線の制御点の、横の張り出し */
+const bend = (x1: number, x2: number) => Math.max(40, Math.abs(x2 - x1) / 2);
+
+/** 2点を結ぶ線（SVG の path）。出口から右へ出て、入口へ左から入る */
+export function curve(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = bend(x1, x2);
+  return `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
+}
+
+/** 3次ベジェの長さ（細かい折れ線にして足す）。線の上を一定の速さで動かす時間を決めるのに使う */
+export function bezierLength(p0: Point, c1: Point, c2: Point, p3: Point): number {
+  const STEPS = 48;
+  const at = (t: number, a: number, b: number, c: number, d: number) => {
+    const u = 1 - t;
+    return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+  };
+  let len = 0;
+  let px = p0.x;
+  let py = p0.y;
+  for (let i = 1; i <= STEPS; i++) {
+    const t = i / STEPS;
+    const x = at(t, p0.x, c1.x, c2.x, p3.x);
+    const y = at(t, p0.y, c1.y, c2.y, p3.y);
+    len += Math.hypot(x - px, y - py);
+    px = x;
+    py = y;
+  }
+  return len;
+}
+
+/** curve が引く線の長さ */
+export function curveLength(x1: number, y1: number, x2: number, y2: number): number {
+  const dx = bend(x1, x2);
+  return bezierLength({ x: x1, y: y1 }, { x: x1 + dx, y: y1 }, { x: x2 - dx, y: y2 }, { x: x2, y: y2 });
+}
+
+/** from から to へ引いた最初の線の両端（同じ階層にあり、線でつながっている時だけ） */
+export function wireEnds(wf: Workflow, specs: Specs, from: string, to: string): { out: Point; in: Point } | null {
+  const a = find(wf, from);
+  const b = find(wf, to);
+  const e = wf.edges.find((x) => x.from === from && x.to === to);
+  if (!a || !b || !e || parentOf(a) !== parentOf(b)) return null;
+  return { out: outPoint(wf, a, e.port, specs), in: inPoint(wf, b, e.toPort, specs) };
+}
+
 // ---- 平らに展開する ----
 
 const MAX_DEPTH = 300;

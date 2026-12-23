@@ -1,10 +1,12 @@
-import { GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
+import { ArrowLeft, GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import type { BelphClient } from "../api/client";
 import type { Settings, Snapshot } from "../api/types";
 import belphMark from "../assets/belph-mark.png";
 import type { Overview } from "../lib/overview";
 import { formatTime } from "./board";
+import type { ObMode } from "./onboarding/types";
+import { swapView } from "./onboarding/viewTransition";
 import SettingsDialog from "./SettingsDialog";
 import { useAction } from "./useAction";
 
@@ -16,6 +18,12 @@ export interface HeaderProps {
   client: BelphClient;
   view: FullView;
   onViewChange(view: FullView): void;
+  /** 本体に出ている対話（初期設定・パーソナライズ設定）。ふだんの画面では null */
+  dialogue: ObMode | null;
+  /** 対話の最後に、これから使うふだんの画面を見せている */
+  preview: boolean;
+  /** パーソナライズ設定の対話を途中でやめて、ふだんの画面へ戻る */
+  onLeave(): void;
 }
 
 const VIEWS: { key: FullView; label: string; icon: LucideIcon }[] = [
@@ -25,7 +33,7 @@ const VIEWS: { key: FullView; label: string; icon: LucideIcon }[] = [
   { key: "automation", label: "オートメーション", icon: Workflow },
 ];
 
-export default function Header({ overview, client, view, onViewChange }: HeaderProps) {
+export default function Header({ overview, client, view, onViewChange, dialogue, preview, onLeave }: HeaderProps) {
   const { run, error } = useAction();
 
   return (
@@ -35,24 +43,35 @@ export default function Header({ overview, client, view, onViewChange }: HeaderP
         <span className="logo">Belph</span>
       </div>
       <span className="topbar-divider" aria-hidden="true" />
-      <div className="view-switch" role="group" aria-label="表示の切り替え">
-        {VIEWS.map((v) => {
-          const Icon = v.icon;
-          return (
-            <button
-              key={v.key}
-              type="button"
-              className="view-btn"
-              aria-pressed={view === v.key}
-              onClick={() => onViewChange(v.key)}
-            >
-              <Icon width={14} height={14} aria-hidden="true" />
-              {v.label}
-            </button>
-          );
-        })}
-      </div>
-      {overview.headline && <span className="headline">{overview.headline}</span>}
+      {/* 対話の間は本体にビューが無いので、切り替えを出さない。変更の対話は、同じ場所から途中で戻れる。
+          対話の最後は、これから使う切り替えを見せる（本体はまだ対話なので、押せない） */}
+      {dialogue === "edit" && (
+        <button type="button" className="btn btn-ghost btn-s topbar-leave" onClick={onLeave}>
+          <ArrowLeft width={14} height={14} aria-hidden="true" />
+          ボードに戻る
+        </button>
+      )}
+      {(!dialogue || preview) && (
+        <div className={dialogue ? "view-switch is-preview" : "view-switch"} role="group" aria-label="表示の切り替え" inert={dialogue !== null}>
+          {VIEWS.map((v) => {
+            const Icon = v.icon;
+            return (
+              <button
+                key={v.key}
+                type="button"
+                className="view-btn"
+                aria-pressed={view === v.key}
+                onClick={() => onViewChange(v.key)}
+              >
+                <Icon width={14} height={14} aria-hidden="true" />
+                {v.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {/* 対話の間は、帯の問いだけに目が行くよう、ボードの見出しを出さない */}
+      {!dialogue && overview.headline && <span className="headline">{overview.headline}</span>}
       <div className="topbar-right">
         {error && (
           <span className="inline-error" role="alert">
@@ -99,7 +118,14 @@ function DriveSummary({ drive }: { drive: Snapshot["engine"]["drive"] }) {
   );
 }
 
-export function StatusBar({ snapshot, client }: { snapshot: Snapshot; client: BelphClient }) {
+export interface StatusBarProps {
+  snapshot: Snapshot;
+  client: BelphClient;
+  /** パーソナライズ設定の対話を始める。対話の間は null（設定は、ふだんの画面からだけ開ける） */
+  onPersonalize: (() => void) | null;
+}
+
+export function StatusBar({ snapshot, client, onPersonalize }: StatusBarProps) {
   const { run, pending, error } = useAction();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { engine, settings } = snapshot;
@@ -170,20 +196,27 @@ export function StatusBar({ snapshot, client }: { snapshot: Snapshot; client: Be
           type="button"
           className="icon-btn statusbar-settings"
           aria-label="設定"
-          title="設定（pstack・Claude Desktop・自走時のプロンプト）"
+          title="設定（pstack・Claude Desktop・パーソナライズ設定）"
           aria-haspopup="dialog"
           aria-expanded={settingsOpen}
+          disabled={!onPersonalize}
           onClick={() => setSettingsOpen(true)}
         >
           <Settings2 aria-hidden="true" />
         </button>
       </div>
-      {settingsOpen && (
+      {settingsOpen && onPersonalize && (
         <SettingsDialog
           settings={settings}
-          defaults={snapshot.defaultAutoPrompts}
           client={client}
           onClose={() => setSettingsOpen(false)}
+          // 設定の箱が対話のステージに形を変えるように、閉じるのと対話を始めるのを1度に入れ替える
+          onPersonalize={() =>
+            swapView(() => {
+              setSettingsOpen(false);
+              onPersonalize();
+            })
+          }
         />
       )}
     </footer>

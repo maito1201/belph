@@ -80,6 +80,19 @@ pub async fn send_chat(core: State<'_, SharedCore>, text: String) -> CmdResult<(
     assistant::send(core.inner(), text).await.map_err(to_msg)
 }
 
+/// 初期設定・パーソナライズ設定の対話の1手を送る。step は src/api/types.ts の OnboardingStep。
+/// 返すのは、この手の番号。応答の進みは EngineState.onboarding_turn で知らせる
+#[tauri::command]
+pub async fn onboarding_say(core: State<'_, SharedCore>, step: String, asked: Option<String>, text: Option<String>) -> CmdResult<i64> {
+    assistant::onboarding_say(core.inner(), &step, asked, text).map_err(to_msg)
+}
+
+/// 初期設定を終える
+#[tauri::command]
+pub async fn finish_onboarding(core: State<'_, SharedCore>) -> CmdResult<Settings> {
+    assistant::finish_onboarding(core.inner()).await.map_err(to_msg)
+}
+
 #[tauri::command]
 pub async fn decide_approval(
     core: State<'_, SharedCore>,

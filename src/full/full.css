@@ -103,6 +103,29 @@
   box-shadow: 0 0 0 1px var(--line-strong);
 }
 
+/* 対話の最後に見せる時は、薄く現れる */
+.view-switch.is-preview {
+  animation: view-switch-in 240ms var(--ease) backwards;
+}
+
+@keyframes view-switch-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-switch.is-preview {
+    animation: none;
+  }
+}
+
+/* 対話の画面から途中で戻るボタン。表示の切り替えと同じ場所に出す */
+.topbar-leave {
+  flex: none;
+  gap: 6px;
+}
+
 .headline {
   min-width: 0;
   overflow: hidden;
@@ -333,8 +356,7 @@
   overflow-y: auto;
 }
 
-.settings-section,
-.prompt-editor {
+.settings-section {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -373,15 +395,6 @@
   font-size: 8px;
 }
 
-textarea.settings-prompt {
-  height: auto;
-  min-height: 200px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.6;
-  resize: vertical;
-}
-
 .settings-actions {
   display: flex;
   align-items: center;
@@ -393,6 +406,28 @@ textarea.settings-prompt {
   font-size: 12px;
   color: var(--fg-faint);
   text-align: right;
+}
+
+/* ---------- 対話の画面（初期設定・パーソナライズ設定）との行き来 ---------- */
+
+/* 画面を入れ替える時に、右のチャットは対話の帯と、ボードの場所は対話のステージと、形を繋ぐ。
+   名前は画面に1つずつしか置けないので、設定が開いている間は、設定の箱がボードの代わりになる */
+.full-main > .chat {
+  view-transition-name: chat;
+}
+
+.board-wrap,
+.settings {
+  view-transition-name: stage;
+}
+
+.full:has(.settings) .board-wrap {
+  view-transition-name: none;
+}
+
+.view-switch,
+.topbar-leave {
+  view-transition-name: views;
 }
 
 @media (max-width: 820px) {

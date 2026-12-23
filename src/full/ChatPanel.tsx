@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 import type { ChatMessage } from "../api/types";
-import { ArrowUp, ChevronRight, LoaderCircle } from "lucide-react";
+import { ArrowUp, LoaderCircle } from "lucide-react";
 import BelphMark from "../components/BelphMark";
-import { formatTime } from "./board";
+import Message from "./ChatMessage";
 import "./chat.css";
 
 /** 入力欄の高さの上限（6行ぶん + 余白） */
@@ -13,7 +13,6 @@ export interface ChatPanelProps {
   /** アシスタントが書いている途中の文章 */
   streaming: string;
   busy: boolean;
-  onboarding: boolean;
   draft: string;
   onDraftChange(text: string): void;
   /** 入力欄の文章を送る（空なら何もしない） */
@@ -29,7 +28,7 @@ export function isSendKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
 }
 
 export default function ChatPanel(props: ChatPanelProps) {
-  const { messages, streaming, busy, onboarding, draft, onDraftChange, onSubmit, inputRef, error } = props;
+  const { messages, streaming, busy, draft, onDraftChange, onSubmit, inputRef, error } = props;
   const logRef = useRef<HTMLDivElement>(null);
 
   // 新着・書きかけが増えたら一番下へ（200件で頭打ちになっても気づけるよう、件数ではなく最後の id を見る）
@@ -49,7 +48,7 @@ export default function ChatPanel(props: ChatPanelProps) {
 
 
   return (
-    <section className={onboarding ? "chat chat-onboarding" : "chat"} aria-label="アシスタントとのチャット">
+    <section className="chat" aria-label="アシスタントとのチャット">
       <header className="chat-head">
         <h2>アシスタント</h2>
         {busy ? (
@@ -69,11 +68,7 @@ export default function ChatPanel(props: ChatPanelProps) {
         {messages.length === 0 && !streaming && (
           <div className="chat-empty">
             <BelphMark mood="sleeping" size={20} />
-            <p>
-              {onboarding
-                ? "最初に普段の業務を聞き取り、タスクの取得元を設定します。"
-                : "タスクの追加・着手・状況確認を依頼できます。"}
-            </p>
+            <p>タスクの追加・着手・状況確認を依頼できます。</p>
           </div>
         )}
         {messages.map((m) => (
@@ -115,7 +110,7 @@ export default function ChatPanel(props: ChatPanelProps) {
               e.preventDefault();
               onSubmit();
             }}
-            placeholder={onboarding ? "普段の業務を入力" : "アシスタントに依頼"}
+            placeholder="アシスタントに依頼"
             aria-label="アシスタントへのメッセージ"
           />
           <div className="composer-foot">
@@ -129,34 +124,5 @@ export default function ChatPanel(props: ChatPanelProps) {
         </form>
       </div>
     </section>
-  );
-}
-
-/** バックエンドが付ける先頭の絵文字を外す */
-const LEADING_EMOJI = /^\p{Extended_Pictographic}\uFE0F?\s*/u;
-
-function Message({ message: m }: { message: ChatMessage }) {
-  if (m.role === "activity") {
-    return (
-      <p className="msg-activity">
-        <ChevronRight width={12} height={12} aria-hidden="true" />
-        <span>{m.text.replace(LEADING_EMOJI, "")}</span>
-      </p>
-    );
-  }
-  const time = m.at ? formatTime(m.at) : undefined;
-  if (m.role === "user") {
-    return (
-      <div className="msg msg-user">
-        <div className="msg-user-box" title={time}>
-          {m.text}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="msg msg-assistant" title={time}>
-      {m.text}
-    </div>
   );
 }

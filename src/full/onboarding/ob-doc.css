@@ -1,0 +1,254 @@
+/* 「決める4つ」と、業務の説明・自走方針の文書の場面。配置と動きだけを書く。色・線・角丸は tokens の変数と、設定の部品に任せる */
+
+/* ---------- 決める4つ ---------- */
+
+.ob-four {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 24px;
+}
+
+.ob-four .settings-section {
+  gap: 4px;
+  min-width: 0;
+}
+
+.ob-four .settings-status {
+  flex: none;
+  text-align: left;
+}
+
+.ob-no {
+  color: var(--fg-faint);
+  font-size: 11px;
+}
+
+/* ---------- 文書 ---------- */
+
+/* 「保存」の行は見出しの右に置く（文書の下端と発言の間に、関係の無い物を挟まない） */
+.ob-docsec {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.ob-docsec > .prompt-editor {
+  display: contents;
+}
+
+.ob-docsec > .settings-note,
+.ob-docsec .ob-doc,
+.ob-docsec > .prompt-editor > .settings-note {
+  grid-column: 1 / -1;
+}
+
+.ob-docsec .settings-actions {
+  grid-area: 1 / 2;
+  margin: 0;
+}
+
+/* 枠を外へ出して、本文の左端を列に合わせる */
+.ob-docsec .ob-doc {
+  height: auto;
+  margin: 0 -17px;
+  padding: 8px 16px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ob-doc [contenteditable="plaintext-only"],
+.ob-doc[contenteditable="plaintext-only"] {
+  cursor: text;
+  outline: 0;
+  /* 素の文だけを書ける欄では、改行は文字で入る。行として見せる */
+  white-space: pre-wrap;
+}
+
+.ob-sec {
+  position: relative;
+}
+
+.ob-sec + .ob-sec {
+  margin-top: 6px;
+}
+
+.ob-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-muted);
+}
+
+.ob-body {
+  position: relative;
+}
+
+.ob-line {
+  position: relative;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.ob-line.is-ghost,
+.ob-old {
+  color: var(--fg-ghost);
+}
+
+/* 書き直す前の文。消えてから、同じ場所に新しい文が書かれる */
+.ob-old {
+  position: absolute;
+  inset: 0 auto auto 0;
+  white-space: nowrap;
+  display: none;
+}
+
+.ob-w {
+  white-space: nowrap;
+}
+
+.ob-line .settings-edited {
+  margin-left: 6px;
+}
+
+/* Belph が今書いている所の印。書いている間だけ出る */
+.ob-docsec .ob-mark {
+  position: absolute;
+  left: -8px;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  background: var(--st-info);
+  opacity: 0;
+  transform-origin: 50% 0;
+}
+
+/* あなたの番の間、聞いている場所の高さいっぱいに出しておく印。色は「要対応」と同じ */
+.ob-docsec .ob-mark.is-ask {
+  top: 0;
+  bottom: 0;
+  background: var(--st-needs);
+  opacity: 1;
+}
+
+.ob-docsec .ob-sec > .ob-mark.is-ask {
+  top: 3px;
+  bottom: 1px;
+}
+
+/* ---------- 主役だけを通常の明るさにする ---------- */
+
+.ob-four [data-k],
+.ob-docsec [data-k] {
+  transition: opacity 240ms var(--ease);
+}
+
+.ob-docsec .ob-dim {
+  opacity: 0.4;
+}
+
+/* 記入済みの文は例文より明るい色なので、主役でない時はもう一段下げる */
+.ob-docsec .ob-dim.is-set {
+  opacity: 0.25;
+}
+
+/* ---------- 動き（.is-play の中だけ） ---------- */
+
+@keyframes ob-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes ob-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-off {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+@keyframes ob-rise {
+  from {
+    clip-path: inset(0 0 100% 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@keyframes ob-markline {
+  0% {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+  12% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-askin {
+  from {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+}
+
+.is-play :is(.ob-four, .ob-docsec) [data-in="in"] {
+  animation: ob-in 280ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.is-play .ob-docsec [data-in="fade"] {
+  animation: ob-fade 240ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.is-play .ob-docsec [data-in="out"] {
+  animation: ob-out 200ms var(--ease) var(--d, 0ms) forwards;
+}
+
+.is-play .ob-docsec [data-in="rise"] {
+  animation: ob-rise 340ms var(--ease) var(--d, 0ms) backwards;
+}
+
+/* 書き足す行。1字ずつ薄く現れて、左から右へ進む */
+.is-play .ob-docsec .ob-ch {
+  animation: ob-fade 160ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.is-play .ob-docsec .ob-old {
+  display: block;
+  animation: ob-off 160ms var(--ease) var(--d, 0ms) forwards;
+}
+
+.is-play .ob-docsec .ob-mark {
+  animation: ob-markline var(--dur, 1200ms) linear var(--d, 0ms) both;
+}
+
+.is-play .ob-docsec .ob-mark.is-ask {
+  animation: ob-askin 260ms var(--ease) var(--d, 0ms) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-four [data-k],
+  .ob-docsec [data-k] {
+    transition: none;
+  }
+}

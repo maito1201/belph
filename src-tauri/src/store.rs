@@ -215,6 +215,8 @@ fn pr_check_from_row(r: &rusqlite::Row) -> rusqlite::Result<PrCheck> {
     })
 }
 
+/// 初期設定の対話の章の数（Settings.onboarding_chapter の上限）
+const ONBOARDING_CHAPTERS: u8 = 4;
 /// 並び順の間隔がこれより詰まったら全体を振り直す
 const RANK_EPSILON: f64 = 1e-6;
 /// 「未完了」として並びを考える状態
@@ -1013,6 +1015,9 @@ impl Store {
         if let Some(v) = patch.onboarding_done {
             s.onboarding_done = v;
         }
+        if let Some(v) = patch.onboarding_chapter {
+            s.onboarding_chapter = v.min(ONBOARDING_CHAPTERS);
+        }
         if let Some(v) = patch.work_profile {
             s.work_profile = v;
         }
@@ -1303,6 +1308,10 @@ mod tests {
             .unwrap();
         assert!(u.onboarding_done);
         assert_eq!(u.max_parallel, 10);
+        assert_eq!((d.onboarding_chapter, u.onboarding_chapter), (0, 0), "渡さなければ章は変わらない");
+        let at = s.update_settings(SettingsPatch { onboarding_chapter: Some(3), ..Default::default() }).unwrap();
+        assert_eq!((at.onboarding_chapter, at.onboarding_done), (3, true), "章だけ変わる");
+        assert_eq!(s.update_settings(SettingsPatch { onboarding_chapter: Some(9), ..Default::default() }).unwrap().onboarding_chapter, 4, "章は4つまで");
         let cleared = s.update_settings(SettingsPatch { default_cwd: Some("".into()), ..Default::default() }).unwrap();
         assert_eq!(cleared.default_cwd, None);
         assert_eq!(s.get_settings().unwrap(), cleared);
@@ -1338,9 +1347,13 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
         v["collectIntervalMin"] = 60.into();
         v["lastCollectedAt"] = "2026-12-01T00:00:00Z".into();
+        // onboardingChapter の無い保存も読める
+        assert!(v.as_object_mut().unwrap().remove("onboardingChapter").is_some());
         conn.execute("UPDATE settings SET json = ?1 WHERE id = 1", params![v.to_string()]).unwrap();
         drop(conn);
-        assert!(s.get_settings().unwrap().onboarding_done);
+        let got = s.get_settings().unwrap();
+        assert!(got.onboarding_done);
+        assert_eq!(got.onboarding_chapter, 0, "無ければ最初の章");
     }
 
     #[test]

@@ -1,0 +1,237 @@
+/* 段階の型: 左に作業の流れと注意点、右に受け入れ要件。配置と動きだけを書く。色・線・角丸は tokens の変数と、段階の編集（.prc / .phr-）の部品に任せる */
+.ob-scene .prc {
+  padding: 12px 16px;
+  gap: 8px;
+}
+
+/* 項目が多い段階で下へ送っても、どの段階を見ているかが分かるように、タブの並びは上に残す */
+.ob-scene .phr-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: -10px 0;
+  padding-block: 10px;
+  background: var(--bg-panel);
+}
+
+/* 上に出す仕事1件の行。消えていく間は場所を取らない（段階の型が動かない） */
+.ob-stack > [data-in="in"] {
+  animation: ob-in 280ms var(--ease) backwards;
+}
+
+.ob-stack > [data-in="out"] {
+  animation: ob-out 200ms var(--ease) forwards;
+}
+
+.ob-stack > .is-out {
+  position: absolute;
+  bottom: calc(100% + 14px);
+}
+
+/* 主役だけを通常の明るさにする */
+.ob-stack [data-k] {
+  transition: opacity 240ms var(--ease);
+}
+
+.ob-stack .ob-dim {
+  opacity: 0.4;
+}
+
+.ob-rule {
+  height: 1px;
+  margin: 0 0 6px;
+  background: var(--line);
+}
+
+.ob-stg {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 0 24px;
+  align-items: start;
+}
+
+.ob-stgcol {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ob-stgcol .phr-sub {
+  margin: 0;
+}
+
+.ob-stg .phr-field,
+.ob-stg .prc-item,
+.ob-stg .prc-how {
+  position: relative;
+}
+
+/* 文章の欄。行ごとに組むので、textarea ではなく箱で描く */
+.ob-stg .ob-area {
+  height: auto;
+  min-height: 30px;
+  padding: 6px 8px 6px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ob-stg .phr-field .ob-area {
+  min-height: 64px;
+}
+
+.ob-stg .ob-area.prc-how {
+  margin-left: 28px;
+}
+
+.ob-stg .prc-title {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+/* 1字ずつ書く字は、flex の子になる。空白だけの子は幅が無くなるので、空白を残す */
+.ob-stg .prc-title .ob-ch {
+  white-space: pre;
+}
+
+.ob-stg .ob-line {
+  position: relative;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.ob-stg .ob-w {
+  white-space: nowrap;
+}
+
+.ob-stg .settings-edited {
+  flex: none;
+  margin-left: 6px;
+}
+
+/* あなたの番の間だけ書ける場所。空でも、書く場所が分かる高さを持たせる */
+.ob-stg [data-ans] {
+  cursor: text;
+  outline: 0;
+}
+
+.ob-stg .ob-line[data-ans] {
+  min-height: 1.5em;
+}
+
+/* 変えた所の左に、書いている間だけ出る線 */
+.ob-stg .ob-mark {
+  position: absolute;
+  left: -8px;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  background: var(--st-info);
+  opacity: 0;
+  transform-origin: 50% 0;
+  animation: ob-markline var(--dur, 1200ms) linear var(--d, 0ms) both;
+}
+
+/* あなたの番の間、聞いている場所の高さいっぱいに出しておく印。色は「要対応」と同じ */
+.ob-stg .ob-mark.is-ask {
+  top: 0;
+  bottom: 0;
+  background: var(--st-needs);
+  opacity: 1;
+  animation: ob-askin 260ms var(--ease) backwards;
+}
+
+.ob-stg .prc-item > .ob-mark,
+.ob-stg .prc-item > .ob-mark.is-ask {
+  left: 8px;
+  top: 12px;
+  bottom: 12px;
+}
+
+/* 書き足す文。1字ずつ薄く現れて、左から右へ進む */
+.ob-stg .ob-ch {
+  animation: ob-fade 160ms var(--ease) var(--d, 0ms) backwards;
+}
+
+.ob-stg [data-in="fade"] {
+  animation: ob-fade 240ms var(--ease) var(--d, 0ms) backwards;
+}
+
+/* 書き直す前の文。消えてから、同じ場所に新しい文が書かれる */
+.ob-stg .ob-old {
+  position: absolute;
+  inset: 6px 8px auto 14px;
+  display: block;
+  color: var(--fg-ghost);
+  white-space: normal;
+  animation: ob-off 160ms var(--ease) var(--d, 0ms) forwards;
+}
+
+@keyframes ob-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes ob-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-off {
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+@keyframes ob-markline {
+  0% {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+  12% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes ob-askin {
+  from {
+    opacity: 0;
+    transform: scaleY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-stg .ob-ch,
+  .ob-stg [data-in="fade"],
+  .ob-stg .ob-mark,
+  .ob-stack > [data-in="in"] {
+    animation: none;
+  }
+
+  .ob-stack [data-k] {
+    transition: none;
+  }
+
+  .ob-stg .ob-old {
+    display: none;
+  }
+}

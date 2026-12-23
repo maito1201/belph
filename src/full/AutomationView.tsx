@@ -10,30 +10,44 @@ import {
   CATEGORIES,
   CATEGORY_LABEL,
   childrenOf,
+  curve,
   descendants,
   flatten,
   fromEvent,
+  heightOf as nodeHeight,
   inflows,
+  inPoint,
   inPorts,
   linkProblem as findLinkProblem,
   nameOf,
+  NODE_H,
+  NODE_W,
+  outPoint as nodeOutPoint,
   outPorts,
   parentOf,
+  portY,
   sameEdge,
   summarize,
   wireFlow,
 } from "./workflowGraph";
 import "./automation.css";
 
-const NODE_W = 208;
-const NODE_H = 96;
-/** ファンクションは、入口・出口の名前をカードの中に1行ずつ並べる（この高さから下） */
-const FN_PORTS_TOP = 84;
-const FN_ROW = 22;
 const GRID = 4;
 const ROOT = "オートメーション";
 
 type Selection = { type: "node"; id: string } | { type: "edge"; edge: WorkflowEdge } | null;
+
+/** ノードが入っているファンクションを、最上位から順に並べる */
+function ancestors(wf: Workflow, id: string | undefined): string[] {
+  const path: string[] = [];
+  let at = wf.nodes.find((n) => n.id === id);
+  while (at?.parent) {
+    path.unshift(at.parent);
+    const up = at.parent;
+    at = wf.nodes.find((n) => n.id === up);
+  }
+  return path;
+}
 
 /** キーの並びに左右されない形にする（画面で組み直した図と、保存から読んだ図を比べるため） */
 const canon = (v: unknown): unknown =>
@@ -49,9 +63,6 @@ const canon = (v: unknown): unknown =>
       : v;
 const same = (a: Workflow, b: Workflow) => a === b || JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 
-/** 入口・出口の点の高さ（ノードの上端から）。ファンクションは名前の行に合わせ、ほかは等間隔 */
-const portY = (kind: NodeKind, i: number, n: number) => (kind === "function" ? FN_PORTS_TOP + FN_ROW * i + FN_ROW / 2 : (NODE_H * (i + 1)) / (n + 1));
-
 export interface AutomationViewProps {
   snapshot: Snapshot;
   client: BelphClient;
@@ -59,13 +70,15 @@ export interface AutomationViewProps {
   checks: ChecksView | null;
   /** 開発ビューを開く（開発の段階のノードから、段階の設定と仕事の一覧へ行く） */
   onOpenDev(): void;
+  /** 最初に選んでおくノード。そのノードがある階層を開く */
+  focus?: string;
 }
 
 /**
  * オートメーションの図: Automaton Engine が何を起点に何をするかを見て、組み替える。
  * 図は階層になっていて、1度に1つの階層だけを出す。ファンクションを開くと、その中の図に入る
  */
-export default function AutomationView({ snapshot, client, checks, onOpenDev }: AutomationViewProps) {
+export default function AutomationView({ snapshot, client, checks, onOpenDev, focus }: AutomationViewProps) {
   // 段階を踏んでいる進行中の仕事の数（段階の並びは仕事ごとに違うので、段階ごとには数えない）
   const staged = buildPipeline(snapshot.tasks, snapshot.settings.phaseRules, checks).open.length;
   const { workflowCatalog, defaultWorkflow, engine } = snapshot;
@@ -73,8 +86,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev }: 
   const [draft, setDraft] = useState<Workflow>(snapshot.workflow);
   const [base, setBase] = useState<Workflow>(snapshot.workflow);
   /** 今開いているファンクションまでの道（最上位は空） */
-  const [path, setPath] = useState<string[]>([]);
-  const [selected, setSelected] = useState<Selection>(null);
+  const [path, setPath] = useState<string[]>(() => ancestors(snapshot.workflow, focus));
+  const [selected, setSelected] = useState<Selection>(() => (focus && snapshot.workflow.nodes.some((n) => n.id === focus) ? { type: "node", id: focus } : null));
   const [menuOpen, setMenuOpen] = useState(false);
   /** 何も選んでいない時の説明。畳んでおき、図を広く見せる */
   const [helpOpen, setHelpOpen] = useState(false);
@@ -112,8 +125,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev }: 
   }, [draft]);
   const inflow = useMemo(() => inflows(flat, specs), [flat, specs]);
 
-  const heightOf = (n: WorkflowNode) =>
-    n.kind === "function" ? Math.max(NODE_H, FN_PORTS_TOP + FN_ROW * Math.max(inPorts(draft, n, specs).length, outPorts(draft, n, specs).length) + 8) : NODE_H;
+  const heightOf = (n: WorkflowNode) => nodeHeight(draft, n, specs);
 
   const update = (f: (wf: Workflow) => Workflow) => {
     setNotice(null);
@@ -255,15 +267,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev }: 
   const width = Math.max(...here.map((n) => n.x + NODE_W), 600) + 240;
   const height = Math.max(...here.map((n) => n.y + heightOf(n)), 400) + 160;
 
-  const outPoint = (n: WorkflowNode, port: string) => {
-    const ports = outPorts(draft, n, specs);
-    const i = Math.max(0, ports.findIndex((p) => p.id === port));
-    return { x: n.x + NODE_W, y: n.y + portY(n.kind, i, ports.length) };
-  };
-  const curve = (x1: number, y1: number, x2: number, y2: number) => {
-    const dx = Math.max(40, Math.abs(x2 - x1) / 2);
-    return `M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`;
-  };
+  const outPoint = (n: WorkflowNode, port: string) => nodeOutPoint(draft, n, port, specs);
 
   /** 最後に働いた時刻と実行中。ファンクションは中のノードをまとめて出す */
   const lastWorked = (n: WorkflowNode): { text: string; running: boolean } | null => {
@@ -362,8 +366,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev }: 
                 const b = here.find((n) => n.id === e.to);
                 if (!a || !b) return null;
                 const p = outPoint(a, e.port);
-                const ins = inPorts(draft, b, specs);
-                const q = { x: b.x, y: b.y + portY(b.kind, Math.max(0, ins.findIndex((x) => x.id === e.toPort)), ins.length) };
+                const q = inPoint(draft, b, e.toPort, specs);
                 const d = curve(p.x, p.y, q.x, q.y);
                 // 出口が2つ以上ある部品は、線にどの出口かを添える（ファンクションはカードの中に出口の名前を出す）
                 const outs = outPorts(draft, a, specs);

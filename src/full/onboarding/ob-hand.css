@@ -1,0 +1,70 @@
+/* 変更の対話で開く、手で直せる設定の画面。部品はふだんの画面の物をそのまま使い、ここではステージへの置き方だけを書く */
+
+.ob-hand {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  animation: ob-in 280ms var(--ease) backwards;
+}
+
+/* 文書（業務の説明・自走方針）は、帯と同じ中央の列に置く。入力欄がステージの高さに収まるまで伸びる */
+.ob-hand-doc {
+  overflow: hidden auto;
+  padding: 20px 0;
+}
+
+.ob-hand-doc > .settings-section {
+  flex: none;
+  width: min(760px, calc(100% - 48px));
+  margin: 0 auto;
+}
+
+/* 文書の全体が読める高さ。ステージより長い分は、ステージを送って読む */
+.ob-hand-doc .settings-prompt {
+  flex: none;
+  field-sizing: content;
+  width: 100%;
+  min-height: 220px;
+}
+
+.ob-hand-stages {
+  overflow: hidden auto;
+  padding: 16px 24px;
+}
+
+.ob-hand-flow > .automation {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 4項目は、押すとその設定の画面が開く。項目の全体を覆うボタンを置く */
+.ob-four .settings-section {
+  position: relative;
+}
+
+.ob-four-open {
+  appearance: none;
+  position: absolute;
+  inset: -8px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease);
+}
+
+.ob-four-open:hover,
+.ob-four-open:focus-visible {
+  background: var(--bg-hover);
+}
+
+/* 場面の欄・ノードは、押すと手で直せる画面に替わる */
+.ob-stage.can-edit .ob-scene :is(.prc-input, .settings-prompt, .ob-doc, .wf-node, .prc-row) {
+  cursor: text;
+}
+
+.ob-stage.can-edit .ob-scene .wf-node {
+  cursor: pointer;
+}

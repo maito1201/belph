@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createMockClient, demoFactoryTasks, demoSnapshot, type MockClient } from "../api/mockClient";
+import { createMockClient, demoFactoryTasks, demoFirstRun, demoSnapshot, type MockClient } from "../api/mockClient";
 import type { PhaseRule, Snapshot, Workflow } from "../api/types";
 import { formatTime } from "./board";
 import FullApp from "./FullApp";
@@ -10,6 +10,8 @@ import FullApp from "./FullApp";
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  delete (window as { matchMedia?: unknown }).matchMedia;
+  delete (document as { startViewTransition?: unknown }).startViewTransition;
 });
 
 const callsOf = (c: MockClient, method: string) => c.calls.filter((x) => x.method === method).map((x) => x.args);
@@ -79,42 +81,21 @@ describe("スイッチと設定", () => {
     expect(summary).toHaveTextContent("人へ 2");
   });
 
-  it("業務の説明（work_profile）を設定から読んで直せる", async () => {
-    const { client, user } = await setup((s) => {
-      s.settings.workProfile = "## タスクの出どころ\nGitHub";
-    });
-    await user.click(screen.getByRole("button", { name: "設定" }));
+  it("設定に業務の説明と自走方針の欄は無く、パーソナライズ設定の説明とボタンがある。Esc で閉じる", async () => {
+    const { user } = await setup();
+    const gear = screen.getByRole("button", { name: "設定" });
+    expect(gear).toHaveAttribute("title", "設定（pstack・Claude Desktop・パーソナライズ設定）");
+    await user.click(gear);
     const dialog = screen.getByRole("dialog", { name: "設定" });
-    const profile = within(dialog).getByRole("textbox", { name: "業務の説明" });
-    expect(profile).toHaveValue("## タスクの出どころ\nGitHub");
-    const save = within(dialog).getByRole("button", { name: "業務の説明を保存" });
-    expect(save).toBeDisabled();
-    await user.type(profile, " と Slack");
-    await user.click(save);
-    expect(callsOf(client, "updateSettings")).toEqual([[{ workProfile: "## タスクの出どころ\nGitHub と Slack" }]]);
-    expect(save).toBeDisabled();
-  });
-
-  it("実行役の自走方針は設定で変え、既定と同じ項目は空で保存し、既定に戻せる。Esc で閉じる", async () => {
-    const { client, user } = await setup();
-    const defaults = demoSnapshot().defaultAutoPrompts;
-    await user.click(screen.getByRole("button", { name: "設定" }));
-    const dialog = screen.getByRole("dialog", { name: "設定" });
-    expect(within(dialog).queryByRole("textbox", { name: "収集役のプロンプト" })).not.toBeInTheDocument();
-    const save = within(dialog).getByRole("button", { name: "プロンプトを保存" });
-    expect(save).toBeDisabled();
-    const autonomy = within(dialog).getByRole("textbox", { name: "実行役の自走方針のプロンプト" });
-    expect(autonomy).toHaveValue(defaults.autonomy);
-    await user.clear(autonomy);
-    await user.type(autonomy, "- 自作の方針");
-    await user.click(save);
-    expect(callsOf(client, "updateSettings")).toEqual([[{ autoPrompts: { autonomy: "- 自作の方針" } }]]);
-    await user.click(within(dialog).getByRole("button", { name: "既定に戻す" }));
-    expect(autonomy).toHaveValue(defaults.autonomy);
+    expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
+    const section = within(dialog).getByRole("region", { name: "パーソナライズ設定" });
+    expect(within(section).getByRole("heading", { name: "オートメーション" })).toBeInTheDocument();
+    expect(within(section).getByText("Belphのオートメーションの振る舞いをエージェントと対話しながら変更します。")).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "パーソナライズ設定" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: /^要対応/ })).toBeInTheDocument();
   });
-
 });
 
 describe("ボード", () => {
@@ -761,14 +742,161 @@ describe("ヘッダー・ステータスバー・初回", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("claude が見つかりません");
     expect(screen.getByText("収集役が動作中")).toBeInTheDocument();
   });
+});
 
-  it("初回はボードにアシスタントへ誘導する案内を出す", async () => {
-    await setup((s) => {
-      s.settings.onboardingDone = false;
-      s.chat = [];
-    });
-    expect(screen.getByText(/^初期設定: 右のアシスタントに/)).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "アシスタントとのチャット" })).toHaveClass("chat-onboarding");
+describe("初期設定とパーソナライズ設定の対話", () => {
+  /** 設定からパーソナライズ設定の対話に入り、最初の問いが出るまで待つ */
+  async function personalize(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: "設定" }));
+    await user.click(screen.getByRole("button", { name: "パーソナライズ設定" }));
+    await screen.findByText(/^何を変えたいですか？/, undefined, { timeout: 3000 });
+  }
+  const leave = () => screen.getByRole("button", { name: "ボードに戻る" });
+  const viewSwitch = () => screen.queryByRole("group", { name: "表示の切り替え" });
+  const board = () => screen.queryByRole("region", { name: /^要対応/ });
+  /** AI による PR のレビューを止めた図が届く（対話の中でアシスタントが変えた時と同じ） */
+  const stopPrReview = (client: MockClient) => {
+    const workflow = demoSnapshot().workflow;
+    client.emit("workflow-changed", { ...workflow, nodes: workflow.nodes.map((n) => (n.id === "pr_loop" ? { ...n, enabled: false } : n)) });
+  };
+
+  it("設定の「パーソナライズ設定」で変更の対話に入り、左上の「ボードに戻る」で戻る。何も変えていなければ、まとめを頼まない", async () => {
+    const { client, user } = await setup();
+    await personalize(user);
+    expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
+    expect(board()).not.toBeInTheDocument();
+    expect(viewSwitch()).not.toBeInTheDocument();
+    // 設定は、ふだんの画面からだけ開ける
+    expect(screen.getByRole("button", { name: "設定" })).toBeDisabled();
+
+    await user.click(leave());
+    expect(board()).toBeInTheDocument();
+    expect(viewSwitch()).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "ボードに戻る" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "設定" })).toBeEnabled();
+    expect(callsOf(client, "onboardingSay")).toEqual([]);
+  });
+
+  it("対話の間に設定が変わっていたら、戻る時にアシスタントへまとめを頼む。もう1度入って何も変えずに戻る時は頼まない", async () => {
+    const { client, user } = await setup();
+    await personalize(user);
+    stopPrReview(client);
+    await user.click(leave());
+    expect(board()).toBeInTheDocument();
+    expect(callsOf(client, "onboardingSay")).toEqual([["edit_end", null, null]]);
+
+    await personalize(user);
+    await user.click(leave());
+    expect(callsOf(client, "onboardingSay")).toEqual([["edit_end", null, null]]);
+  });
+
+  it("線を外しただけ・自走方針の行を消しただけの変更でも、戻る時にまとめを頼む", async () => {
+    const { client, user } = await setup((s) => (s.settings.autoPrompts.autonomy = "- 自分で確かめる\n- 本番は人に回す"));
+    await personalize(user);
+    const workflow = demoSnapshot().workflow;
+    act(() => client.emit("workflow-changed", { ...workflow, edges: workflow.edges.slice(1) }));
+    await user.click(leave());
+    expect(callsOf(client, "onboardingSay")).toEqual([["edit_end", null, null]]);
+
+    await personalize(user);
+    const settings = (await client.getSnapshot()).settings;
+    act(() => client.emit("settings-changed", { ...settings, autoPrompts: { autonomy: "- 自分で確かめる" } }));
+    await user.click(leave());
+    expect(callsOf(client, "onboardingSay")).toHaveLength(2);
+  });
+
+  it("対話の中の「もう無い」で終えた時も、変えた物があればまとめを頼む", async () => {
+    const { client, user } = await setup();
+    await personalize(user);
+    // 問いの文が出終わると、あなたの番になって入力欄が出る
+    await user.type(await screen.findByRole("textbox", { name: "アシスタントへのメッセージ" }, { timeout: 3000 }), "PR のレビューは自分でやるから止めて{Enter}");
+    // 応答が終わると、変えた所を見せてから、次の問いへ進める
+    await user.click(await screen.findByRole("button", { name: /^次へ/ }, { timeout: 10_000 }));
+    await user.click(await screen.findByRole("button", { name: /^もう無い/ }, { timeout: 3000 }));
+    await waitFor(() => expect(board()).toBeInTheDocument());
+    expect(callsOf(client, "onboardingSay")).toEqual([
+      ["edit", "何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。\n上の項目を押すと、自分の手で直すこともできます。", "PR のレビューは自分でやるから止めて"],
+      ["edit_end", null, null],
+    ]);
+  }, 20_000);
+
+  it("まとめを頼むのに失敗したら、ボードへ戻った上で理由をチャットに出す", async () => {
+    const { client, user } = await setup();
+    await personalize(user);
+    stopPrReview(client);
+    client.onboardingSay = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await user.click(leave());
+    expect(board()).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("送信に失敗しました: offline");
+  });
+
+  it("画面の入れ替えは、ブラウザが前後の絵を繋げる時は View Transitions の中で行う", async () => {
+    const start = vi.fn((swap: () => void) => swap());
+    (document as { startViewTransition?: unknown }).startViewTransition = start;
+    const { user } = await setup();
+    await personalize(user);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(board()).not.toBeInTheDocument();
+    await user.click(leave());
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(board()).toBeInTheDocument();
+  });
+
+  /** 初回の起動。ボードではなく初期設定の対話が出るまで待つ */
+  async function firstRun(chapter = 0) {
+    const s = demoFirstRun(demoSnapshot());
+    s.settings.onboardingChapter = chapter;
+    const client = createMockClient(s, "full");
+    render(<FullApp client={client} />);
+    await screen.findByRole("navigation", { name: "章" });
+    return { client, user: userEvent.setup() };
+  }
+
+  it("初回はボードの代わりに初期設定の対話を出す。アシスタントが途中で完了にしても、対話の画面のまま", async () => {
+    const { client } = await firstRun();
+    expect(screen.getByRole("img", { name: "Belph" })).toBeInTheDocument();
+    expect(board()).not.toBeInTheDocument();
+    expect(viewSwitch()).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "ボードに戻る" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "設定" })).toBeDisabled();
+    // ボードの見出し（承認待ちの件数など）は、対話の間は出さない
+    expect(document.querySelector(".topbar .headline")).not.toBeInTheDocument();
+
+    act(() => client.emit("settings-changed", { ...demoSnapshot().settings, onboardingDone: true }));
+    expect(screen.getByRole("img", { name: "Belph" })).toBeInTheDocument();
+    expect(board()).not.toBeInTheDocument();
+  });
+
+  it("初期設定を最後まで進めると、完了を保存してからボードへ替わり、右のチャットに完了の一言が残る", async () => {
+    // 発言を待たずに進める
+    (window as { matchMedia?: unknown }).matchMedia = () => ({ matches: true });
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      const { client, user } = await firstRun(4);
+      const press = (name: RegExp) => user.click(screen.getByRole("button", { name }));
+      await press(/^次へ/);
+      await press(/^次へ/);
+      await press(/^特にありません/);
+      await press(/^特にありません/);
+      expect(viewSwitch()).not.toBeInTheDocument();
+      await press(/^これでいい/);
+      // 最後の拍は、これから使う画面の切り替えを見せる。対話が終わるまでは押せない
+      await waitFor(() => expect(viewSwitch()).toBeInTheDocument());
+      expect(viewSwitch()).toHaveAttribute("inert");
+      expect(callsOf(client, "finishOnboarding")).toEqual([]);
+
+      await press(/^ボードを使い始める/);
+      await waitFor(() => expect(viewSwitch()).not.toHaveAttribute("inert"));
+      expect(callsOf(client, "finishOnboarding")).toEqual([[]]);
+      expect(board()).toBeInTheDocument();
+      expect(screen.queryByRole("navigation", { name: "章" })).not.toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "アシスタントとのチャット" })).getByText(/^初期設定が終わりました。/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "設定" })).toBeEnabled();
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
   });
 });
 

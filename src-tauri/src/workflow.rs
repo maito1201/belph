@@ -1010,6 +1010,245 @@ pub fn validate(mut wf: Workflow) -> Result<Workflow> {
     Ok(wf)
 }
 
+/// ノードの設定に、渡したキーだけを上書きする。その部品に無い設定は断る
+/// （validate は知らない設定を黙って落とすので、変えたつもりで変わらない、を起こさない）
+fn set_config(n: &mut Node, config: Map<String, Value>) -> Result<()> {
+    let fields = spec(n.kind).fields;
+    for (key, value) in config {
+        let Some(f) = fields.iter().find(|f| f.key == key) else {
+            bail!("{} に設定「{key}」はありません（設定: {}）", n.name(), fields.iter().map(|f| f.key).collect::<Vec<_>>().join(" / "));
+        };
+        // 複数選ぶ設定は、validate が選べない値を黙って落とす。空になった一覧は「絞らない」と読まれるので、ここで断る
+        if let FieldKind::Choices { options, .. } = &f.kind {
+            let picked = value.as_array().filter(|a| a.iter().all(|v| v.as_str().is_some_and(|s| options.iter().any(|(o, _)| *o == s))));
+            if picked.is_none() {
+                let options = options.iter().map(|(o, _)| *o).collect::<Vec<_>>().join(" / ");
+                bail!("{} の「{}」は、選べる値の配列にしてください（選べる値: {options}）", n.name(), f.label);
+            }
+        }
+        n.config.insert(key, value);
+    }
+    Ok(())
+}
+
+/// 図のノード1つだけを直した図を返す（アシスタントが使う）。有効・無効と、設定のうち渡したキーだけを変え、ほかのノードと線は触らない。
+/// 保存してよい図かは、保存の時に validate で確かめる
+pub fn edit_node(mut wf: Workflow, id: &str, enabled: Option<bool>, config: Option<Map<String, Value>>) -> Result<Workflow> {
+    let Some(n) = wf.nodes.iter_mut().find(|n| n.id == id) else {
+        bail!("ノード {id} は図にありません");
+    };
+    if let Some(v) = enabled {
+        n.enabled = v;
+    }
+    set_config(n, config.unwrap_or_default())?;
+    Ok(wf)
+}
+
+/// アシスタントが図を組み替える時の入力: 足すノード・足す線・消すノード・消す線
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GraphEdit {
+    #[serde(default)]
+    pub add_nodes: Vec<NewNode>,
+    #[serde(default)]
+    pub add_edges: Vec<Link>,
+    #[serde(default)]
+    pub remove_nodes: Vec<String>,
+    #[serde(default)]
+    pub remove_edges: Vec<Link>,
+}
+
+/// 足すノード。id と位置は Belph が決める
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewNode {
+    /// この入力の中だけで通じる仮の名前。足す線の端と、ほかの足すノードの parent に書ける
+    #[serde(default, rename = "ref")]
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    /// 入れるファンクションの id（最上位は空）
+    #[serde(default)]
+    pub parent: String,
+    pub config: Option<Map<String, Value>>,
+}
+
+/// 線。読む時の名前（toPort）でも書ける
+#[derive(Debug, Clone, Deserialize)]
+pub struct Link {
+    pub from: String,
+    pub port: String,
+    pub to: String,
+    #[serde(default = "in_port", alias = "toPort")]
+    pub to_port: String,
+}
+
+/// 組み替えた図と、足したノード（仮の名前, 振った id）、消したノードの id（中のノードを含む）
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphEdited {
+    pub workflow: Workflow,
+    pub added: Vec<(String, String)>,
+    pub removed: Vec<String>,
+}
+
+fn kind_id(kind: NodeKind) -> String {
+    serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+// 足すノードの置き場所。列と行の間隔は既定の図と同じ（どの階層も4列）。ノードの大きさは画面の図と同じ
+const SLOT_X: [f64; 4] = [16.0, 238.0, 460.0, 682.0];
+const SLOT_Y: f64 = 40.0;
+const SLOT_ROW: f64 = 180.0;
+const NODE_W: f64 = 208.0;
+const NODE_H: f64 = 96.0;
+const FN_PORTS_TOP: f64 = 84.0;
+const FN_PORT_ROW: f64 = 22.0;
+
+impl Workflow {
+    /// 画面に出るノードの高さ。ファンクションは、入口・出口の数だけ伸びる
+    fn height(&self, n: &Node) -> f64 {
+        if n.kind != NodeKind::Function {
+            return NODE_H;
+        }
+        let count = |kind| self.nodes.iter().filter(|c| c.parent == n.id && c.kind == kind).count();
+        let ports = count(NodeKind::FnInput).max(count(NodeKind::FnOutput));
+        NODE_H.max(FN_PORTS_TOP + FN_PORT_ROW * ports as f64 + 8.0)
+    }
+
+    /// 階層 parent の中で、どのノードにも重ならない最初の置き場所（左上から右へ、行が埋まったら下の行へ）
+    fn free_slot(&self, parent: &str) -> (f64, f64) {
+        let here: Vec<(&Node, f64)> = self.nodes.iter().filter(|n| n.parent == parent).map(|n| (n, self.height(n))).collect();
+        let free = |x: f64, y: f64| !here.iter().any(|(n, h)| (n.x - x).abs() < NODE_W && y < n.y + h && n.y < y + NODE_H);
+        let mut y = SLOT_Y;
+        loop {
+            if let Some(x) = SLOT_X.into_iter().find(|x| free(*x, y)) {
+                return (x, y);
+            }
+            y += SLOT_ROW;
+        }
+    }
+
+    /// ノードと、その中のノード（ファンクションなら）と、それらにつながる線を消す。消したノードの id を返す。
+    /// ファンクションの入口・出口を消したら、外でその入口・出口につないだ線も消す
+    fn remove_node(&mut self, id: &str) -> Vec<String> {
+        let port_of = self.node(id).filter(|n| matches!(n.kind, NodeKind::FnInput | NodeKind::FnOutput)).map(|n| n.parent.clone());
+        let mut dead = vec![id.to_string()];
+        let mut at = 0;
+        while at < dead.len() {
+            let inside: Vec<String> = self.nodes.iter().filter(|n| n.parent == dead[at] && !dead.contains(&n.id)).map(|n| n.id.clone()).collect();
+            dead.extend(inside);
+            at += 1;
+        }
+        self.nodes.retain(|n| !dead.contains(&n.id));
+        self.edges.retain(|e| {
+            let uses_port = port_of.as_deref().is_some_and(|f| (e.to == f && e.to_port == id) || (e.from == f && e.port == id));
+            !dead.contains(&e.from) && !dead.contains(&e.to) && !uses_port
+        });
+        dead
+    }
+}
+
+/// 図にノードと線を足し、消した図を返す（アシスタントが使う）。書かれなかったノードと線は触らない。
+/// 消す → 足す、の順に当てるので、消したノードの場所に足せる。
+/// 足すノードの id は Belph が振る（部品の種類_1, 種類_2…。画面で足した時と同じ形）。
+/// 働く部品の id は保存してある状態の鍵なので、この入力で消したノードの id は振り直さない（消したノードの状態を、足したノードが引き継がない）。
+/// 保存してよい図か（線の端があるか・出口と入口があるか・項目の種類が合うか・輪にならないか）は、保存の時に validate で確かめる
+pub fn edit_graph(mut wf: Workflow, edit: GraphEdit) -> Result<GraphEdited> {
+    if edit.add_nodes.is_empty() && edit.add_edges.is_empty() && edit.remove_nodes.is_empty() && edit.remove_edges.is_empty() {
+        bail!("足す物も消す物もありません（add_nodes / add_edges / remove_nodes / remove_edges のどれかを渡します）");
+    }
+    let mut taken: BTreeSet<String> = wf.nodes.iter().map(|n| n.id.clone()).collect();
+    for e in &edit.remove_edges {
+        let Some(at) = wf.edges.iter().position(|x| x.from == e.from && x.port == e.port && x.to == e.to && x.to_port == e.to_port) else {
+            bail!("消す線がありません: {} の出口「{}」 → {} の入口「{}」", e.from, e.port, e.to, e.to_port);
+        };
+        wf.edges.remove(at);
+    }
+    let mut removed: Vec<String> = Vec::new();
+    for id in &edit.remove_nodes {
+        if !taken.contains(id) {
+            bail!("ノード {id} は図にありません");
+        }
+        // 先に消したファンクションの中にあったノードは、もう消えている
+        if wf.node(id).is_some() {
+            removed.extend(wf.remove_node(id));
+        }
+    }
+    // 仮の名前 → 振った id。足すノードどうしが、並びの順に関わらず指し合えるよう、先に全部振る
+    let mut refs: BTreeMap<&str, String> = BTreeMap::new();
+    let mut added = Vec::new();
+    for new in &edit.add_nodes {
+        let kind: NodeKind = serde_json::from_value(Value::from(new.kind.as_str()))
+            .map_err(|_| anyhow::anyhow!("部品の種類 {} はありません（種類: {}）", new.kind, ALL_KINDS.iter().map(|k| kind_id(*k)).collect::<Vec<_>>().join(" / ")))?;
+        let id = (1..).map(|i| format!("{}_{i}", kind_id(kind))).find(|id| !taken.contains(id)).unwrap_or_default();
+        taken.insert(id.clone());
+        let name = new.name.trim();
+        if !name.is_empty() && refs.insert(name, id.clone()).is_some() {
+            bail!("ref「{name}」が2つあります");
+        }
+        added.push((kind, id));
+    }
+    // 線の端に書かれた名前が、仮の名前なのかノードの id なのかを、取り違えない
+    if let Some(name) = refs.keys().find(|name| taken.contains(**name)) {
+        bail!("ref「{name}」は、ノードの id と同じです。別の名前にしてください");
+    }
+    let resolve = |name: &str| refs.get(name).cloned().unwrap_or_else(|| name.to_string());
+    for (new, (kind, id)) in edit.add_nodes.iter().zip(&added) {
+        let parent = resolve(new.parent.trim());
+        let (x, y) = wf.free_slot(&parent);
+        let mut n = Node { id: id.clone(), kind: *kind, title: new.title.trim().to_string(), config: Map::new(), x, y, enabled: true, parent };
+        set_config(&mut n, new.config.clone().unwrap_or_default())?;
+        wf.nodes.push(n);
+    }
+    for e in &edit.add_edges {
+        let (from, to) = (resolve(&e.from), resolve(&e.to));
+        // ファンクションの出口・入口の名前は、中に置いた「出口」「入口」の id。この入力で足した物なら、仮の名前で書かれている
+        let is_fn = |id: &str| wf.node(id).is_some_and(|n| n.kind == NodeKind::Function);
+        let port = if is_fn(&from) { resolve(&e.port) } else { e.port.clone() };
+        let to_port = if is_fn(&to) { resolve(&e.to_port) } else { e.to_port.clone() };
+        wf.edges.push(Edge { from, port, to, to_port });
+    }
+    let added = edit.add_nodes.iter().zip(added).map(|(new, (_, id))| (new.name.trim().to_string(), id)).collect();
+    Ok(GraphEdited { workflow: wf, added, removed })
+}
+
+/// アシスタントに見せるノード1つ: id・名前・種類・入っているファンクション・有効か・設定値。
+/// 設定値は、保存していない項目も既定の値で埋める（どの設定があるかが分かるように）
+pub fn node_view(n: &Node) -> Value {
+    let config: Map<String, Value> = spec(n.kind)
+        .fields
+        .into_iter()
+        .map(|f| {
+            let v = match f.kind {
+                FieldKind::Number { .. } => json!(n.num(f.key)),
+                FieldKind::Bool { .. } => json!(n.flag(f.key)),
+                FieldKind::Select { .. } => json!(n.select(f.key)),
+                FieldKind::Choices { .. } => json!(n.choices(f.key)),
+                FieldKind::Text { .. } => json!(n.text(f.key)),
+                FieldKind::Rules => json!(n.rules()),
+            };
+            (f.key.to_string(), v)
+        })
+        .collect();
+    json!({ "id": n.id, "name": n.name(), "kind": n.kind, "parent": n.parent, "enabled": n.enabled, "config": config })
+}
+
+/// アシスタントに見せる図の見取り図: 全部のノードの id・名前・種類・入っているファンクション・有効か。
+/// 設定値と線は、階層ごとに読ませる（AI エージェントの指示文が長く、全部を一度に返すと大きすぎる）
+pub fn overview(wf: &Workflow) -> Vec<Value> {
+    wf.nodes.iter().map(|n| json!({ "id": n.id, "name": n.name(), "kind": n.kind, "parent": n.parent, "enabled": n.enabled })).collect()
+}
+
+/// アシスタントに見せる階層1つ: parent（ファンクションの id。最上位は空）のすぐ中にあるノード（設定値つき）と、その間の線
+pub fn level_view(wf: &Workflow, parent: &str) -> Result<Value> {
+    if !parent.is_empty() && wf.node(parent).is_none_or(|n| n.kind != NodeKind::Function) {
+        bail!("ファンクション {parent} は図にありません（parent には、種類が function のノードの id か、最上位を読む \"\" を渡します）");
+    }
+    let nodes: Vec<Value> = wf.nodes.iter().filter(|n| n.parent == parent).map(node_view).collect();
+    // 線の両端は同じ階層にある（validate が確かめている）
+    let edges: Vec<&Edge> = wf.edges.iter().filter(|e| wf.node(&e.from).is_some_and(|n| n.parent == parent)).collect();
+    Ok(json!({ "nodes": nodes, "edges": edges }))
+}
+
 /// 輪になっていないか確かめ、線の向きに並べたノードの id を返す
 fn topo_order(wf: &Workflow) -> Result<Vec<String>> {
     let mut indeg: BTreeMap<&str, usize> = wf.nodes.iter().map(|n| (n.id.as_str(), 0)).collect();
@@ -1806,6 +2045,242 @@ mod tests {
         node_mut(&mut wf, "blocked").enabled = false;
         assert_eq!(wf.next("every_5min", "out").count(), 1);
         assert_eq!(wf.next("push_cap", "no").map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), vec!["hand_off"]);
+    }
+
+    #[test]
+    fn editing_one_node_changes_only_what_was_given() {
+        let wf = default_workflow();
+        let edited = edit_node(wf.clone(), "pr_loop", Some(false), None).unwrap();
+        assert!(!edited.node("pr_loop").unwrap().enabled);
+        let rest = |wf: &Workflow| wf.nodes.iter().filter(|n| n.id != "pr_loop").cloned().collect::<Vec<_>>();
+        assert_eq!((rest(&edited), &edited.edges), (rest(&wf), &wf.edges), "ほかのノードと線は触らない");
+        assert_eq!(validate(edited.clone()).unwrap(), edited);
+
+        // 設定は渡したキーだけ上書きし、ほかのキーと有効・無効は残す
+        let before = wf.node("every_5min").unwrap().clone();
+        let edited = edit_node(wf.clone(), "every_5min", None, Some(cfg(json!({ "every": 10 })))).unwrap();
+        let after = edited.node("every_5min").unwrap();
+        assert_eq!((after.num("every"), after.select("unit"), after.enabled), (10.0, before.select("unit"), before.enabled));
+        assert_eq!(after.config.iter().filter(|(k, _)| *k != "every").collect::<Vec<_>>(), before.config.iter().filter(|(k, _)| *k != "every").collect::<Vec<_>>());
+
+        assert!(edit_node(wf.clone(), "nowhere", Some(false), None).unwrap_err().to_string().contains("ノード nowhere は図にありません"));
+        let err = edit_node(wf.clone(), "every_5min", None, Some(cfg(json!({ "interval": 10 })))).unwrap_err().to_string();
+        assert!(err.contains("設定「interval」はありません") && err.contains("every"), "{err}");
+        // 複数選ぶ設定に、綴りの違う値や配列でない値を渡しても、今の一覧を黙って減らさない
+        for tools in [json!(["get_task", "get_tasks"]), json!("get_task")] {
+            let err = edit_node(wf.clone(), "pusher", None, Some(cfg(json!({ "tools": tools })))).unwrap_err().to_string();
+            assert!(err.contains("選べる値の配列にしてください") && err.contains("get_task"), "{err}");
+        }
+        let picked = edit_node(wf.clone(), "pusher", None, Some(cfg(json!({ "tools": ["get_task"] })))).unwrap();
+        assert_eq!(validate(picked).unwrap().node("pusher").unwrap().choices("tools"), ["get_task"]);
+        // ほかの値が決まりに合うかは、保存の時の validate が確かめる
+        let bad = edit_node(wf, "every_5min", None, Some(cfg(json!({ "unit": "week" })))).unwrap();
+        assert!(validate(bad).unwrap_err().to_string().contains("選べる値ではありません"));
+    }
+
+    #[test]
+    fn the_assistant_reads_the_whole_graph_briefly_and_one_level_in_full() {
+        let mut wf = default_workflow();
+        node_mut(&mut wf, "pr_loop").enabled = false;
+        let list = overview(&wf);
+        assert_eq!(list.len(), wf.nodes.len());
+        let of = |id: &str| list.iter().find(|n| n["id"] == id).unwrap();
+        assert_eq!(of("pr_loop"), &json!({ "id": "pr_loop", "name": "PR レビューを回す", "kind": "function", "parent": "organize", "enabled": false }));
+        assert_eq!((&of("collect")["parent"], &of("collect")["enabled"]), (&json!(""), &json!(true)));
+        assert!(serde_json::to_string(&list).unwrap().len() < 12_000, "見取り図に、長い指示文を入れない");
+
+        // 階層を選ぶと、すぐ中のノード（設定値つき）と、その間の線
+        let top = level_view(&wf, "").unwrap();
+        let ids = |v: &Value| v["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&top), vec!["every_5min", "collect", "organize", "execute"]);
+        assert_eq!(top["nodes"][0]["config"], json!({ "every": 5.0, "unit": "min", "note": "" }));
+        assert_eq!(top["edges"].as_array().unwrap().len(), 5);
+        assert_eq!(top["edges"][0], json!({ "from": "every_5min", "port": "out", "to": "collect", "toPort": "c_tick" }));
+        let pushing = level_view(&wf, "pushing").unwrap();
+        assert_eq!(ids(&pushing), vec!["p_changes", "p_tasks", "dev_change", "is_dev", "dev_pusher", "pusher"]);
+        assert_eq!(pushing["nodes"][5]["config"]["system"], json!(crate::prompts::default_pusher()), "指示文は全文（書き換える時に要る）");
+        assert_eq!(pushing["edges"].as_array().unwrap().len(), 6);
+        for bad in ["nowhere", "pusher"] {
+            assert!(level_view(&wf, bad).unwrap_err().to_string().contains(&format!("ファンクション {bad} は図にありません")));
+        }
+        // 保存していない設定も、既定の値で見える
+        let mut tick = part("tick", NodeKind::Schedule, "");
+        assert_eq!(node_view(&tick)["config"], json!({ "every": 5.0, "unit": "min", "note": "" }));
+        tick.config.insert("every".into(), json!(15));
+        assert_eq!(node_view(&tick)["config"]["every"], json!(15.0));
+    }
+
+    fn new_node(name: &str, kind: &str, parent: &str, config: Value) -> NewNode {
+        NewNode { name: name.into(), kind: kind.into(), title: String::new(), parent: parent.into(), config: Some(cfg(config)) }
+    }
+
+    fn link(from: &str, port: &str, to: &str, to_port: &str) -> Link {
+        Link { from: from.into(), port: port.into(), to: to.into(), to_port: to_port.into() }
+    }
+
+    fn overlaps(wf: &Workflow, a: &Node, b: &Node) -> bool {
+        a.parent == b.parent && (a.x - b.x).abs() < NODE_W && a.y < b.y + wf.height(b) && b.y < a.y + wf.height(a)
+    }
+
+    #[test]
+    fn the_graph_edit_adds_nodes_and_edges_and_leaves_the_rest() {
+        // 止まった仕事: 動きが3日ないチケットを見つけて人に回す流れを、今ある「人に回す」の前に足す
+        let wf = default_workflow();
+        let edit = GraphEdit {
+            add_nodes: vec![
+                new_node("tick", "schedule", "stopped", json!({ "every": 60 })),
+                new_node("find", "find_tasks", "stopped", json!({ "statuses": ["blocked"] })),
+                NewNode { title: "3日動いていない？".into(), ..new_node("old", "filter", "stopped", json!({ "rules": [rule("idle_min", "gt", json!(4320))] })) },
+            ],
+            add_edges: vec![link("tick", "out", "find", "in"), link("find", "out", "old", "in"), link("old", "yes", "hand_off", "in")],
+            ..Default::default()
+        };
+        let done = edit_graph(wf.clone(), edit).unwrap();
+        assert_eq!(done.added, vec![("tick".to_string(), "schedule_1".to_string()), ("find".into(), "find_tasks_1".into()), ("old".into(), "filter_1".into())]);
+        assert!(done.removed.is_empty());
+        let after = validate(done.workflow.clone()).unwrap();
+        assert_eq!(after, done.workflow, "そのまま保存できる図");
+        assert_eq!((&after.nodes[..wf.nodes.len()], &after.edges[..wf.edges.len()]), (&wf.nodes[..], &wf.edges[..]), "今あるノードと線は変わらない");
+        let old = after.node("filter_1").unwrap();
+        assert_eq!((old.title.as_str(), old.parent.as_str(), old.enabled, old.rules().len()), ("3日動いていない？", "stopped", true, 1));
+        assert_eq!(after.node("schedule_1").unwrap().num("every"), 60.0);
+        assert_eq!(after.edges[wf.edges.len()..], [edge("schedule_1", "out", "find_tasks_1", "in"), edge("find_tasks_1", "out", "filter_1", "in"), edge("filter_1", "yes", "hand_off", "in")]);
+        assert_eq!(after.flatten().unwrap().next("filter_1", "yes").map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), vec!["hand_off"]);
+
+        // 同じ種類をもう1つ足すと、次の番号になる
+        let again = edit_graph(after, GraphEdit { add_nodes: vec![new_node("", "filter", "stopped", json!({}))], ..Default::default() }).unwrap();
+        assert_eq!(again.added, vec![(String::new(), "filter_2".to_string())]);
+    }
+
+    #[test]
+    fn added_nodes_sit_on_the_grid_without_covering_anything() {
+        // 4列×3行が埋まっている階層・高さの違うノードが不揃いに並ぶ階層・最上位・空のファンクション
+        let mut wf = default_workflow();
+        for parent in ["organize", "collect", "review_result", "", "idle"] {
+            let add = (0..6).map(|_| new_node("", "filter", parent, json!({}))).collect();
+            wf = edit_graph(wf, GraphEdit { add_nodes: add, ..Default::default() }).unwrap().workflow;
+        }
+        let done = edit_graph(wf, GraphEdit { add_nodes: vec![new_node("f", "function", "", json!({})), new_node("", "fn_input", "f", json!({})), new_node("", "agent", "f", json!({}))], ..Default::default() }).unwrap();
+        let wf = validate(done.workflow).unwrap();
+        for (i, a) in wf.nodes.iter().enumerate() {
+            for b in &wf.nodes[i + 1..] {
+                assert!(!overlaps(&wf, a, b), "{} と {} が重なっている", a.id, b.id);
+            }
+        }
+        let default_ids: BTreeSet<String> = default_workflow().nodes.into_iter().map(|n| n.id).collect();
+        for n in wf.nodes.iter().filter(|n| !default_ids.contains(&n.id)) {
+            assert!(SLOT_X.contains(&n.x) && (n.y - SLOT_Y) % SLOT_ROW == 0.0, "{}: 列と行の間隔に合う位置 ({}, {})", n.id, n.x, n.y);
+        }
+        // 埋まった階層では下の行へ。空のファンクションの中は左上から右へ
+        let at = |id: &str| wf.node(id).map(|n| (n.x, n.y)).unwrap();
+        assert_eq!(at("filter_1"), (SLOT_X[0], SLOT_Y + SLOT_ROW * 3.0), "整理は3行とも埋まっている");
+        assert_eq!((at("fn_input_1"), at("agent_1")), ((SLOT_X[0], SLOT_Y), (SLOT_X[1], SLOT_Y)));
+    }
+
+    #[test]
+    fn a_new_function_is_wired_through_the_ports_added_with_it() {
+        // 最上位: 収集の「変化が無かった」→ [新しいファンクション: 入口 → 数える → AI エージェント]
+        let edit = GraphEdit {
+            add_nodes: vec![
+                NewNode { title: "静かな時のまとめ".into(), ..new_node("digest", "function", "", json!({})) },
+                new_node("d_in", "fn_input", "digest", json!({})),
+                new_node("count", "counter", "digest", json!({ "times": 3 })),
+                new_node("writer", "agent", "digest", json!({ "prompt": "今日進んだ注文の作業をまとめてください。" })),
+            ],
+            add_edges: vec![link("collect", "c_none", "digest", "d_in"), link("d_in", "out", "count", "in"), link("count", "reached", "writer", "in")],
+            ..Default::default()
+        };
+        let done = edit_graph(default_workflow(), edit).unwrap();
+        let wf = validate(done.workflow).unwrap();
+        assert_eq!(done.added.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), vec!["function_1", "fn_input_1", "counter_1", "agent_1"]);
+        assert_eq!(wf.node("counter_1").unwrap().parent, "function_1");
+        assert!(wf.edges.contains(&edge("collect", "c_none", "function_1", "fn_input_1")), "入口の名前は、中に足した「入口」の id");
+        let flat = wf.flatten().unwrap();
+        assert!(flat.next("github", "none").any(|(n, p)| n.id == "counter_1" && p == "in"));
+        assert_eq!(flat.next("counter_1", "reached").map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), vec!["agent_1"]);
+    }
+
+    #[test]
+    fn the_graph_edit_removes_nodes_with_what_hangs_on_them() {
+        let wf = default_workflow();
+        // 線だけ消す
+        let done = edit_graph(wf.clone(), GraphEdit { remove_edges: vec![link("requested", "out", "collector", "in")], ..Default::default() }).unwrap();
+        assert_eq!((done.workflow.edges.len(), &done.workflow.nodes), (wf.edges.len() - 1, &wf.nodes));
+        assert!(!done.workflow.edges.contains(&edge("requested", "out", "collector", "in")));
+        // ファンクションを消すと、中のノード（入れ子も）と、つながる線も消える
+        let done = edit_graph(wf.clone(), GraphEdit { remove_nodes: vec!["pr_loop".into(), "review".into()], ..Default::default() }).unwrap();
+        let after = validate(done.workflow).unwrap();
+        for id in ["pr_loop", "pr_in", "pr_changes", "review", "review_result", "fix", "fix_result", "recheck"] {
+            assert!(done.removed.iter().any(|r| r == id) && after.node(id).is_none(), "{id}");
+        }
+        assert!(after.edges.iter().all(|e| e.from != "pr_loop" && e.to != "pr_loop"));
+        assert!(after.node("route_changes").is_some() && after.edges.contains(&edge("o_changes", "out", "route_changes", "rc_in")));
+        // ファンクションの出口を消すと、外でその出口につないだ線も消える
+        let done = edit_graph(wf.clone(), GraphEdit { remove_nodes: vec!["c_none".into()], ..Default::default() }).unwrap();
+        let after = validate(done.workflow).unwrap();
+        assert_eq!(done.removed, vec!["c_none"]);
+        assert!(!after.edges.iter().any(|e| e.port == "c_none" || e.to == "c_none"));
+        // 置き換え: 消して、同じ種類を足す。消したノードの id は振り直さない
+        let edit = GraphEdit {
+            remove_nodes: vec!["quiet".into()],
+            add_nodes: vec![new_node("c", "counter", "idle", json!({ "times": 6 }))],
+            add_edges: vec![link("i_none", "out", "c", "in"), link("i_reset", "out", "c", "reset"), link("c", "reached", "rethink", "in")],
+            ..Default::default()
+        };
+        let done = edit_graph(wf.clone(), edit).unwrap();
+        let after = validate(done.workflow).unwrap();
+        assert_eq!((done.added[0].1.as_str(), done.removed), ("counter_1", vec!["quiet".to_string()]));
+        let (was, now) = (wf.node("quiet").unwrap(), after.node("counter_1").unwrap());
+        assert_eq!((now.x, now.y), (SLOT_X[1], SLOT_Y), "空いた所に置く");
+        assert!(was.x == now.x && (was.y - now.y).abs() < NODE_H, "消したノードのあった所");
+    }
+
+    #[test]
+    fn a_graph_edit_that_cannot_be_saved_is_refused() {
+        let refused = |edit: GraphEdit| match edit_graph(default_workflow(), edit) {
+            Ok(done) => validate(done.workflow).unwrap_err().to_string(),
+            Err(e) => e.to_string(),
+        };
+        let add = |kind: &str, edges: Vec<Link>| GraphEdit { add_nodes: vec![new_node("a", kind, "stopped", json!({}))], add_edges: edges, ..Default::default() };
+        let err = refused(add("mailer", vec![]));
+        assert!(err.contains("部品の種類 mailer はありません") && err.contains("schedule / event / find_tasks"), "{err}");
+        assert!(refused(add("filter", vec![link("push_cap", "maybe", "a", "in")])).contains("出口「maybe」はありません"));
+        assert!(refused(add("filter", vec![link("push_cap", "no", "a", "side")])).contains("入口「side」はありません"));
+        assert!(refused(add("filter", vec![link("nowhere", "out", "a", "in")])).contains("線の端のノードがありません"));
+        assert!(refused(add("filter", vec![link("github", "out", "a", "in")])).contains("別のファンクションの中にある"));
+        assert!(refused(add("schedule", vec![link("push_cap", "no", "a", "in")])).contains("きっかけなので"));
+        assert!(refused(add("filter", vec![link("push_cap", "no", "a", "in"), link("a", "yes", "pushable", "in")])).contains("輪になっています"));
+        assert!(refused(GraphEdit { add_nodes: vec![new_node("", "filter", "nowhere", json!({}))], ..Default::default() }).contains("ファンクションがありません"));
+        assert!(refused(GraphEdit { add_nodes: vec![new_node("", "fn_input", "", json!({}))], ..Default::default() }).contains("ファンクションの中にだけ置けます"));
+        assert!(refused(GraphEdit { add_nodes: vec![new_node("", "schedule", "", json!({ "interval": 5 }))], ..Default::default() }).contains("設定「interval」はありません"));
+        assert!(refused(GraphEdit { add_nodes: vec![new_node("", "schedule", "", json!({ "unit": "week" }))], ..Default::default() }).contains("選べる値ではありません"));
+        // 複数選ぶ設定は、選べない値が混ざった一覧も、配列でない値も断る（空の一覧で保存すると、絞らずに全部を流す）
+        let finds = |statuses: Value| GraphEdit { add_nodes: vec![new_node("", "find_tasks", "", json!({ "statuses": statuses }))], ..Default::default() };
+        let err = refused(finds(json!(["blocked", "done"])));
+        assert!(err.contains("「状態」は、選べる値の配列にしてください") && err.contains("todo / running / needs_you / blocked"), "{err}");
+        assert!(refused(finds(json!("blocked"))).contains("選べる値の配列にしてください"));
+        assert!(refused(GraphEdit { remove_nodes: vec!["nowhere".into()], ..Default::default() }).contains("ノード nowhere は図にありません"));
+        assert!(refused(GraphEdit { remove_edges: vec![link("requested", "out", "github", "in")], ..Default::default() }).contains("消す線がありません"));
+        assert!(refused(GraphEdit::default()).contains("足す物も消す物もありません"));
+        // 仮の名前は、ノードの id と取り違えない物だけ
+        let named = |names: [&str; 2]| GraphEdit { add_nodes: names.iter().map(|n| new_node(n, "filter", "", json!({}))).collect(), ..Default::default() };
+        assert!(refused(named(["a", "a"])).contains("ref「a」が2つあります"));
+        assert!(refused(named(["pusher", "b"])).contains("ref「pusher」は、ノードの id と同じです"));
+        assert!(refused(named(["filter_2", "b"])).contains("ref「filter_2」は、ノードの id と同じです"));
+    }
+
+    #[test]
+    fn the_graph_edit_reads_the_arguments_the_assistant_writes() {
+        // 読む時の名前（toPort）でも、道具の引数の名前（to_port）でも書ける。入口を省くと in
+        let edit: GraphEdit = serde_json::from_value(json!({
+            "add_nodes": [{ "ref": "a", "kind": "filter", "parent": "stopped" }],
+            "add_edges": [{ "from": "push_cap", "port": "no", "to": "a" }],
+            "remove_edges": [{ "from": "i_reset", "port": "out", "to": "quiet", "toPort": "reset" }, { "from": "i_none", "port": "out", "to": "quiet", "to_port": "in" }],
+        }))
+        .unwrap();
+        let done = edit_graph(default_workflow(), edit).unwrap();
+        assert!(done.workflow.edges.contains(&edge("push_cap", "no", "filter_1", "in")));
+        assert!(!done.workflow.edges.iter().any(|e| e.to == "quiet"));
     }
 
     /// 画面のモック（src/api/workflowFixture.json）は、ここの決まりと既定の図の書き出し。

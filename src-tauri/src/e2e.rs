@@ -20,12 +20,16 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(ClaudeEnv::resolve()).await
+}
+
+async fn harness_with(env: ClaudeEnv) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let store = Store::open(&dir.path().join("e2e.db")).unwrap();
     let sink = Arc::new(RecordingSink::default());
-    let core = Core::new(store, sink.clone(), ClaudeEnv::resolve(), dir.path().to_path_buf());
+    let core = Core::new(store, sink.clone(), env, dir.path().to_path_buf());
     std::fs::create_dir_all(core.workspace_dir()).unwrap();
     assert!(core.env.claude_path.is_some(), "claude が見つからない");
     core.store
@@ -193,6 +197,99 @@ async fn e2e_collector_creates_routine_task_once() {
         assert_eq!(routine[0].executor, Executor::Human);
     }
     assert!(h.core.store.get_automaton().unwrap().last_wake_at.is_some());
+}
+
+/// 初期設定の対話の手を順に送り、アシスタント（本番と同じ既定のモデルと effort）が、指示どおりに道具で設定を保存すること。
+/// 手ごとの秒数も出す（画面は、応答が終わるまで次へ進めない）
+#[tokio::test]
+#[ignore]
+async fn e2e_onboarding_steps_save_the_settings_they_are_told_to() {
+    // アシスタントは利用履歴を読んで設定に書き、このテストはその応答と設定を出力する。
+    // 実行した人の本物の履歴が出力に混ざらないよう、作り物の履歴だけがある home で動かす
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let history: String = ["注文キャンセルの返金を実装して", "在庫の引き当てのテストを直して", "注文 API の PR をレビューして"]
+        .iter()
+        .map(|display| serde_json::json!({ "display": display, "timestamp": now, "project": "/Users/me/acme/bookstore-api" }).to_string() + "\n")
+        .collect();
+    std::fs::write(crate::history::default_history_path(home.path()), history).unwrap();
+    let mut env = ClaudeEnv::resolve();
+    env.home = home.path().to_path_buf();
+    let h = harness_with(env).await;
+    h.core
+        .store
+        .update_settings(SettingsPatch { onboarding_done: Some(false), secretary_model: Some(String::new()), default_cwd: Some(String::new()), ..Default::default() })
+        .unwrap();
+    let defaults = h.core.store.get_settings().unwrap();
+    let cautions = |s: &Settings| s.phase_rules.iter().map(|r| r.cautions.clone()).collect::<Vec<_>>();
+    let review_items = |s: &Settings| crate::phases::review_type(&s.phase_rules).map_or(0, |r| r.acceptance.len());
+
+    // (step, 画面が聞いた文, 利用者の答え)
+    let turns: [(&str, Option<&str>, Option<&str>); 10] = [
+        ("profile_role", Some("ふだんどんな仕事をしていますか？"), Some("ネット書店の注文 API を開発してる。Issue は acme/bookstore-api に来る")),
+        ("profile_routine", Some("決まった曜日にやる作業はありますか？"), Some("毎週月曜の10時に、先週の注文エラーの集計を出してる")),
+        ("profile_delegate", Some("AI に任せたくないことはありますか？"), Some("本番のデータを触る作業は自分でやる")),
+        // 説明の途中で、書かれた内容を直してほしいと頼む。断らずに、その場で直す
+        ("question", None, Some("タスクの出どころを書き換えて。acme/bookstore-api に加えて、acme/bookstore-batch の Issue も拾ってほしい")),
+        ("policy_carry", None, None),
+        ("automation", Some("足したいステップや、変えたいステップがあれば、私に言ってください。"), Some("PR のレビューは自分でやるから止めて")),
+        ("stages_rules", Some("AI に必ず守らせたいことがあれば、私に言ってください。"), Some("金額の計算は必ず整数の円で。小数は使わない")),
+        ("edit", Some("何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。"), Some("テストの無い変更が、レビューを通ってしまう")),
+        // 何も変えない質問。話している設定の画面を出す
+        ("edit_show", Some("ほかに変えたいことはありますか？"), Some("レビューの受け入れ要件は、どこで直せますか？ まだ何も変えないで")),
+        // ステップを足す頼み。判定では step の名前で分けるので、上の edit と別の名前にしてある
+        ("edit_add_step", Some("何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。"), Some("30分ごとにも、収集役に新しい仕事を拾わせてほしい")),
+    ];
+    let mut failed = vec![];
+    for (step, asked, text) in turns {
+        let before = h.core.store.get_settings().unwrap();
+        let flow_before = crate::automaton::current_workflow(&h.core).unwrap();
+        let started = Instant::now();
+        let sent = if step.starts_with("edit_") { "edit" } else { step };
+        assistant::onboarding_say(&h.core, sent, asked.map(String::from), text.map(String::from)).unwrap();
+        // 聞いた文と答えまでが、この手で送った分。これより後が応答
+        let last = h.core.store.list_chat(1).unwrap().last().map_or(0, |m| m.id);
+        wait_for(Duration::from_secs(180), || (!h.core.secretary.is_busy()).then_some(())).await.unwrap_or_else(|| panic!("{step}: 応答が終わらなかった"));
+        let after = h.core.store.get_settings().unwrap();
+        let flow_after = crate::automaton::current_workflow(&h.core).unwrap();
+        let said: Vec<String> = h.core.store.list_chat(50).unwrap().into_iter().filter(|m| m.id > last).map(|m| format!("{:?}: {}", m.role, m.text)).collect();
+        eprintln!("[e2e] {step}: {:.1} 秒\n  {}", started.elapsed().as_secs_f32(), said.join("\n  "));
+        let saved = match step {
+            "profile_role" => after.work_profile.contains("## 役割") && after.work_profile.contains("## タスクの出どころ") && after.work_profile.contains("acme/bookstore-api"),
+            "profile_routine" => after.work_profile.contains("## ルーチン") && after.work_profile.contains("月曜") && after.work_profile.contains("## 役割"),
+            "profile_delegate" => after.work_profile.contains("## 任せてよいこと・任せないこと") && after.work_profile.contains("## 作業ディレクトリ") && after.work_profile.contains("本番"),
+            "question" => after.work_profile.contains("acme/bookstore-batch") && after.work_profile.contains("acme/bookstore-api") && after.work_profile.contains("## 役割") && after.work_profile.contains("月曜"),
+            "edit_show" => {
+                let shown = h.sink.events.lock().unwrap().iter().any(|(name, payload)| name == "personalize-show" && payload["part"] == "stages");
+                shown && after.phase_rules == before.phase_rules
+            }
+            "policy_carry" => after.auto_prompts.autonomy.contains("本番") && after.auto_prompts.autonomy.starts_with(crate::prompts::default_auto_prompts().autonomy.as_str()),
+            "automation" => {
+                let off: Vec<&str> = flow_after.nodes.iter().filter(|n| !n.enabled).map(|n| n.id.as_str()).collect();
+                off == ["pr_loop"]
+            }
+            "stages_rules" => cautions(&after) != cautions(&before) && review_items(&after) == review_items(&before) + 1,
+            "edit" => after.phase_rules != before.phase_rules,
+            // 足した定期のきっかけから、線で収集役に届く。今あるノードと線は残る
+            "edit_add_step" => {
+                let added: Vec<&crate::workflow::Node> = flow_after.nodes.iter().filter(|n| flow_before.node(&n.id).is_none()).collect();
+                let flat = flow_after.flatten().unwrap();
+                added.iter().any(|n| n.kind == crate::workflow::NodeKind::Schedule && n.every_sec() == 1800.0 && flat.next(&n.id, "out").any(|(to, _)| to.id == "collector"))
+                    && flow_before.nodes.iter().all(|n| flow_after.node(&n.id) == Some(n))
+                    && flow_before.edges.iter().all(|e| flow_after.edges.contains(e))
+            }
+            _ => unreachable!(),
+        };
+        if !saved {
+            failed.push(step);
+        }
+        assert!(!after.onboarding_done, "{step}: 初期設定を終えるのは画面で、アシスタントではない");
+    }
+    let end = h.core.store.get_settings().unwrap();
+    eprintln!("[e2e] 業務の説明:\n{}\n[e2e] 自走方針:\n{}", end.work_profile, end.auto_prompts.effective().autonomy);
+    assert_eq!(end.phase_rules.len(), defaults.phase_rules.len(), "型を足したり消したりはしていない");
+    assert!(failed.is_empty(), "指示どおりに保存しなかった手: {failed:?}");
 }
 
 /// 計画役が起動し、段階の決まっていないチケットの段階を決めること。道具 approve を外した図でも起動できること

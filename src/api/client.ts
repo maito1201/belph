@@ -7,6 +7,7 @@ import type {
   ClaudeSession,
   EngineState,
   Mode,
+  OnboardingStep,
   ChecksView,
   Settings,
   SettingsPatch,
@@ -14,8 +15,7 @@ import type {
   Task,
   TaskEvent,
   Toast,
-  Workflow,
-} from "./types";
+  Workflow, PersonalizeShow } from "./types";
 
 export interface BackendEvents {
   "tasks-changed": Task[];
@@ -28,6 +28,8 @@ export interface BackendEvents {
   "engine-changed": EngineState;
   toast: Toast;
   "workflow-changed": Workflow;
+  /** アシスタントが、パーソナライズ設定の対話で見せたい画面 */
+  "personalize-show": PersonalizeShow;
 }
 
 export type EventName = keyof BackendEvents;
@@ -52,6 +54,13 @@ export interface BelphClient {
   /** タスクのセッションを Claude Desktop で開く */
   openInDesktop(taskId: number): Promise<Task>;
   updateSettings(patch: SettingsPatch): Promise<Settings>;
+  /** 対話の1手を送る。asked（画面が聞いた固定の文）を assistant、text を user としてチャットに保存し、
+   *  場面の指示を付けた内部メッセージをアシスタントへ送る。アシスタントが応答中なら、順番待ちになる。
+   *  戻り値は、この手の番号。どこからがこの手への応答で、いつ終わったかは、engine.onboardingTurn で届く */
+  onboardingSay(step: OnboardingStep, asked: string | null, text: string | null): Promise<number>;
+  /** 初期設定を終える。onboarding_done=true を保存 → settings-changed → 完了の一言をチャットに保存 →
+   *  work_profile が空でなければ収集を頼む */
+  finishOnboarding(): Promise<Settings>;
   /** オートメーションの図を保存する（確かめて断られたら理由のエラー） */
   saveWorkflow(workflow: Workflow): Promise<Workflow>;
   /** 既定の図に戻す */

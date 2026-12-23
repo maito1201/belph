@@ -371,9 +371,12 @@ pub struct ClaudeSession {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
-    /// 初回インタビューが終わったか
+    /// 初期設定の対話が終わったか
     pub onboarding_done: bool,
-    /// インタビューで把握した業務の全体像（markdown）。タスク収集の指示書になる
+    /// 初期設定の対話で、どの章まで進んだか（0〜4）。途中でやめた時に、その章の頭から再開する
+    #[serde(default)]
+    pub onboarding_chapter: u8,
+    /// 初期設定の対話で把握した業務の全体像（markdown）。タスク収集の指示書になる
     pub work_profile: String,
     /// 作業ディレクトリが決まらないタスクの既定
     pub default_cwd: Option<String>,
@@ -569,6 +572,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             onboarding_done: false,
+            onboarding_chapter: 0,
             work_profile: String::new(),
             default_cwd: None,
             autopilot: true,
@@ -590,6 +594,7 @@ impl Default for Settings {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
     pub onboarding_done: Option<bool>,
+    pub onboarding_chapter: Option<u8>,
     pub work_profile: Option<String>,
     pub default_cwd: Option<String>,
     pub autopilot: Option<bool>,
@@ -623,12 +628,28 @@ pub struct PrGate {
     pub fix_seen: bool,
 }
 
+/// 設定の対話の1手（onboarding_say）の進み。秘書は順番待ちの手やチケットの知らせにも応答するので、
+/// 画面は「応答中かどうか」ではなく、これで自分の送った手の応答を見分ける
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingTurn {
+    /// onboarding_say が返した手の番号
+    pub id: i64,
+    /// この手を秘書に渡した時の、最後のチャット id。これより後の発言が、この手への応答
+    pub since: i64,
+    /// 応答が終わった（秘書に渡せずに捨てた時も true）
+    pub done: bool,
+}
+
 /// 秘書・収集の実行状態（ミニ表示の吹き出しに使う）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineState {
     /// 秘書が応答を生成中
     pub secretary_busy: bool,
+    /// 設定の対話の手のうち、最後に秘書に渡した（または渡せずに捨てた）物
+    #[serde(default)]
+    pub onboarding_turn: Option<OnboardingTurn>,
     /// 動いている AI エージェント（オートメーションのノードの id → 名前）
     pub agents: std::collections::BTreeMap<String, String>,
     /// Claude の5時間枠の使用率 0.0-1.0（不明なら None）

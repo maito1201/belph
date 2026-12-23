@@ -174,6 +174,106 @@ pub fn validate_types(rules: Vec<PhaseRule>) -> Result<Vec<PhaseRule>> {
     }
 }
 
+/// アシスタントが段階の型を1つだけ直す時の入力。書かなかった欄と項目は触らない
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TypeEdit {
+    /// 直す型の id。省くと新しい型を足す（label が要る）
+    pub phase: Option<String>,
+    pub label: Option<String>,
+    pub workflow: Option<String>,
+    pub cautions: Option<String>,
+    #[serde(default)]
+    pub add_acceptance: Vec<CustomItem>,
+    #[serde(default)]
+    pub update_acceptance: Vec<ItemEdit>,
+    #[serde(default)]
+    pub remove_acceptance: Vec<String>,
+    /// 型そのものを消す
+    #[serde(default)]
+    pub remove: bool,
+}
+
+/// 受け入れ要件の1項目の書き換え。書かなかった欄は触らない
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ItemEdit {
+    pub id: String,
+    pub title: Option<String>,
+    pub how: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// 段階の型（types）のうち1つだけを直した全体と、直した型の id（消した時は None）を返す。ほかの型は触らない。
+/// 新しい型と項目の id は Belph が振る（AI が書いた文字列を id にしない: 段階の id は確保したら解放しないので、際限なく増やさない）。
+/// 型の id は stage_1, stage_2…、項目の id はその型の中で item_1, item_2…（画面で足した時と同じ形）
+pub fn edit_type(types: &[PhaseRule], edit: TypeEdit) -> Result<(Vec<PhaseRule>, Option<DevPhase>)> {
+    let mut rules = types.to_vec();
+    let at = match edit.phase.as_deref().map(str::trim) {
+        Some(id) => match rules.iter().position(|r| r.phase.as_str() == id) {
+            Some(at) => at,
+            None => bail!("段階の型 {id} はありません（型: {}）。新しい型を足す時は phase を省いて label を書いてください", rules.iter().map(|r| r.phase.as_str()).collect::<Vec<_>>().join(" / ")),
+        },
+        None => {
+            if edit.remove {
+                bail!("消す型の id を phase に書いてください");
+            }
+            if edit.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+                bail!("新しい型には label（名前）が要ります。今ある型を直す時は phase に型の id を書いてください");
+            }
+            let phase = (1..)
+                .map(|n| format!("stage_{n}"))
+                .find(|id| rules.iter().all(|r| r.phase.as_str() != id))
+                .and_then(|id| DevPhase::parse(&id))
+                .expect("stage_<n> は段階の id に使える");
+            rules.push(PhaseRule { phase, label: String::new(), verifier: Verifier::Worker, workflow: String::new(), cautions: String::new(), acceptance: vec![] });
+            rules.len() - 1
+        }
+    };
+    if edit.remove {
+        rules.remove(at);
+        return Ok((validate_types(rules)?, None));
+    }
+    let rule = &mut rules[at];
+    if let Some(v) = edit.label {
+        rule.label = v;
+    }
+    if let Some(v) = edit.workflow {
+        rule.workflow = v;
+    }
+    if let Some(v) = edit.cautions {
+        rule.cautions = v;
+    }
+    let known = |items: &[ChecklistItem]| items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>().join(" / ");
+    for u in edit.update_acceptance {
+        let Some(item) = rule.acceptance.iter_mut().find(|i| i.id == u.id.trim()) else {
+            bail!("{}の受け入れ要件に {} はありません（項目: {}）", rule.label, u.id, known(&rule.acceptance));
+        };
+        if let Some(v) = u.title {
+            item.title = v;
+        }
+        if let Some(v) = u.how {
+            item.how = v;
+        }
+        if let Some(v) = u.enabled {
+            item.enabled = v;
+        }
+    }
+    // 同じ呼び出しで消した項目の id は、足す項目に使い回さない（結果は項目の id に付いて残るので、消した項目の結果が新しい項目のものに見えないように）
+    let mut used: Vec<String> = rule.acceptance.iter().map(|i| i.id.clone()).collect();
+    for id in edit.remove_acceptance {
+        let Some(i) = rule.acceptance.iter().position(|i| i.id == id.trim()) else {
+            bail!("{}の受け入れ要件に {id} はありません（項目: {}）", rule.label, known(&rule.acceptance));
+        };
+        rule.acceptance.remove(i);
+    }
+    for a in edit.add_acceptance {
+        let id = (1..).map(|n| format!("item_{n}")).find(|id| !used.contains(id)).expect("空いている番号は必ずある");
+        used.push(id.clone());
+        rule.acceptance.push(ChecklistItem { id, title: a.title, how: a.how, repos: vec![], enabled: true });
+    }
+    let phase = rule.phase;
+    Ok((validate_types(rules)?, Some(phase)))
+}
+
 /// チケットの段階の並びを確かめる。空は「段階を踏まない仕事」。
 /// 別の確認役が確かめる段階は1つまでで（位置は自由）、有効な項目が1つ以上要る。これは PR レビューの仕組み（gate.rs: PR ごとに
 /// レビューのチケット1件・マージ可否を項目から決める）をそのまま使うために Belph が置いた制約
@@ -759,6 +859,75 @@ mod tests {
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "git@github.com:acme/mobile-app.git"]);
         assert_eq!(repo_of(dir.path()), Some(("acme/mobile-app".into(), "mobile-app".into())));
+    }
+
+    fn edit(v: serde_json::Value) -> TypeEdit {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn editing_one_type_leaves_the_fields_and_items_it_was_not_given() {
+        let types = default_rules();
+        let (rules, phase) = edit_type(&types, edit(serde_json::json!({ "phase": "implementation", "cautions": "在庫の引き当てを二重にしない。" }))).unwrap();
+        assert_eq!(phase, Some(DevPhase::Implementation));
+        let (before, after) = (rule_of(&types, DevPhase::Implementation).unwrap(), rule_of(&rules, DevPhase::Implementation).unwrap());
+        assert_eq!(after.cautions, "在庫の引き当てを二重にしない。");
+        assert_eq!((&after.label, &after.workflow, &after.acceptance, after.verifier), (&before.label, &before.workflow, &before.acceptance, before.verifier));
+        let others = |rs: &[PhaseRule]| rs.iter().filter(|r| r.phase != DevPhase::Implementation).cloned().collect::<Vec<_>>();
+        assert_eq!(others(&rules), others(&types), "ほかの型は触らない");
+        assert_eq!(ids(&rules), ids(&types), "並びも変わらない");
+
+        // 項目: 書いた欄だけ変わり、消した項目の id は足した項目に使い回さない
+        let types = vec![stage("pack", "梱包", &["item_1", "label"]), review_rule(checklist::default_items())];
+        let (rules, _) = edit_type(
+            &types,
+            edit(serde_json::json!({
+                "phase": "pack",
+                "update_acceptance": [{ "id": "label", "how": "送り状の宛名を注文と突き合わせる", "enabled": false }],
+                "remove_acceptance": ["item_1"],
+                "add_acceptance": [{ "title": "緩衝材が入っている", "how": "箱を振って確かめる" }, { "title": "納品書が入っている" }],
+            })),
+        )
+        .unwrap();
+        let items: Vec<(&str, &str, &str, bool)> = rules[0].acceptance.iter().map(|i| (i.id.as_str(), i.title.as_str(), i.how.as_str(), i.enabled)).collect();
+        assert_eq!(
+            items,
+            [
+                ("label", "label の項目", "送り状の宛名を注文と突き合わせる", false),
+                ("item_2", "緩衝材が入っている", "箱を振って確かめる", true),
+                ("item_3", "納品書が入っている", "", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_type_gets_its_id_from_belph_and_needs_a_name() {
+        let types = vec![stage("stage_1", "検品", &[]), review_rule(checklist::default_items())];
+        let (rules, phase) = edit_type(&types, edit(serde_json::json!({ "label": " 発送 ", "workflow": "送り状を作る。", "add_acceptance": [{ "title": "追跡番号がある" }] }))).unwrap();
+        let added = rules.last().unwrap();
+        assert_eq!(phase.map(DevPhase::as_str), Some("stage_2"), "今ある id とは重ねない");
+        assert_eq!((added.phase.as_str(), added.label.as_str(), added.workflow.as_str(), added.verifier), ("stage_2", "発送", "送り状を作る。", Verifier::Worker));
+        assert_eq!(added.acceptance.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["item_1"]);
+        assert_eq!(rules[..2], types[..], "今ある型は触らない");
+
+        assert!(edit_type(&types, edit(serde_json::json!({ "workflow": "名前が無い" }))).unwrap_err().to_string().contains("label"));
+        assert!(edit_type(&types, edit(serde_json::json!({ "label": "  " }))).unwrap_err().to_string().contains("label"));
+    }
+
+    #[test]
+    fn a_type_can_be_removed_except_the_review_and_unknown_ids_are_refused() {
+        let types = default_rules();
+        let (rules, phase) = edit_type(&types, edit(serde_json::json!({ "phase": "design", "remove": true }))).unwrap();
+        assert_eq!((ids(&rules), phase), (vec!["requirements", "spec", "implementation", "qa", "review"], None));
+
+        let err = |v: serde_json::Value| edit_type(&types, edit(v)).unwrap_err().to_string();
+        assert!(err(serde_json::json!({ "phase": "review", "remove": true })).contains("レビューの型は消せません"));
+        assert!(err(serde_json::json!({ "remove": true })).contains("消す型の id"));
+        assert!(err(serde_json::json!({ "phase": "shipping", "cautions": "x" })).contains("段階の型 shipping はありません"));
+        assert!(err(serde_json::json!({ "phase": "qa", "label": "" })).contains("名前がありません"));
+        assert!(err(serde_json::json!({ "phase": "qa", "update_acceptance": [{ "id": "nope", "how": "x" }] })).contains("nope はありません"));
+        assert!(err(serde_json::json!({ "phase": "qa", "remove_acceptance": ["nope"] })).contains("nope はありません"));
+        assert!(err(serde_json::json!({ "phase": "qa", "add_acceptance": [{ "title": " " }] })).contains("項目名がありません"));
     }
 
     #[test]

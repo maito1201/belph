@@ -1,0 +1,213 @@
+/* 初期設定とパーソナライズ設定の、下の帯（章の行・発言・操作）。配置と動きだけを書き、色・線・角丸は tokens.css の変数と部品に任せる */
+
+/* 帯は、発言が全部読める高さまで伸びる。伸びた分はステージが縮む */
+.ob-chat {
+  position: relative;
+  flex: none;
+  min-height: 264px;
+  max-height: 56vh;
+  border-left: 0;
+  border-top: 1px solid var(--line);
+}
+
+.ob-chat > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* 帯の中身は、ステージと同じ画面中央の列に置く */
+.ob-col {
+  width: min(760px, calc(100% - 48px));
+  margin: 0 auto;
+}
+
+/* ---------- 章の行と、誰の番か ---------- */
+
+.ob-rail {
+  flex: none;
+  height: 34px;
+}
+
+.ob-rail-in {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 100%;
+}
+
+.ob-chapters.wf-crumbs {
+  min-width: 0;
+  min-height: 0;
+  margin-left: -6px;
+  padding: 0;
+  border-bottom-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.ob-chapters svg {
+  flex: none;
+}
+
+.ob-chapters .is-later,
+.ob-chapters .is-later + svg {
+  opacity: 0.45;
+}
+
+/* 飛び先の無い章は、押せる見た目にしない */
+.ob-chapters span.wf-crumb {
+  cursor: default;
+}
+
+.ob-chat .chat-state {
+  flex: none;
+}
+
+/* ---------- 最初の拍 ---------- */
+
+/* アイコン・発言・ボタンの3つだけを、画面の中心線に縦に積む。
+   帯の面と境の線をステージの地で覆い、アイコンの後ろの光が切れ目なく続くようにする。章の行は場所だけ取っておく */
+.ob-chat::before {
+  content: "";
+  position: absolute;
+  inset: -1px 0 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms var(--ease);
+  background-color: var(--bg-app);
+  background-image: var(--app-surface);
+  background-attachment: fixed;
+}
+
+.ob-chat.is-intro::before {
+  opacity: 1;
+}
+
+.ob-chat.is-intro .ob-rail {
+  visibility: hidden;
+}
+
+.ob-chat.is-intro .chat-log > * {
+  text-align: center;
+  justify-content: center;
+}
+
+.ob-chat.is-intro .ob-row {
+  justify-content: center;
+}
+
+.ob-chat.is-leaving .chat-log,
+.ob-chat.is-leaving .ob-actions {
+  opacity: 0;
+  transition: opacity 160ms var(--ease);
+}
+
+/* ---------- 発言 ---------- */
+
+/* 下詰め。最新の発言が、操作の行のすぐ上に来る。今の拍のやり取り（問い・答え・返事）は切らずに全部出す（高さは ObChat が決める）。
+   前の拍の発言は上端に薄く覗き、上へ送ると読める */
+.ob-chat .chat-log {
+  flex: 0 1 auto;
+  min-height: 72px;
+  padding: 8px 0 4px;
+  gap: 8px;
+  scrollbar-width: none;
+}
+
+.ob-chat .chat-log.has-earlier {
+  mask-image: linear-gradient(to bottom, transparent, var(--bg-app) 28px);
+}
+
+.ob-chat .chat-log > * {
+  flex: none;
+  width: min(760px, calc(100% - 48px));
+  margin-left: auto;
+  margin-right: auto;
+  transition: opacity 240ms var(--ease);
+}
+
+.ob-chat .chat-log > :first-child {
+  margin-top: auto;
+}
+
+.ob-line {
+  animation: ob-in 280ms var(--ease) backwards;
+}
+
+.ob-line.is-old {
+  opacity: 0.7;
+}
+
+@keyframes ob-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* ---------- 操作 ---------- */
+
+/* 読む拍は「次へ」、答える拍は候補と入力欄。高さは変えない */
+.ob-actions {
+  flex: none;
+  padding: 10px 0 16px;
+}
+
+.ob-actions-in {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ob-actions-in .inline-error {
+  margin: 0;
+}
+
+.ob-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  min-width: 0;
+}
+
+.ob-row .btn {
+  flex: none;
+  animation: ob-in 240ms var(--ease) backwards;
+}
+
+/* 長い候補は、行に収まる所で切る */
+.ob-row .btn-s {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  line-height: 22px;
+}
+
+/* 主ボタンの明るい面の上では、kbd の色（暗い地に合わせた色）が読めない。ボタンの文字の色に合わせる */
+.ob-row kbd {
+  color: inherit;
+  border-color: currentColor;
+  opacity: 0.55;
+}
+
+.ob-foot-l {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ob-line,
+  .ob-row .btn {
+    animation: none;
+  }
+  .ob-chat .chat-log > * {
+    transition: none;
+  }
+}

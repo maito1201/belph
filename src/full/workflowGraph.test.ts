@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Catalog, Workflow } from "../api/types";
 import fixture from "../api/workflowFixture.json";
-import { flatten, fromEvent, inflows, inPorts, isStructure, linkProblem, outPorts, sources, targets, wireFlow } from "./workflowGraph";
+import { bezierLength, curve, curveLength, flatten, fromEvent, heightOf, inflows, inPoint, inPorts, isStructure, linkProblem, outPoint, outPorts, portY, sources, targets, wireEnds, wireFlow } from "./workflowGraph";
 
 const catalog = fixture.catalog as unknown as Catalog;
 const wf = fixture.defaultWorkflow as unknown as Workflow;
@@ -82,5 +82,54 @@ describe("つなげるか", () => {
     expect(problem("organize", "o_run", "collect", "c_tick")).toMatch(/輪になります/);
     expect(problem("collect", "c_changes", "organize", "o_changes")).toBe("すでにつながっています");
     expect(problem("stopped", "st_push", "o_run")).toBeNull();
+  });
+});
+
+describe("図の座標", () => {
+  it("ファンクションは入口・出口の多い方の行数だけ伸び、ほかのノードは同じ高さ", () => {
+    expect(heightOf(wf, node("every_5min"), specs)).toBe(96);
+    expect(heightOf(wf, node("collect"), specs)).toBe(136);
+    expect(heightOf(wf, node("organize"), specs)).toBe(158);
+    expect(heightOf(wf, node("execute"), specs)).toBe(114);
+  });
+
+  it("点は、ファンクションでは名前の行の高さに、ほかのノードでは等間隔に並ぶ", () => {
+    expect([0, 1, 2].map((i) => portY("function", i, 3))).toEqual([95, 117, 139]);
+    expect(portY("schedule", 0, 1)).toBe(48);
+    expect([0, 1].map((i) => portY("filter", i, 2))).toEqual([32, 64]);
+  });
+
+  it("出口の点はノードの右の辺、入口の点は左の辺にある", () => {
+    expect(outPoint(wf, node("every_5min"), "out", specs)).toEqual({ x: 224, y: 128 });
+    expect(outPoint(wf, node("collect"), "c_none", specs)).toEqual({ x: 446, y: 197 });
+    expect(inPoint(wf, node("organize"), "o_patrol", specs)).toEqual({ x: 460, y: 197 });
+    expect(inPoint(wf, node("organize"), "o_none", specs)).toEqual({ x: 460, y: 219 });
+  });
+
+  it("無い出口・入口は、最初の点の位置になる", () => {
+    expect(outPoint(wf, node("collect"), "nowhere", specs)).toEqual({ x: 446, y: 175 });
+    expect(inPoint(wf, node("organize"), "nowhere", specs)).toEqual({ x: 460, y: 175 });
+  });
+
+  it("線は出口から右へ出て入口へ左から入る。近い2点でも張り出しは 40 を下回らない", () => {
+    expect(curve(224, 128, 238, 175)).toBe("M224,128 C264,128 198,175 238,175");
+    expect(curve(224, 128, 460, 197)).toBe("M224,128 C342,128 342,197 460,197");
+  });
+
+  it("線の長さ: まっすぐな線は両端の距離と同じで、曲がるほど長い", () => {
+    expect(curveLength(0, 0, 80, 0)).toBeCloseTo(80, 3);
+    expect(bezierLength({ x: 0, y: 0 }, { x: 0, y: 10 }, { x: 0, y: 20 }, { x: 0, y: 30 })).toBeCloseTo(30, 3);
+    expect(curveLength(224, 128, 460, 197)).toBeGreaterThan(Math.hypot(236, 69));
+    // すぐ右のノードへの線は、右へ張り出して戻るので、両端の距離より長い
+    expect(curveLength(446, 175, 460, 175)).toBeGreaterThan(14 * 2);
+  });
+
+  it("2つのノードをつなぐ最初の線の両端を返す。線が無い・階層が違う・ノードが無い時は null", () => {
+    expect(wireEnds(wf, specs, "every_5min", "collect")).toEqual({ out: { x: 224, y: 128 }, in: { x: 238, y: 175 } });
+    expect(wireEnds(wf, specs, "collect", "organize")).toEqual({ out: { x: 446, y: 175 }, in: { x: 460, y: 175 } });
+    expect(wireEnds(wf, specs, "collect", "execute")).toBeNull();
+    expect(wireEnds(wf, specs, "collect", "nowhere")).toBeNull();
+    const crossed = { ...wf, edges: [...wf.edges, edge("every_5min", "out", "pr_loop", "pr_in")] };
+    expect(wireEnds(crossed, specs, "every_5min", "pr_loop")).toBeNull();
   });
 });

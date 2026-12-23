@@ -12,7 +12,7 @@
 //!    応答は text content に JSON: {"behavior":"allow","updatedInput":{...}} か {"behavior":"deny","message":"..."}
 
 use crate::history;
-use crate::models::{DevPhase, Executor, NewTask, PhaseRule, SettingsPatch, Task, TaskPatch, TaskStatus, Verifier};
+use crate::models::{AutoPrompts, DevPhase, Executor, NewTask, PhaseRule, SettingsPatch, Task, TaskPatch, TaskStatus, Verifier};
 use crate::phases::StageSpec;
 use crate::orchestrator::{self, WorkerReport};
 use crate::state::{Core, SharedCore};
@@ -97,6 +97,11 @@ impl McpScope {
                 "collect_tasks_now",
                 "get_profile",
                 "save_profile",
+                "get_personalization",
+                "update_stage_type",
+                "update_node",
+                "edit_automation",
+                "show_settings",
                 "analyze_claude_history",
                 "approve",
             ],
@@ -381,6 +386,11 @@ async fn call_tool(core: &SharedCore, scope: &McpScope, name: &str, args: Value)
         }
         ("get_profile", _) => get_profile(core),
         ("save_profile", _) => save_profile(core, parse(args)?),
+        ("get_personalization", _) => get_personalization(core, parse(args)?),
+        ("update_stage_type", _) => update_stage_type(core, parse(args)?),
+        ("update_node", _) => update_node(core, parse(args)?),
+        ("edit_automation", _) => edit_automation(core, parse(args)?),
+        ("show_settings", _) => show_settings(core, parse(args)?),
         ("analyze_claude_history", _) => {
             let a: HistoryArgs = parse(args)?;
             let path = history::default_history_path(&core.env.home);
@@ -533,9 +543,34 @@ struct ProfileArgs {
     default_cwd: Option<String>,
     autopilot: Option<bool>,
     max_parallel: Option<i64>,
-    onboarding_done: Option<bool>,
     pstack: Option<bool>,
     desktop_sessions: Option<bool>,
+    /// 自走方針の全文。空は既定に戻す
+    autonomy: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PersonalizationArgs {
+    part: String,
+    /// part=automation で読む階層（ファンクションの id。最上位は空）。省くと見取り図
+    parent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ShowArgs {
+    part: String,
+    /// part=stages で開く段階の型の id
+    phase: Option<String>,
+    /// part=automation で選ぶノードの id
+    node: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NodeArgs {
+    id: String,
+    enabled: Option<bool>,
+    /// 渡したキーだけ上書きする
+    config: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -935,9 +970,7 @@ fn get_profile(core: &SharedCore) -> Result<Value> {
 }
 
 fn save_profile(core: &SharedCore, a: ProfileArgs) -> Result<Value> {
-    let was_done = core.store.get_settings()?.onboarding_done;
     let patch = SettingsPatch {
-        onboarding_done: a.onboarding_done,
         work_profile: a.work_profile,
         default_cwd: a.default_cwd,
         autopilot: a.autopilot,
@@ -945,14 +978,108 @@ fn save_profile(core: &SharedCore, a: ProfileArgs) -> Result<Value> {
         pstack: a.pstack,
         // Windows では Desktop の会話に指示を送れないので、この設定は変えさせない
         desktop_sessions: a.desktop_sessions.filter(|_| crate::desktop::CAN_SEND),
+        auto_prompts: a.autonomy.map(|autonomy| AutoPrompts { autonomy }),
         ..Default::default()
     };
-    let s = core.store.update_settings(patch)?;
+    core.store.update_settings(patch)?;
     core.emit_settings();
-    if !was_done && s.onboarding_done {
-        core.toast("info", "初期設定が完了しました", None);
-    }
     get_profile(core)
+}
+
+/// 段階の型1つを、アシスタントに見せる形にする（項目の対象リポジトリは画面で決めるので出さない）
+fn stage_type_view(r: &PhaseRule) -> Value {
+    let acceptance: Vec<Value> = r.acceptance.iter().map(|i| json!({ "id": i.id, "title": i.title, "how": i.how, "enabled": i.enabled })).collect();
+    json!({ "phase": r.phase, "label": r.label, "workflow": r.workflow, "cautions": r.cautions, "acceptance": acceptance })
+}
+
+/// パーソナライズ設定のうち、頼まれた部分の今の中身。
+/// 図は大きいので、まず見取り図（全部のノードの名前）を返し、設定値・線・部品の決まりは、選んだ階層の分だけ返す
+fn get_personalization(core: &SharedCore, a: PersonalizationArgs) -> Result<Value> {
+    match a.part.as_str() {
+        "autonomy" => {
+            let saved = core.store.get_settings()?.auto_prompts;
+            Ok(json!({ "autonomy": saved.effective().autonomy, "isDefault": saved.autonomy.trim().is_empty() }))
+        }
+        "stages" => Ok(json!({ "stages": core.store.get_settings()?.phase_rules.iter().map(stage_type_view).collect::<Vec<_>>() })),
+        "automation" => {
+            let wf = crate::automaton::current_workflow(core)?;
+            let Some(parent) = a.parent else {
+                return Ok(json!({ "nodes": crate::workflow::overview(&wf) }));
+            };
+            let mut level = crate::workflow::level_view(&wf, parent.trim())?;
+            let parts = crate::workflow::catalog(&core.store.get_settings()?.phase_rules);
+            level["kinds"] = json!(parts.kinds);
+            level["ruleFields"] = json!(parts.fields);
+            level["ruleOps"] = json!(parts.ops);
+            Ok(level)
+        }
+        other => bail!("part は autonomy / stages / automation のどれかです（受け取った値: {other}）"),
+    }
+}
+
+/// 段階の型を1つだけ直して保存する。返すのは直した後の型（消した時は消した id）
+fn update_stage_type(core: &SharedCore, a: crate::phases::TypeEdit) -> Result<Value> {
+    let asked = a.phase.clone();
+    let (rules, phase) = crate::phases::edit_type(&core.store.get_settings()?.phase_rules, a)?;
+    let s = core.store.update_settings(SettingsPatch { phase_rules: Some(rules), ..Default::default() })?;
+    core.emit_settings();
+    Ok(match phase.and_then(|p| crate::phases::rule_of(&s.phase_rules, p)) {
+        Some(r) => stage_type_view(r),
+        None => json!({ "removed": asked }),
+    })
+}
+
+/// オートメーションの図のノードを1つだけ直して保存する。返すのは保存した後のそのノード（範囲に収めた値などが分かるように）
+fn update_node(core: &SharedCore, a: NodeArgs) -> Result<Value> {
+    let wf = crate::workflow::edit_node(crate::automaton::current_workflow(core)?, &a.id, a.enabled, a.config)?;
+    let saved = crate::commands::apply_workflow(core, Some(wf))?;
+    Ok(saved.node(&a.id).map_or(Value::Null, crate::workflow::node_view))
+}
+
+/// パーソナライズ設定の対話の画面に、話題にしている設定の画面を出させる。設定は変えない。
+/// 無い段階やノードを指した時は、画面を出さずにエラーを返す（何も無い所を開かせない）
+fn show_settings(core: &SharedCore, a: ShowArgs) -> Result<Value> {
+    let mut shown = json!({ "part": a.part });
+    match a.part.as_str() {
+        "profile" | "autonomy" => {}
+        "stages" => {
+            if let Some(phase) = a.phase {
+                let rules = core.store.get_settings()?.phase_rules;
+                if !rules.iter().any(|r| r.phase.as_str() == phase) {
+                    bail!("段階の型 {phase} はありません");
+                }
+                shown["phase"] = json!(phase);
+            }
+        }
+        "automation" => {
+            if let Some(node) = a.node {
+                if crate::automaton::current_workflow(core)?.node(&node).is_none() {
+                    bail!("ノード {node} はありません");
+                }
+                shown["node"] = json!(node);
+            }
+        }
+        other => bail!("part は profile / autonomy / stages / automation のどれかです: {other}"),
+    }
+    core.sink.emit(crate::events::PERSONALIZE_SHOW, shown.clone());
+    Ok(shown)
+}
+
+/// オートメーションの図にノードと線を足し、消して保存する。全部を当てた図が保存できなければ、何も保存しない。
+/// 返すのは、足したノード（仮の名前と、振った id）と、消したノードの id
+fn edit_automation(core: &SharedCore, a: crate::workflow::GraphEdit) -> Result<Value> {
+    let edited = crate::workflow::edit_graph(crate::automaton::current_workflow(core)?, a)?;
+    let saved = crate::commands::apply_workflow(core, Some(edited.workflow))?;
+    let added: Vec<Value> = edited
+        .added
+        .iter()
+        .filter_map(|(name, id)| {
+            let mut view = crate::workflow::node_view(saved.node(id)?);
+            view["ref"] = json!(name);
+            Some(view)
+        })
+        .collect();
+    Ok(json!({ "added": added, "removed": edited.removed }))
 }
 
 /// Claude Desktop の会話からの報告。番号の書き間違いで他のチケットを書き換えないよう、Desktop 担当のチケットだけ受け取る
@@ -1473,18 +1600,132 @@ fn tool_def(name: &str, scope: &McpScope, types: &[PhaseRule], plan: Option<&[Ph
         ),
         "save_profile" => tool(
             "save_profile",
-            "インタビューで分かった仕事の全体像や設定を保存する。work_profile はタスク収集の指示書になるので、どこを見て何を拾うかを具体的に書く。初回インタビューが終わったら onboarding_done=true",
+            "インタビューで分かった仕事の全体像や設定を保存する。work_profile はタスク収集の指示書になるので、どこを見て何を拾うかを具体的に書く",
             profile_props(json!({
                 "work_profile": { "type": "string", "description": "仕事の全体像（markdown）。全体を置き換える" },
                 "default_cwd": { "type": "string", "description": "作業ディレクトリが決まらないタスクの既定（絶対パス）。\"\" で消す" },
                 "autopilot": { "type": "boolean", "description": "true で AI 担当のタスクを自動で着手し、Automaton Engine が5分ごとに GitHub（自分の PR・持っている Issue・アサイン）を見て、変化があった時と1時間 AI が起きなかった時だけ収集役を起こす。自分の open PR のレビューと、要修正なら修正・再レビューも、オートメーションの図のとおりにこのスイッチで回る" },
                 "max_parallel": { "type": "integer", "description": "同時に裏で動かす数（1〜10）" },
-                "onboarding_done": { "type": "boolean", "description": "初回インタビューが終わったか" },
                 "pstack": { "type": "boolean", "description": "true で、実行役（background・Claude Desktop。検品の確認役は除く）が pstack の poteto-mode の手順（根本原因の特定・検証つき）で進める。下請けのエージェントを立てるのでタスクごとのトークンが大きく増える。pstack プラグインが必要" },
                 "desktop_sessions": { "type": "boolean", "description": "true で、executor=desktop のチケットと PR の修正を Claude Desktop の会話で進める（利用者が Desktop で見守れる）。false ではすべて Belph が裏（background）で進め、desktop を指定しても background になる。open_in_desktop で利用者が自分で開くのは設定に関わらずできる" },
+                "autonomy": { "type": "string", "description": "自走方針の全文（実行役に共通の、どこまで自分で進めて、どこで人に聞くかの方針）。全体を置き換えるので、先に get_personalization の part=autonomy で今の全文を読み、変える所だけ変えた全文を渡す。\"\" で既定に戻す" },
             })),
             &[],
         ),
+        "get_personalization" => tool(
+            "get_personalization",
+            "パーソナライズ設定の今の中身を、part で選んだ部分だけ読む。変える前に読む。autonomy=自走方針の全文（autonomy）と、既定のままか（isDefault）。変えるのは save_profile の autonomy / stages=段階の型の全部（id・名前・作業フロー・注意点・受け入れ要件の項目）。変えるのは update_stage_type / automation=オートメーションの図。parent を省くと見取り図（全部のノードの id・名前・種類 kind・入っているファンクション parent・有効か）。parent を渡すと、その階層のすぐ中にあるノードの設定値（config）、線（edges: from のノードの出口 port から、to のノードの入口 toPort へ）、足せる部品の決まり（kinds: 部品の種類ごとの説明 summary・入口 inputs・出口 ports・設定欄 fields と選べる値。ruleFields と ruleOps: 条件のルールに書ける項目と比べ方）。変えるのは update_node（今あるノード）と edit_automation（ノードと線を足す・消す）",
+            json!({
+                "part": { "type": "string", "enum": ["autonomy", "stages", "automation"], "description": "読む部分" },
+                "parent": { "type": "string", "description": "part=automation の時だけ使う。読む階層: 種類が function のノードの id（その中を読む）か、\"\"（最上位を読む）。省くと見取り図" },
+            }),
+            &["part"],
+        ),
+        "show_settings" => tool(
+            "show_settings",
+            "パーソナライズ設定の対話の画面に、今話している設定の画面を出す。設定は変えない。利用者は出た画面を見て、自分の手でも直せる。原因の場所を説明する時、直す前に確かめたい時、どこを直せばよいかを聞かれた時に呼ぶ。道具で設定を変えた時は、変えた所が自動で出るので呼ばない",
+            json!({
+                "part": { "type": "string", "enum": ["profile", "autonomy", "stages", "automation"], "description": "出す画面。profile=業務の説明 / autonomy=自走方針 / stages=段階と受け入れ要件 / automation=オートメーションの図" },
+                "phase": { "type": "string", "description": "part=stages の時に開く段階の型の id（get_personalization の stages にある id）" },
+                "node": { "type": "string", "description": "part=automation の時に選ぶノードの id（get_personalization の automation にある id）。そのノードがある階層が開く" },
+            }),
+            &["part"],
+        ),
+        "update_stage_type" => {
+            let known: Vec<String> = types.iter().map(|r| format!("{}={}", r.phase.as_str(), r.label)).collect();
+            tool(
+                "update_stage_type",
+                "段階の型（仕事が踏む段階の部品。設定に置く）を1つだけ直す。渡さなかった欄と項目は変わらない。先に get_personalization の part=stages で今の中身を読む。変えても、踏む段階が決まっているチケットは変わらない（これから段階を決めるチケットに効く）",
+                json!({
+                    "phase": { "type": "string", "description": format!("直す型の id（{}）。省くと新しい型を足す（label が要る。id は Belph が振る）", known.join(" / ")) },
+                    "label": { "type": "string", "description": "型の名前" },
+                    "workflow": { "type": "string", "description": "作業フローの基本（markdown）。全文を置き換える" },
+                    "cautions": { "type": "string", "description": "注意点（markdown）。全文を置き換える。1行足す時も、今の文に足した全文を渡す" },
+                    "add_acceptance": {
+                        "type": "array",
+                        "description": "足す受け入れ要件（id は Belph が振る）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string", "description": "満たすべきこと" },
+                                "how": { "type": "string", "description": "どう確かめるか" },
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                    "update_acceptance": {
+                        "type": "array",
+                        "description": "今ある受け入れ要件の書き換え。渡した欄だけ変わる",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "項目の id" },
+                                "title": { "type": "string", "description": "満たすべきこと" },
+                                "how": { "type": "string", "description": "どう確かめるか" },
+                                "enabled": { "type": "boolean", "description": "false で、消さずに求めなくする" },
+                            },
+                            "required": ["id"],
+                        },
+                    },
+                    "remove_acceptance": { "type": "array", "items": { "type": "string" }, "description": "消す受け入れ要件の id" },
+                    "remove": { "type": "boolean", "description": "true で型そのものを消す（phase が要る）。レビューの型（review）は消せない" },
+                }),
+                &[],
+            )
+        }
+        "update_node" => tool(
+            "update_node",
+            "オートメーションの図に今あるノードを1つだけ直す（有効・無効と設定値）。ほかのノードと線は変わらない。先に get_personalization の part=automation でノードの id を読み、設定値を変えるなら、そのノードが入っている階層（parent）も読む。ファンクションを無効にすると、その中のノードも全部止まる。ノードと線を足す・消すのは edit_automation",
+            json!({
+                "id": { "type": "string", "description": "ノードの id" },
+                "enabled": { "type": "boolean", "description": "false で止める / true で動かす" },
+                "config": { "type": "object", "description": "変える設定値。渡したキーだけ上書きする（キーは get_personalization の config にあるもの）" },
+            }),
+            &["id"],
+        ),
+        "edit_automation" => {
+            let link = |what: &str| {
+                json!({
+                    "type": "array",
+                    "description": what,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "from": { "type": "string", "description": "線が出るノードの id（足すノードなら ref）" },
+                            "port": { "type": "string", "description": "from のノードの出口の id（kinds の ports。例: 条件は yes / no）。from がファンクションなら、その中にある種類 fn_output のノードの id" },
+                            "to": { "type": "string", "description": "線が入るノードの id（足すノードなら ref）" },
+                            "to_port": { "type": "string", "description": "to のノードの入口の id。省くと in。to がファンクションなら、その中にある種類 fn_input のノードの id" },
+                        },
+                        "required": ["from", "port", "to"],
+                    },
+                })
+            };
+            tool(
+                "edit_automation",
+                "オートメーションの図に、ノード（ステップ）と線を足す・消す。1回の呼び出しに書いた物を全部当ててから保存する。1つでも通らなければ（無い種類・無い出口や入口・項目の種類が合わない線・輪になる線）、何も保存せずにエラーを返すので、直して呼び直す。書かなかったノードと線は変わらない。先に get_personalization の part=automation で、足す階層（parent）のノード・線・部品の決まり（kinds）を読む。線は同じ階層のノードどうしをつなぐ。足すノードの id と位置は Belph が決め、結果の added で返す。ファンクション（種類 function）を足す時は、同じ呼び出しで、その中に入口（種類 fn_input）と出口（種類 fn_output）のノードを parent にファンクションの ref を書いて足す。外からファンクションへの線は、to にファンクション、to_port にその入口のノードを書く。今あるノードの設定値と有効・無効を変えるのは update_node",
+                json!({
+                    "add_nodes": {
+                        "type": "array",
+                        "description": "足すノード",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": { "type": "string", "description": "この呼び出しの中だけの仮の名前（例: a）。add_edges の from / to と、ほかの足すノードの parent に書ける。今あるノードの id と同じ名前は使えない" },
+                                "kind": { "type": "string", "enum": crate::workflow::ALL_KINDS, "description": "部品の種類（get_personalization の kinds）" },
+                                "title": { "type": "string", "description": "図に出す名前（40字まで）。何をするステップかを書く" },
+                                "parent": { "type": "string", "description": "入れるファンクションの id（足すファンクションなら ref）。省くと最上位" },
+                                "config": { "type": "object", "description": "設定値（キーは kinds の fields の key）。書かなかった設定は既定の値" },
+                            },
+                            "required": ["kind"],
+                        },
+                    },
+                    "add_edges": link("足す線"),
+                    "remove_nodes": { "type": "array", "items": { "type": "string" }, "description": "消すノードの id。つながっている線も消える。ファンクションを消すと、中のノードも全部消える" },
+                    "remove_edges": link("消す線（get_personalization の edges にある線）"),
+                }),
+                &[],
+            )
+        }
         "analyze_claude_history" => tool(
             "analyze_claude_history",
             "ユーザーが普段 Claude Code に何を頼んでいるかを集計する（プロジェクト別の件数・最終利用・最近の発言の冒頭・よく使うスラッシュコマンド）。初回インタビューの下調べに使う",
@@ -2806,21 +3047,328 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_profile_toasts_once_when_onboarding_completes() {
+    async fn save_profile_saves_what_was_given_but_cannot_finish_the_onboarding() {
         let (core, sink) = core_with_sink();
         let (_, p) = call(&core, McpScope::Secretary, "get_profile", json!({})).await;
         assert_eq!(p["onboardingDone"], false);
         assert_eq!(p["lastWakeAt"], Value::Null);
 
+        // 初期設定を終えるのは画面。アシスタントが途中で終わりにすると、決める前に AI エージェントが起き始める
         let args = json!({"work_profile": "# 仕事\nAPI 開発", "onboarding_done": true, "max_parallel": 2});
         let (err, saved) = call(&core, McpScope::Secretary, "save_profile", args).await;
         assert!(!err, "{saved}");
         assert_eq!(saved["workProfile"], "# 仕事\nAPI 開発");
         assert_eq!(saved["maxParallel"], 2);
         assert!(sink.names().contains(&"settings-changed".to_string()));
-        call(&core, McpScope::Secretary, "save_profile", json!({"onboarding_done": true})).await;
-        let ready: Vec<Value> = toasts(&sink).into_iter().filter(|t| t["text"] == "初期設定が完了しました").collect();
-        assert_eq!(ready.len(), 1);
+        assert_eq!(saved["onboardingDone"], false);
+        assert!(!core.store.get_settings().unwrap().onboarding_done);
+        assert!(toasts(&sink).is_empty());
+    }
+
+    fn emitted(sink: &crate::events::RecordingSink, name: &str) -> Vec<Value> {
+        sink.events.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, p)| p.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn show_settings_tells_the_screen_what_to_open_and_changes_nothing() {
+        let (core, sink) = core_with_sink();
+        let before = core.store.get_settings().unwrap();
+        let (err, _) = call(&core, McpScope::Secretary, "show_settings", json!({"part": "stages", "phase": "review"})).await;
+        assert!(!err);
+        let (err, _) = call(&core, McpScope::Secretary, "show_settings", json!({"part": "automation", "node": "pr_loop"})).await;
+        assert!(!err);
+        let (err, _) = call(&core, McpScope::Secretary, "show_settings", json!({"part": "autonomy"})).await;
+        assert!(!err);
+        assert_eq!(
+            emitted(&sink, "personalize-show"),
+            vec![json!({"part": "stages", "phase": "review"}), json!({"part": "automation", "node": "pr_loop"}), json!({"part": "autonomy"})]
+        );
+        // 無い段階・無いノード・無い画面は、画面を出さずに断る
+        for args in [json!({"part": "stages", "phase": "nope"}), json!({"part": "automation", "node": "nope"}), json!({"part": "everything"})] {
+            let (err, msg) = call(&core, McpScope::Secretary, "show_settings", args.clone()).await;
+            assert!(err, "{args}: {msg}");
+        }
+        assert_eq!(emitted(&sink, "personalize-show").len(), 3);
+        assert_eq!(serde_json::to_value(core.store.get_settings().unwrap()).unwrap(), serde_json::to_value(before).unwrap());
+        // 実行役には無い
+        let (err, _) = call(&core, McpScope::Task(1), "show_settings", json!({"part": "autonomy"})).await;
+        assert!(err);
+    }
+
+    #[tokio::test]
+    async fn only_the_secretary_can_read_and_change_the_personalization() {
+        let (core, sink) = core_with_sink();
+        let sec = rpc(&core, McpScope::Secretary, "tools/list", json!({})).await;
+        for name in ["get_personalization", "update_stage_type", "update_node", "edit_automation", "show_settings"] {
+            let def = sec["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} が秘書の道具に無い"));
+            assert!(!def["description"].as_str().unwrap().is_empty() && !def["inputSchema"]["properties"].as_object().unwrap().is_empty(), "{name} の定義がある");
+        }
+        let calls = [
+            ("get_personalization", json!({"part": "stages"})),
+            ("save_profile", json!({"autonomy": "何でも自分で決める"})),
+            ("update_stage_type", json!({"phase": "qa", "cautions": "x"})),
+            ("update_node", json!({"id": "pr_loop", "enabled": false})),
+            ("edit_automation", json!({"remove_nodes": ["pr_loop"]})),
+        ];
+        for scope in [McpScope::Agent("collector".into()), McpScope::Agent("pusher".into()), McpScope::Task(1), McpScope::Desktop] {
+            let offered = tool_names(&rpc(&core, scope.clone(), "tools/list", json!({})).await);
+            for (name, args) in &calls {
+                assert!(!offered.contains(&name.to_string()), "{scope:?} に {name} を出さない");
+                let (err, body) = call(&core, scope.clone(), name, args.clone()).await;
+                assert!(err && body.as_str().unwrap().contains("ここでは使えません"), "{scope:?} {name}: {body}");
+            }
+        }
+        assert_eq!(core.store.get_settings().unwrap(), crate::models::Settings::default());
+        assert_eq!(core.store.get_workflow().unwrap(), None);
+        assert!(sink.names().is_empty(), "断った時は何も知らせない");
+    }
+
+    #[tokio::test]
+    async fn the_secretary_saves_the_autonomy_policy_and_reads_it_back() {
+        let (core, sink) = core_with_sink();
+        let default = crate::prompts::default_auto_prompts().autonomy;
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "autonomy"})).await;
+        assert_eq!(read, json!({"autonomy": default, "isDefault": true}), "保存が無ければ既定の全文");
+
+        call(&core, McpScope::Secretary, "save_profile", json!({"work_profile": "## 役割\nネット書店の注文 API の開発"})).await;
+        let policy = format!("{default}\n- 返金の金額は自分で決めず、人に聞く。");
+        let (err, saved) = call(&core, McpScope::Secretary, "save_profile", json!({"autonomy": policy})).await;
+        assert!(!err, "{saved}");
+        let s = core.store.get_settings().unwrap();
+        assert_eq!(s.auto_prompts.autonomy, policy);
+        assert_eq!((s.work_profile.as_str(), s.onboarding_done, s.autopilot), ("## 役割\nネット書店の注文 API の開発", false, true), "渡さなかった設定は残る");
+        assert_eq!(emitted(&sink, "settings-changed").last().unwrap()["autoPrompts"]["autonomy"], json!(policy));
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "autonomy"})).await;
+        assert_eq!(read, json!({"autonomy": policy, "isDefault": false}));
+
+        // autonomy を渡さない保存は、自走方針を変えない
+        call(&core, McpScope::Secretary, "save_profile", json!({"max_parallel": 2})).await;
+        assert_eq!(core.store.get_settings().unwrap().auto_prompts.autonomy, policy);
+        // 空は既定に戻す
+        call(&core, McpScope::Secretary, "save_profile", json!({"autonomy": ""})).await;
+        assert_eq!(core.store.get_settings().unwrap().auto_prompts.autonomy, "");
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "autonomy"})).await;
+        assert_eq!(read, json!({"autonomy": default, "isDefault": true}));
+
+        let (err, msg) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "everything"})).await;
+        assert!(err && msg.as_str().unwrap().contains("autonomy / stages / automation"), "{msg}");
+        let def = tool_def("save_profile", &McpScope::Secretary, &[], None).to_string();
+        assert!(!def.contains("onboarding_done"), "初回の設定を終える役は画面なので、道具には終わりにする引数が無い");
+    }
+
+    #[tokio::test]
+    async fn the_secretary_edits_one_stage_type_and_the_rest_stays() {
+        let (core, sink) = core_with_sink();
+        let before = core.store.get_settings().unwrap().phase_rules;
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "stages"})).await;
+        let qa = read["stages"].as_array().unwrap().iter().find(|s| s["phase"] == "qa").unwrap();
+        assert_eq!((&qa["label"], &qa["workflow"], &qa["cautions"]), (&json!("QA"), &json!(before[4].workflow), &json!(before[4].cautions)));
+        assert_eq!(qa["acceptance"][0], json!({"id": "exercised", "title": before[4].acceptance[0].title, "how": before[4].acceptance[0].how, "enabled": true}));
+        assert_eq!(read["stages"].as_array().unwrap().len(), before.len());
+
+        let args = json!({
+            "phase": "qa",
+            "cautions": "注文の確定メールを本物の宛先に送らない。",
+            "add_acceptance": [{"title": "返金の金額が注文と合う", "how": "テスト注文を1件キャンセルして確かめる"}],
+            "update_acceptance": [{"id": "report", "enabled": false}],
+        });
+        let (err, edited) = call(&core, McpScope::Secretary, "update_stage_type", args).await;
+        assert!(!err, "{edited}");
+        let after = core.store.get_settings().unwrap().phase_rules;
+        let qa = &after[4];
+        assert_eq!((qa.cautions.as_str(), &qa.label, &qa.workflow), ("注文の確定メールを本物の宛先に送らない。", &before[4].label, &before[4].workflow));
+        assert_eq!(qa.acceptance[..2], before[4].acceptance[..2], "渡さなかった項目は残る");
+        assert_eq!((qa.acceptance[2].enabled, &qa.acceptance[2].how), (false, &before[4].acceptance[2].how));
+        assert_eq!((qa.acceptance[3].id.as_str(), qa.acceptance[3].title.as_str()), ("item_1", "返金の金額が注文と合う"));
+        assert_eq!((&after[..4], &after[5..]), (&before[..4], &before[5..]), "ほかの型は変わらない");
+        assert_eq!(edited["acceptance"].as_array().unwrap().len(), 4, "直した後の型を返す");
+        let events = emitted(&sink, "settings-changed");
+        assert_eq!((events.len(), &events[0]["phaseRules"]), (1, &json!(after)));
+
+        // 新しい型は Belph が id を振る
+        let (err, added) = call(&core, McpScope::Secretary, "update_stage_type", json!({"label": "発送", "workflow": "送り状を作って出荷する。"})).await;
+        assert!(!err, "{added}");
+        assert_eq!((&added["phase"], &added["label"]), (&json!("stage_1"), &json!("発送")));
+        let (_, removed) = call(&core, McpScope::Secretary, "update_stage_type", json!({"phase": "stage_1", "remove": true})).await;
+        assert_eq!(removed, json!({"removed": "stage_1"}));
+        assert_eq!(core.store.get_settings().unwrap().phase_rules, after);
+        assert_eq!(emitted(&sink, "settings-changed").len(), 3);
+
+        // 断られた変更は保存も知らせもしない
+        for (args, why) in [
+            (json!({"phase": "review", "remove": true}), "レビューの型は消せません"),
+            (json!({"phase": "shipping", "cautions": "x"}), "段階の型 shipping はありません"),
+            (json!({"phase": "qa", "remove_acceptance": ["nope"]}), "nope はありません"),
+        ] {
+            let (err, msg) = call(&core, McpScope::Secretary, "update_stage_type", args).await;
+            assert!(err && msg.as_str().unwrap().contains(why), "{msg}");
+        }
+        assert_eq!(core.store.get_settings().unwrap().phase_rules, after);
+        assert_eq!(emitted(&sink, "settings-changed").len(), 3);
+        let def = tool_def("update_stage_type", &McpScope::Secretary, &after, None);
+        assert!(def["inputSchema"]["properties"]["phase"]["description"].as_str().unwrap().contains("qa=QA"), "今ある型の id を説明に出す");
+    }
+
+    #[tokio::test]
+    async fn the_secretary_edits_one_node_of_the_automation_and_the_rest_stays() {
+        let (core, sink) = core_with_sink();
+        let before = crate::workflow::default_workflow();
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation"})).await;
+        let nodes = read["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), before.nodes.len());
+        let pr_loop = nodes.iter().find(|n| n["id"] == "pr_loop").unwrap();
+        assert_eq!((&pr_loop["name"], &pr_loop["parent"], &pr_loop["enabled"]), (&json!("PR レビューを回す"), &json!("organize"), &json!(true)));
+
+        let (err, node) = call(&core, McpScope::Secretary, "update_node", json!({"id": "pr_loop", "enabled": false})).await;
+        assert!(!err, "{node}");
+        assert_eq!((&node["id"], &node["enabled"]), (&json!("pr_loop"), &json!(false)), "保存した後のノードを返す");
+        let saved = core.store.get_workflow().unwrap().unwrap();
+        assert!(!saved.node("pr_loop").unwrap().enabled);
+        let rest = |wf: &crate::workflow::Workflow| wf.nodes.iter().filter(|n| n.id != "pr_loop").cloned().collect::<Vec<_>>();
+        assert_eq!((rest(&saved), &saved.edges), (rest(&before), &before.edges), "ほかのノードと線は変わらない");
+        let events = emitted(&sink, "workflow-changed");
+        assert_eq!((events.len(), &events[0]), (1, &json!(saved)));
+        assert!(!crate::automaton::engine_workflow(&core).unwrap().node("review").unwrap().enabled, "中のレビューも止まる");
+
+        // 設定値は渡したキーだけ変わり、前の変更（無効）も残る
+        let (err, node) = call(&core, McpScope::Secretary, "update_node", json!({"id": "every_5min", "config": {"every": 10}})).await;
+        assert!(!err, "{node}");
+        assert_eq!(node["config"]["every"], json!(10.0));
+        let saved = core.store.get_workflow().unwrap().unwrap();
+        let tick = saved.node("every_5min").unwrap();
+        assert_eq!((tick.num("every"), tick.select("unit"), tick.enabled), (10.0, before.node("every_5min").unwrap().select("unit"), true));
+        assert!(!saved.node("pr_loop").unwrap().enabled);
+        let listed = |read: &Value, id: &str| read["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap().clone();
+        let (_, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation"})).await;
+        assert_eq!(listed(&read, "pr_loop")["enabled"], json!(false));
+        let (_, top) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation", "parent": ""})).await;
+        assert_eq!(listed(&top, "every_5min")["config"]["every"], json!(10.0));
+
+        // 断られた変更は保存も知らせもしない
+        for (args, why) in [
+            (json!({"id": "nowhere", "enabled": false}), "ノード nowhere は図にありません"),
+            (json!({"id": "every_5min", "config": {"interval": 1}}), "設定「interval」はありません"),
+            (json!({"id": "every_5min", "config": {"unit": "week"}}), "選べる値ではありません"),
+        ] {
+            let (err, msg) = call(&core, McpScope::Secretary, "update_node", args).await;
+            assert!(err && msg.as_str().unwrap().contains(why), "{msg}");
+        }
+        assert_eq!(core.store.get_workflow().unwrap().unwrap(), saved);
+        assert_eq!(emitted(&sink, "workflow-changed").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_secretary_reads_what_it_needs_to_add_a_step() {
+        let (core, _) = core_with_sink();
+        let wf = crate::workflow::default_workflow();
+        // 見取り図は全部のノードを短く。設定値・線・部品の決まりは、階層を選んだ時だけ
+        let (_, map) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation"})).await;
+        assert_eq!(map.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["nodes"]);
+        assert_eq!(map["nodes"].as_array().unwrap().len(), wf.nodes.len());
+        assert!(map["nodes"].as_array().unwrap().iter().all(|n| n.get("config").is_none()));
+
+        let (err, level) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation", "parent": "stopped"})).await;
+        assert!(!err, "{level}");
+        let ids: Vec<&str> = level["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["settled", "st_in", "pushable", "push_cap", "st_push", "hand_off"]);
+        assert_eq!(level["nodes"][3]["config"]["rules"], json!([{"field": "pushes", "op": "lt", "value": 2}]));
+        assert_eq!(level["edges"].as_array().unwrap().len(), 5);
+        assert!(level["edges"].as_array().unwrap().contains(&json!({"from": "push_cap", "port": "no", "to": "hand_off", "toPort": "in"})));
+        // 部品の決まり: 種類ごとの説明・入口・出口・設定欄と選べる値
+        let kinds = level["kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), crate::workflow::ALL_KINDS.len());
+        let kind = |id: &str| kinds.iter().find(|k| k["kind"] == id).unwrap();
+        let ids = |list: &Value| list.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!((ids(&kind("filter")["inputs"]), ids(&kind("filter")["ports"])), (vec!["in".to_string()], vec!["yes".to_string(), "no".to_string()]));
+        assert_eq!(ids(&kind("counter")["inputs"]), vec!["in", "reset"]);
+        assert!(!kind("task_action")["summary"].as_str().unwrap().is_empty());
+        let op = kind("task_action")["fields"].as_array().unwrap().iter().find(|f| f["key"] == "op").unwrap();
+        assert!(op["kind"]["options"].as_array().unwrap().contains(&json!(["hand_off", "人に回す"])));
+        assert!(level["ruleFields"].as_array().unwrap().iter().any(|f| f["key"] == "idle_min" && f["flow"] == "tasks"));
+        assert!(level["ruleOps"].as_array().unwrap().iter().any(|o| o[0] == "gt"));
+
+        let (_, top) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation", "parent": ""})).await;
+        assert_eq!(top["nodes"].as_array().unwrap().len(), 4);
+        let (err, msg) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation", "parent": "nowhere"})).await;
+        assert!(err && msg.as_str().unwrap().contains("ファンクション nowhere は図にありません"), "{msg}");
+        // ほかの部分は、parent が付いていても変わらない
+        let (err, read) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "stages", "parent": "stopped"})).await;
+        assert!(!err && read["stages"].is_array(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn the_secretary_adds_wires_and_removes_steps_of_the_automation() {
+        let (core, sink) = core_with_sink();
+        let before = crate::workflow::default_workflow();
+        // 止まった仕事の中に「3日動いていないブロックのチケットを人に回す」流れを足し、今ある「人に回す」につなぐ
+        let args = json!({
+            "add_nodes": [
+                {"ref": "tick", "kind": "schedule", "title": "1時間ごと", "parent": "stopped", "config": {"every": 60}},
+                {"ref": "find", "kind": "find_tasks", "title": "ブロックのチケットを見る", "parent": "stopped", "config": {"statuses": ["blocked"]}},
+                {"ref": "old", "kind": "filter", "title": "3日動いていない？", "parent": "stopped", "config": {"rules": [{"field": "idle_min", "op": "gt", "value": 4320}]}},
+            ],
+            "add_edges": [
+                {"from": "tick", "port": "out", "to": "find"},
+                {"from": "find", "port": "out", "to": "old", "to_port": "in"},
+                {"from": "old", "port": "yes", "to": "hand_off", "toPort": "in"},
+            ],
+        });
+        let (err, done) = call(&core, McpScope::Secretary, "edit_automation", args).await;
+        assert!(!err, "{done}");
+        let added: Vec<(&str, &str)> = done["added"].as_array().unwrap().iter().map(|n| (n["ref"].as_str().unwrap(), n["id"].as_str().unwrap())).collect();
+        assert_eq!(added, vec![("tick", "schedule_1"), ("find", "find_tasks_1"), ("old", "filter_1")], "振った id を返す");
+        assert_eq!((&done["added"][2]["name"], &done["added"][2]["parent"], &done["added"][0]["config"]["every"]), (&json!("3日動いていない？"), &json!("stopped"), &json!(60.0)));
+        assert_eq!(done["removed"], json!([]));
+
+        let saved = core.store.get_workflow().unwrap().unwrap();
+        assert_eq!((&saved.nodes[..before.nodes.len()], &saved.edges[..before.edges.len()]), (&before.nodes[..], &before.edges[..]), "今あるノードと線は変わらない");
+        assert_eq!((saved.nodes.len(), saved.edges.len()), (before.nodes.len() + 3, before.edges.len() + 3));
+        let wired: Vec<(&str, &str, &str, &str)> = saved.edges[before.edges.len()..].iter().map(|e| (e.from.as_str(), e.port.as_str(), e.to.as_str(), e.to_port.as_str())).collect();
+        assert_eq!(wired, vec![("schedule_1", "out", "find_tasks_1", "in"), ("find_tasks_1", "out", "filter_1", "in"), ("filter_1", "yes", "hand_off", "in")]);
+        let events = emitted(&sink, "workflow-changed");
+        assert_eq!((events.len(), &events[0]), (1, &json!(saved)));
+        // エンジンがたどる図でも、足した条件から「人に回す」へ流れる
+        let engine = crate::automaton::engine_workflow(&core).unwrap();
+        assert_eq!(engine.next("filter_1", "yes").map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), vec!["hand_off"]);
+        // 足したノードは、同じ階層のどのノードとも別の位置
+        let here: Vec<&crate::workflow::Node> = saved.nodes.iter().filter(|n| n.parent == "stopped").collect();
+        for (i, a) in here.iter().enumerate() {
+            for b in &here[i + 1..] {
+                assert!((a.x - b.x).abs() >= 208.0 || (a.y - b.y).abs() >= 96.0, "{} と {} が重なっている", a.id, b.id);
+            }
+        }
+        // 読み直すと、足したノードと線が見える
+        let (_, level) = call(&core, McpScope::Secretary, "get_personalization", json!({"part": "automation", "parent": "stopped"})).await;
+        assert!(level["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "filter_1" && n["name"] == "3日動いていない？"));
+        assert!(level["edges"].as_array().unwrap().contains(&json!({"from": "filter_1", "port": "yes", "to": "hand_off", "toPort": "in"})));
+
+        // 通らない図は、途中まで当てた分も含めて、保存も知らせもしない
+        let node = |kind: &str| json!({"ref": "a", "kind": kind, "parent": "stopped"});
+        for (args, why) in [
+            (json!({"add_nodes": [node("mailer")]}), "部品の種類 mailer はありません"),
+            (json!({"add_nodes": [node("filter")], "add_edges": [{"from": "push_cap", "port": "maybe", "to": "a"}]}), "出口「maybe」はありません"),
+            (json!({"add_nodes": [node("filter")], "add_edges": [{"from": "push_cap", "port": "no", "to": "a", "to_port": "reset"}]}), "入口「reset」はありません"),
+            (json!({"add_nodes": [node("filter")], "add_edges": [{"from": "nowhere", "port": "out", "to": "a"}]}), "線の端のノードがありません"),
+            (json!({"add_nodes": [node("task_action")], "add_edges": [{"from": "schedule_1", "port": "out", "to": "a"}]}), "合図がつながっています"),
+            (json!({"remove_nodes": ["filter_1", "nowhere"]}), "ノード nowhere は図にありません"),
+            (json!({"remove_edges": [{"from": "filter_1", "port": "no", "to": "hand_off"}]}), "消す線がありません"),
+            (json!({"add_nodes": [{"title": "名前だけ"}]}), "引数が正しくありません"),
+            (json!({}), "足す物も消す物もありません"),
+        ] {
+            let (err, msg) = call(&core, McpScope::Secretary, "edit_automation", args).await;
+            assert!(err && msg.as_str().unwrap().contains(why), "{msg}");
+        }
+        assert_eq!(core.store.get_workflow().unwrap().unwrap(), saved);
+        assert_eq!(emitted(&sink, "workflow-changed").len(), 1);
+
+        // 消す: ノードを消すと、つながる線も消える。ほかは残る
+        let (err, done) = call(&core, McpScope::Secretary, "edit_automation", json!({"remove_nodes": ["filter_1"], "remove_edges": [{"from": "schedule_1", "port": "out", "to": "find_tasks_1"}]})).await;
+        assert!(!err, "{done}");
+        assert_eq!(done, json!({"added": [], "removed": ["filter_1"]}));
+        let after = core.store.get_workflow().unwrap().unwrap();
+        assert!(after.node("filter_1").is_none() && after.node("find_tasks_1").is_some());
+        assert_eq!((&after.nodes[..before.nodes.len()], &after.edges), (&before.nodes[..], &before.edges), "足した線は全部消え、元の線は残る");
+        assert_eq!(emitted(&sink, "workflow-changed").last().unwrap(), &json!(after));
     }
 
     #[tokio::test]

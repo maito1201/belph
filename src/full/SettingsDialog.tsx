@@ -1,15 +1,15 @@
 import { X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import type { BelphClient } from "../api/client";
-import type { AutoPrompts, Settings } from "../api/types";
-import PromptEditor from "./PromptEditor";
+import type { Settings } from "../api/types";
 import { useAction } from "./useAction";
 
 export interface SettingsDialogProps {
   settings: Settings;
-  defaults: AutoPrompts;
   client: BelphClient;
   onClose(): void;
+  /** パーソナライズ設定の対話を始める */
+  onPersonalize(): void;
 }
 
 type SwitchKey = keyof Pick<Settings, "pstack" | "desktopSessions">;
@@ -32,23 +32,16 @@ export function availableSwitches(userAgent: string) {
   return /Windows/.test(userAgent) ? SWITCHES.filter((s) => s.key !== "desktopSessions") : SWITCHES;
 }
 
-/** pstack・Claude Desktop の使い方、業務の説明（収集役の指示書）、実行役の自走方針を変える。
- * 収集役・推進役のプロンプトはオートメーションのノードで変える */
-export default function SettingsDialog({ settings, defaults, client, onClose }: SettingsDialogProps) {
-  const [profile, setProfile] = useState(settings.workProfile);
-  const [savedProfile, setSavedProfile] = useState(settings.workProfile);
+/** pstack・Claude Desktop の使い方を変える。業務の説明・自走方針・オートメーション・段階の型は、
+ * ここから入るパーソナライズ設定の対話で、アシスタントに頼んで変える */
+export default function SettingsDialog({ settings, client, onClose, onPersonalize }: SettingsDialogProps) {
   const toggle = useAction();
-  const saveProfile = useAction();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
-
-  const onSaveProfile = async () => {
-    if (await saveProfile.run(() => client.updateSettings({ workProfile: profile }))) setSavedProfile(profile);
-  };
 
   return (
     <>
@@ -91,42 +84,14 @@ export default function SettingsDialog({ settings, defaults, client, onClose }: 
               );
             })}
           </section>
-          <section className="settings-section" aria-label="業務の説明">
-            <h3>業務の説明（work_profile）</h3>
-            <p className="settings-note">
-              収集役はこれだけを読んで、どこを見て何を拾うかを決めます（タスクの出どころ・ルーチン・任せてよいこと・作業ディレクトリ）。空にすると収集しません。初回インタビューで秘書が書き、秘書に頼んでも直せます。
-            </p>
-            <textarea
-              className="prc-input settings-prompt"
-              aria-label="業務の説明"
-              rows={12}
-              placeholder={"## 役割\n## タスクの出どころ\n## ルーチン\n## 任せてよいこと・任せないこと\n## 作業ディレクトリ"}
-              value={profile}
-              onChange={(e) => setProfile(e.target.value)}
-            />
-            {saveProfile.error && (
-              <p className="inline-error" role="alert">
-                保存に失敗しました: {saveProfile.error}
-              </p>
-            )}
-            <div className="settings-actions">
-              <span className="settings-status" role="status">
-                {profile !== savedProfile ? "未保存の変更があります" : ""}
-              </span>
-              <button
-                type="button"
-                className="btn btn-primary btn-s"
-                aria-label="業務の説明を保存"
-                onClick={() => void onSaveProfile()}
-                disabled={profile === savedProfile || saveProfile.pending}
-              >
-                保存
+          <section className="settings-section" aria-label="パーソナライズ設定">
+            <h3>オートメーション</h3>
+            <p className="settings-note">Belphのオートメーションの振る舞いをエージェントと対話しながら変更します。</p>
+            <div>
+              <button type="button" className="btn btn-primary btn-s" onClick={onPersonalize}>
+                パーソナライズ設定
               </button>
             </div>
-          </section>
-          <section className="settings-section" aria-label="実行役の自走方針">
-            <h3>実行役の自走方針</h3>
-            <PromptEditor keys={["autonomy"]} saved={settings.autoPrompts} defaults={defaults} client={client} />
           </section>
         </div>
       </section>

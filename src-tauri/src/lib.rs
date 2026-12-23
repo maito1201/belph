@@ -67,17 +67,14 @@ pub fn run() {
                     }
                 });
                 automaton::spawn(core.clone());
-                // 秘書から話しかけるのは本当の初回（会話が空）だけ。インタビュー途中で再起動しても催促を重ねない
-                let first_launch = core.store.list_chat(1).map(|c| c.is_empty()).unwrap_or(false);
-                if first_launch && let Err(e) = assistant::kickoff(&core).await {
-                    log::error!("secretary kickoff: {e:#}");
-                }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::send_chat,
+            commands::onboarding_say,
+            commands::finish_onboarding,
             commands::decide_approval,
             commands::get_task_events,
             commands::get_pr_check,
