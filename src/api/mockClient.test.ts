@@ -289,7 +289,7 @@ describe("finishOnboarding", () => {
     expect(settings.onboardingDone).toBe(true);
     expect(events["settings-changed"]).toEqual([settings]);
     expect(events["chat-message"]!.map((m) => [m.role, m.text])).toEqual([
-      ["assistant", "初期設定が終わりました。今ある仕事を集めています。集まった仕事はボードに出ます。決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。"],
+      ["assistant", "初期設定が終わりました。今ある仕事を集めています。集まった仕事はボードに出ます。決めた内容は、右下の設定の「設定する」から、いつでも変えられます。"],
       ["activity", "タスクを収集"],
     ]);
     expect(client.calls).toEqual([{ method: "finishOnboarding", args: [] }]);
@@ -299,7 +299,7 @@ describe("finishOnboarding", () => {
     const { client, events } = await firstRun();
     await client.finishOnboarding();
     expect(events["chat-message"]!.map((m) => [m.role, m.text])).toEqual([
-      ["assistant", "初期設定が終わりました。決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。"],
+      ["assistant", "初期設定が終わりました。決めた内容は、右下の設定の「設定する」から、いつでも変えられます。"],
     ]);
   });
 });

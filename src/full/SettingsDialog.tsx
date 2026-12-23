@@ -84,12 +84,12 @@ export default function SettingsDialog({ settings, client, onClose, onPersonaliz
               );
             })}
           </section>
-          <section className="settings-section" aria-label="パーソナライズ設定">
+          <section className="settings-section" aria-label="オートメーション">
             <h3>オートメーション</h3>
             <p className="settings-note">Belphのオートメーションの振る舞いをエージェントと対話しながら変更します。</p>
             <div>
               <button type="button" className="btn btn-primary btn-s" onClick={onPersonalize}>
-                パーソナライズ設定
+                設定する
               </button>
             </div>
           </section>

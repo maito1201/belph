@@ -758,7 +758,7 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       },
     }),
     stages_rest: () => ({ reply: "分かりました。段階は、今の内容のままにします。あとからは、開発の画面でいつでも直せます。" }),
-    question: () => ({ reply: "ここで決めた内容は、あとからパーソナライズ設定でいつでも変えられます。" }),
+    question: () => ({ reply: "ここで決めた内容は、あとから、右下の設定の「設定する」でいつでも変えられます。" }),
     // 困りごとの文から、直す設定を選ぶ
     edit: (text) => {
       if (asksToAdd(text))
@@ -849,7 +849,7 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       const collects = state.settings.workProfile.trim() !== "";
       say(
         "assistant",
-        `初期設定が終わりました。${collects ? "今ある仕事を集めています。集まった仕事はボードに出ます。" : ""}決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。`,
+        `初期設定が終わりました。${collects ? "今ある仕事を集めています。集まった仕事はボードに出ます。" : ""}決めた内容は、右下の設定の「設定する」から、いつでも変えられます。`,
       );
       if (collects) say("activity", "タスクを収集");
       return { ...state.settings };

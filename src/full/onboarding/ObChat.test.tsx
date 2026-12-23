@@ -656,7 +656,7 @@ describe("読む拍の質問", () => {
     await settle();
     expect(probe.ob.beat.id).toBe("8");
     expect(probe.ob.turn).toBe("read");
-    expect(log()).toHaveTextContent("あとからパーソナライズ設定でいつでも変えられます。");
+    expect(log()).toHaveTextContent("あとから、右下の設定の「設定する」でいつでも変えられます。");
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 

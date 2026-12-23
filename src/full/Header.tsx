@@ -196,7 +196,7 @@ export function StatusBar({ snapshot, client, onPersonalize }: StatusBarProps) {
           type="button"
           className="icon-btn statusbar-settings"
           aria-label="設定"
-          title="設定（pstack・Claude Desktop・パーソナライズ設定）"
+          title="設定（pstack・Claude Desktop・オートメーション）"
           aria-haspopup="dialog"
           aria-expanded={settingsOpen}
           disabled={!onPersonalize}

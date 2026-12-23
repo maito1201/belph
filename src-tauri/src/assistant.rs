@@ -151,7 +151,7 @@ pub fn onboarding_say(core: &SharedCore, step: &str, asked: Option<String>, text
 /// 初期設定を終えた時にチャットへ残す一言。collects は、続けて仕事を集めるか
 fn onboarding_finished_message(collects: bool) -> String {
     let collecting = if collects { "今ある仕事を集めています。集まった仕事はボードに出ます。" } else { "" };
-    format!("初期設定が終わりました。{collecting}決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。")
+    format!("初期設定が終わりました。{collecting}決めた内容は、右下の設定の「設定する」から、いつでも変えられます。")
 }
 
 /// 初期設定を終える。先に onboarding_done を保存する（AI エージェントは、これが true になるまで起きない）。
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(s.onboarding_chapter, 4, "ほかの設定は変えない");
         assert_eq!(
             chat(&core),
-            [(ChatRole::Assistant, "初期設定が終わりました。決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。".to_string())]
+            [(ChatRole::Assistant, "初期設定が終わりました。決めた内容は、右下の設定の「設定する」から、いつでも変えられます。".to_string())]
         );
         assert_eq!(sink.names(), [events::SETTINGS_CHANGED, events::CHAT_MESSAGE], "先に done を知らせてから一言を出す");
         let announced = sink.events.lock().unwrap()[0].1.clone();
@@ -740,7 +740,7 @@ mod tests {
             rows[0],
             (
                 ChatRole::Assistant,
-                "初期設定が終わりました。今ある仕事を集めています。集まった仕事はボードに出ます。決めた内容は、右下の設定にあるパーソナライズ設定から、いつでも変えられます。".to_string()
+                "初期設定が終わりました。今ある仕事を集めています。集まった仕事はボードに出ます。決めた内容は、右下の設定の「設定する」から、いつでも変えられます。".to_string()
             )
         );
         assert_eq!(rows[1].0, ChatRole::Activity);

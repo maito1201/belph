@@ -81,17 +81,17 @@ describe("スイッチと設定", () => {
     expect(summary).toHaveTextContent("人へ 2");
   });
 
-  it("設定に業務の説明と自走方針の欄は無く、パーソナライズ設定の説明とボタンがある。Esc で閉じる", async () => {
+  it("設定に業務の説明と自走方針の欄は無く、オートメーションの説明と「設定する」ボタンがある。Esc で閉じる", async () => {
     const { user } = await setup();
     const gear = screen.getByRole("button", { name: "設定" });
-    expect(gear).toHaveAttribute("title", "設定（pstack・Claude Desktop・パーソナライズ設定）");
+    expect(gear).toHaveAttribute("title", "設定（pstack・Claude Desktop・オートメーション）");
     await user.click(gear);
     const dialog = screen.getByRole("dialog", { name: "設定" });
     expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
-    const section = within(dialog).getByRole("region", { name: "パーソナライズ設定" });
+    const section = within(dialog).getByRole("region", { name: "オートメーション" });
     expect(within(section).getByRole("heading", { name: "オートメーション" })).toBeInTheDocument();
     expect(within(section).getByText("Belphのオートメーションの振る舞いをエージェントと対話しながら変更します。")).toBeInTheDocument();
-    expect(within(section).getByRole("button", { name: "パーソナライズ設定" })).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: "設定する" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
     expect(screen.getByRole("region", { name: /^要対応/ })).toBeInTheDocument();
@@ -748,7 +748,7 @@ describe("初期設定とパーソナライズ設定の対話", () => {
   /** 設定からパーソナライズ設定の対話に入り、最初の問いが出るまで待つ */
   async function personalize(user: ReturnType<typeof userEvent.setup>) {
     await user.click(screen.getByRole("button", { name: "設定" }));
-    await user.click(screen.getByRole("button", { name: "パーソナライズ設定" }));
+    await user.click(screen.getByRole("button", { name: "設定する" }));
     await screen.findByText(/^何を変えたいですか？/, undefined, { timeout: 3000 });
   }
   const leave = () => screen.getByRole("button", { name: "ボードに戻る" });
@@ -760,7 +760,7 @@ describe("初期設定とパーソナライズ設定の対話", () => {
     client.emit("workflow-changed", { ...workflow, nodes: workflow.nodes.map((n) => (n.id === "pr_loop" ? { ...n, enabled: false } : n)) });
   };
 
-  it("設定の「パーソナライズ設定」で変更の対話に入り、左上の「ボードに戻る」で戻る。何も変えていなければ、まとめを頼まない", async () => {
+  it("設定の「設定する」で変更の対話に入り、左上の「ボードに戻る」で戻る。何も変えていなければ、まとめを頼まない", async () => {
     const { client, user } = await setup();
     await personalize(user);
     expect(screen.queryByRole("dialog", { name: "設定" })).not.toBeInTheDocument();
