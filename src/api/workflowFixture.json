@@ -1906,7 +1906,7 @@
         "kind": "schedule",
         "title": "5分ごと",
         "x": 16.0,
-        "y": 80.0
+        "y": 160.0
       },
       {
         "config": {},
@@ -1914,8 +1914,8 @@
         "id": "collect",
         "kind": "function",
         "title": "収集",
-        "x": 238.0,
-        "y": 80.0
+        "x": 312.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -1923,8 +1923,8 @@
         "id": "organize",
         "kind": "function",
         "title": "整理",
-        "x": 460.0,
-        "y": 80.0
+        "x": 608.0,
+        "y": 60.0
       },
       {
         "config": {},
@@ -1932,8 +1932,8 @@
         "id": "execute",
         "kind": "function",
         "title": "遂行",
-        "x": 682.0,
-        "y": 80.0
+        "x": 904.0,
+        "y": 60.0
       },
       {
         "config": {},
@@ -1943,7 +1943,7 @@
         "parent": "collect",
         "title": "5分ごとの合図",
         "x": 16.0,
-        "y": 40.0
+        "y": 320.0
       },
       {
         "config": {
@@ -1956,7 +1956,7 @@
         "parent": "collect",
         "title": "チャットで収集を頼まれた",
         "x": 16.0,
-        "y": 340.0
+        "y": 40.0
       },
       {
         "config": {
@@ -1967,8 +1967,8 @@
         "kind": "github_changes",
         "parent": "collect",
         "title": "GitHub で前回から変わったこと",
-        "x": 238.0,
-        "y": 100.0
+        "x": 312.0,
+        "y": 240.0
       },
       {
         "config": {
@@ -1993,8 +1993,8 @@
         "kind": "filter",
         "parent": "collect",
         "title": "チケットの無い PR・Issue の変化？",
-        "x": 460.0,
-        "y": 220.0
+        "x": 608.0,
+        "y": 120.0
       },
       {
         "config": {},
@@ -2003,8 +2003,8 @@
         "kind": "fn_output",
         "parent": "collect",
         "title": "GitHub の変化",
-        "x": 682.0,
-        "y": 40.0
+        "x": 904.0,
+        "y": 180.0
       },
       {
         "config": {},
@@ -2013,8 +2013,8 @@
         "kind": "fn_output",
         "parent": "collect",
         "title": "変化が無かった",
-        "x": 682.0,
-        "y": 160.0
+        "x": 904.0,
+        "y": 320.0
       },
       {
         "config": {
@@ -2034,8 +2034,8 @@
         "kind": "agent",
         "parent": "collect",
         "title": "収集役: 新しい仕事を拾ってチケットにする",
-        "x": 682.0,
-        "y": 300.0
+        "x": 904.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -2045,7 +2045,7 @@
         "parent": "organize",
         "title": "GitHub の変化",
         "x": 16.0,
-        "y": 40.0
+        "y": 440.0
       },
       {
         "config": {},
@@ -2055,7 +2055,7 @@
         "parent": "organize",
         "title": "5分ごとの見回り",
         "x": 16.0,
-        "y": 220.0
+        "y": 800.0
       },
       {
         "config": {},
@@ -2065,7 +2065,7 @@
         "parent": "organize",
         "title": "変化が無かった",
         "x": 16.0,
-        "y": 400.0
+        "y": 620.0
       },
       {
         "config": {},
@@ -2074,8 +2074,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "GitHub の変化に応じる",
-        "x": 238.0,
-        "y": 40.0
+        "x": 312.0,
+        "y": 400.0
       },
       {
         "config": {},
@@ -2084,8 +2084,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "待っていたことが起きた仕事を再開させる",
-        "x": 238.0,
-        "y": 220.0
+        "x": 312.0,
+        "y": 760.0
       },
       {
         "config": {},
@@ -2094,8 +2094,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "新しい仕事を始める（踏む段階を決めてから）",
-        "x": 238.0,
-        "y": 400.0
+        "x": 608.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -2104,8 +2104,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "PR レビューを回す",
-        "x": 460.0,
-        "y": 40.0
+        "x": 312.0,
+        "y": 240.0
       },
       {
         "config": {},
@@ -2114,8 +2114,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "止まった仕事の次の一手を決める",
-        "x": 460.0,
-        "y": 220.0
+        "x": 608.0,
+        "y": 840.0
       },
       {
         "config": {},
@@ -2124,8 +2124,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "エラーで止まった仕事をやり直す",
-        "x": 460.0,
-        "y": 400.0
+        "x": 608.0,
+        "y": 200.0
       },
       {
         "config": {},
@@ -2134,8 +2134,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "推進役に判断させる",
-        "x": 682.0,
-        "y": 40.0
+        "x": 904.0,
+        "y": 600.0
       },
       {
         "config": {},
@@ -2144,8 +2144,8 @@
         "kind": "function",
         "parent": "organize",
         "title": "静かな時に、進められることを探す",
-        "x": 682.0,
-        "y": 220.0
+        "x": 312.0,
+        "y": 580.0
       },
       {
         "config": {},
@@ -2154,8 +2154,8 @@
         "kind": "fn_output",
         "parent": "organize",
         "title": "実行役に作業させるチケット",
-        "x": 682.0,
-        "y": 400.0
+        "x": 904.0,
+        "y": 280.0
       },
       {
         "config": {},
@@ -2165,7 +2165,7 @@
         "parent": "route_changes",
         "title": "GitHub の変化",
         "x": 16.0,
-        "y": 40.0
+        "y": 120.0
       },
       {
         "config": {
@@ -2189,8 +2189,8 @@
         "kind": "filter",
         "parent": "route_changes",
         "title": "変化した PR・Issue を扱うチケットがある？",
-        "x": 16.0,
-        "y": 200.0
+        "x": 312.0,
+        "y": 120.0
       },
       {
         "config": {
@@ -2224,8 +2224,8 @@
         "kind": "filter",
         "parent": "route_changes",
         "title": "CI 失敗・修正の依頼・コンフリクトで、担当が AI？",
-        "x": 238.0,
-        "y": 200.0
+        "x": 608.0,
+        "y": 100.0
       },
       {
         "config": {
@@ -2237,8 +2237,8 @@
         "kind": "task_action",
         "parent": "route_changes",
         "title": "直す指示を決める（CI の失敗・修正の依頼・コンフリクト）",
-        "x": 460.0,
-        "y": 110.0
+        "x": 904.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -2247,8 +2247,8 @@
         "kind": "fn_output",
         "parent": "route_changes",
         "title": "実行役に直させる",
-        "x": 682.0,
-        "y": 110.0
+        "x": 1200.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -2257,8 +2257,8 @@
         "kind": "fn_output",
         "parent": "route_changes",
         "title": "推進役に判断させる",
-        "x": 460.0,
-        "y": 290.0
+        "x": 1200.0,
+        "y": 180.0
       },
       {
         "config": {},
@@ -2268,7 +2268,7 @@
         "parent": "waiting",
         "title": "5分ごとの見回り",
         "x": 16.0,
-        "y": 40.0
+        "y": 180.0
       },
       {
         "config": {
@@ -2282,8 +2282,8 @@
         "kind": "find_tasks",
         "parent": "waiting",
         "title": "ブロックのチケットを全部見る",
-        "x": 16.0,
-        "y": 200.0
+        "x": 312.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -2300,8 +2300,8 @@
         "kind": "filter",
         "parent": "waiting",
         "title": "待っていたマージ・クローズ・CI 成功が起きた？",
-        "x": 238.0,
-        "y": 200.0
+        "x": 608.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -2321,8 +2321,8 @@
         "kind": "filter",
         "parent": "waiting",
         "title": "担当が AI？",
-        "x": 460.0,
-        "y": 200.0
+        "x": 904.0,
+        "y": 160.0
       },
       {
         "config": {
@@ -2334,8 +2334,8 @@
         "kind": "task_action",
         "parent": "waiting",
         "title": "続きの指示を決める（待っていたことが起きた）",
-        "x": 682.0,
-        "y": 40.0
+        "x": 1200.0,
+        "y": 100.0
       },
       {
         "config": {},
@@ -2344,8 +2344,8 @@
         "kind": "fn_output",
         "parent": "waiting",
         "title": "実行役に続きをさせる",
-        "x": 682.0,
-        "y": 190.0
+        "x": 1496.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -2354,8 +2354,8 @@
         "kind": "fn_output",
         "parent": "waiting",
         "title": "担当が AI でない（次の一手を決める）",
-        "x": 682.0,
-        "y": 340.0
+        "x": 1496.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -2368,7 +2368,7 @@
         "parent": "starting",
         "title": "10秒ごと",
         "x": 16.0,
-        "y": 40.0
+        "y": 80.0
       },
       {
         "config": {
@@ -2381,8 +2381,8 @@
         "kind": "find_tasks",
         "parent": "starting",
         "title": "新着のチケットを見つける（人・秘書・収集役が作ったチケット）",
-        "x": 16.0,
-        "y": 190.0
+        "x": 312.0,
+        "y": 80.0
       },
       {
         "config": {
@@ -2401,8 +2401,8 @@
         "kind": "filter",
         "parent": "starting",
         "title": "担当が AI（バックグラウンド）？",
-        "x": 238.0,
-        "y": 190.0
+        "x": 608.0,
+        "y": 80.0
       },
       {
         "config": {
@@ -2419,8 +2419,8 @@
         "kind": "filter",
         "parent": "starting",
         "title": "踏む段階が決まっている？",
-        "x": 460.0,
-        "y": 190.0
+        "x": 904.0,
+        "y": 60.0
       },
       {
         "config": {},
@@ -2429,8 +2429,8 @@
         "kind": "fn_output",
         "parent": "starting",
         "title": "実行役に着手させる",
-        "x": 682.0,
-        "y": 190.0
+        "x": 1792.0,
+        "y": 40.0
       },
       {
         "config": {
@@ -2448,8 +2448,8 @@
         "kind": "agent",
         "parent": "starting",
         "title": "計画役: この仕事が踏む段階を決める",
-        "x": 238.0,
-        "y": 380.0
+        "x": 1200.0,
+        "y": 120.0
       },
       {
         "config": {
@@ -2466,8 +2466,8 @@
         "kind": "filter",
         "parent": "starting",
         "title": "計画役が段階を決めた？",
-        "x": 460.0,
-        "y": 380.0
+        "x": 1496.0,
+        "y": 120.0
       },
       {
         "config": {},
@@ -2477,7 +2477,7 @@
         "parent": "pr_loop",
         "title": "GitHub の変化",
         "x": 16.0,
-        "y": 40.0
+        "y": 80.0
       },
       {
         "config": {},
@@ -2486,7 +2486,7 @@
         "kind": "function",
         "parent": "pr_loop",
         "title": "① push されたらレビューに出す・閉じたら片付ける",
-        "x": 238.0,
+        "x": 312.0,
         "y": 40.0
       },
       {
@@ -2496,8 +2496,8 @@
         "kind": "function",
         "parent": "pr_loop",
         "title": "② レビューの結論を振り分ける",
-        "x": 460.0,
-        "y": 40.0
+        "x": 312.0,
+        "y": 200.0
       },
       {
         "config": {},
@@ -2506,8 +2506,8 @@
         "kind": "function",
         "parent": "pr_loop",
         "title": "③ 修正が終わったらレビューし直す",
-        "x": 682.0,
-        "y": 40.0
+        "x": 312.0,
+        "y": 360.0
       },
       {
         "config": {},
@@ -2516,8 +2516,8 @@
         "kind": "fn_output",
         "parent": "pr_loop",
         "title": "実行役にレビュー・修正させる",
-        "x": 682.0,
-        "y": 220.0
+        "x": 608.0,
+        "y": 240.0
       },
       {
         "config": {},
@@ -2527,7 +2527,7 @@
         "parent": "pr_changes",
         "title": "GitHub の変化",
         "x": 16.0,
-        "y": 130.0
+        "y": 60.0
       },
       {
         "config": {
@@ -2546,7 +2546,7 @@
         "kind": "filter",
         "parent": "pr_changes",
         "title": "自分の PR に新しい push があった？",
-        "x": 238.0,
+        "x": 312.0,
         "y": 40.0
       },
       {
@@ -2558,7 +2558,7 @@
         "kind": "task_action",
         "parent": "pr_changes",
         "title": "その head のレビューのチケットを作る",
-        "x": 460.0,
+        "x": 608.0,
         "y": 40.0
       },
       {
@@ -2568,7 +2568,7 @@
         "kind": "fn_output",
         "parent": "pr_changes",
         "title": "実行役にレビューさせる",
-        "x": 682.0,
+        "x": 904.0,
         "y": 40.0
       },
       {
@@ -2588,8 +2588,8 @@
         "kind": "filter",
         "parent": "pr_changes",
         "title": "PR がマージかクローズされた？",
-        "x": 238.0,
-        "y": 220.0
+        "x": 312.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -2600,8 +2600,8 @@
         "kind": "task_action",
         "parent": "pr_changes",
         "title": "レビューと修正のチケットを閉じる",
-        "x": 460.0,
-        "y": 220.0
+        "x": 608.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -2613,7 +2613,7 @@
         "parent": "review_result",
         "title": "レビューが終わった",
         "x": 16.0,
-        "y": 40.0
+        "y": 120.0
       },
       {
         "config": {
@@ -2630,8 +2630,8 @@
         "kind": "filter",
         "parent": "review_result",
         "title": "レビュー中に新しい push があった？",
-        "x": 238.0,
-        "y": 40.0
+        "x": 312.0,
+        "y": 120.0
       },
       {
         "config": {
@@ -2642,8 +2642,8 @@
         "kind": "task_action",
         "parent": "review_result",
         "title": "新しい head でレビューし直させる",
-        "x": 460.0,
-        "y": 40.0
+        "x": 608.0,
+        "y": 60.0
       },
       {
         "config": {
@@ -2662,8 +2662,8 @@
         "kind": "filter",
         "parent": "review_result",
         "title": "直す項目がある？",
-        "x": 238.0,
-        "y": 170.0
+        "x": 608.0,
+        "y": 240.0
       },
       {
         "config": {
@@ -2680,8 +2680,8 @@
         "kind": "filter",
         "parent": "review_result",
         "title": "直させたのが3回未満？",
-        "x": 460.0,
-        "y": 170.0
+        "x": 904.0,
+        "y": 220.0
       },
       {
         "config": {
@@ -2692,8 +2692,8 @@
         "kind": "task_action",
         "parent": "review_result",
         "title": "修正のチケットを作る（指摘を直させる）",
-        "x": 682.0,
-        "y": 170.0
+        "x": 1200.0,
+        "y": 120.0
       },
       {
         "config": {},
@@ -2702,7 +2702,7 @@
         "kind": "fn_output",
         "parent": "review_result",
         "title": "実行役にレビュー・修正させる",
-        "x": 682.0,
+        "x": 1496.0,
         "y": 40.0
       },
       {
@@ -2715,8 +2715,8 @@
         "kind": "task_action",
         "parent": "review_result",
         "title": "人に回す（直しても通らない）",
-        "x": 682.0,
-        "y": 300.0
+        "x": 1200.0,
+        "y": 260.0
       },
       {
         "config": {
@@ -2735,8 +2735,8 @@
         "kind": "filter",
         "parent": "review_result",
         "title": "項目の結果を出さずに終わった？",
-        "x": 238.0,
-        "y": 300.0
+        "x": 904.0,
+        "y": 420.0
       },
       {
         "config": {
@@ -2748,8 +2748,8 @@
         "kind": "task_action",
         "parent": "review_result",
         "title": "人に回す（結果が無い）",
-        "x": 460.0,
-        "y": 360.0
+        "x": 1200.0,
+        "y": 400.0
       },
       {
         "config": {
@@ -2766,8 +2766,8 @@
         "kind": "filter",
         "parent": "review_result",
         "title": "人にしか確かめられない項目が残っている？",
-        "x": 238.0,
-        "y": 430.0
+        "x": 1200.0,
+        "y": 540.0
       },
       {
         "config": {
@@ -2779,8 +2779,8 @@
         "kind": "task_action",
         "parent": "review_result",
         "title": "人に回す（人の確認だけ残る）",
-        "x": 460.0,
-        "y": 480.0
+        "x": 1496.0,
+        "y": 520.0
       },
       {
         "config": {
@@ -2792,7 +2792,7 @@
         "parent": "fix_result",
         "title": "PR の修正が終わった",
         "x": 16.0,
-        "y": 100.0
+        "y": 60.0
       },
       {
         "config": {
@@ -2811,8 +2811,8 @@
         "kind": "filter",
         "parent": "fix_result",
         "title": "修正が完了で終わった？",
-        "x": 238.0,
-        "y": 100.0
+        "x": 312.0,
+        "y": 60.0
       },
       {
         "config": {
@@ -2823,7 +2823,7 @@
         "kind": "task_action",
         "parent": "fix_result",
         "title": "レビューし直させる（同じ head でも）",
-        "x": 460.0,
+        "x": 608.0,
         "y": 40.0
       },
       {
@@ -2836,8 +2836,8 @@
         "kind": "task_action",
         "parent": "fix_result",
         "title": "人に回す（修正の取り下げ）",
-        "x": 460.0,
-        "y": 190.0
+        "x": 608.0,
+        "y": 180.0
       },
       {
         "config": {},
@@ -2846,7 +2846,7 @@
         "kind": "fn_output",
         "parent": "fix_result",
         "title": "実行役にレビューし直させる",
-        "x": 682.0,
+        "x": 904.0,
         "y": 40.0
       },
       {
@@ -2859,7 +2859,7 @@
         "parent": "collect",
         "title": "PR の修正が終わったらすぐ見る",
         "x": 16.0,
-        "y": 190.0
+        "y": 180.0
       },
       {
         "config": {
@@ -2882,7 +2882,7 @@
         "parent": "stopped",
         "title": "待っていたことが起きた（担当が人）",
         "x": 16.0,
-        "y": 220.0
+        "y": 180.0
       },
       {
         "config": {
@@ -2937,8 +2937,8 @@
         "kind": "filter",
         "parent": "stopped",
         "title": "他の仕組みや人が扱っていないチケット？",
-        "x": 238.0,
-        "y": 130.0
+        "x": 312.0,
+        "y": 120.0
       },
       {
         "config": {
@@ -2955,8 +2955,8 @@
         "kind": "filter",
         "parent": "stopped",
         "title": "AI が再開させたのが2回未満？",
-        "x": 460.0,
-        "y": 130.0
+        "x": 608.0,
+        "y": 100.0
       },
       {
         "config": {},
@@ -2965,7 +2965,7 @@
         "kind": "fn_output",
         "parent": "stopped",
         "title": "推進役に判断させる",
-        "x": 682.0,
+        "x": 904.0,
         "y": 40.0
       },
       {
@@ -2977,8 +2977,8 @@
         "kind": "task_action",
         "parent": "stopped",
         "title": "人に回す",
-        "x": 682.0,
-        "y": 220.0
+        "x": 904.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -3012,8 +3012,8 @@
         "kind": "filter",
         "parent": "retrying",
         "title": "一時的なエラーで、やり直しが3回未満？",
-        "x": 16.0,
-        "y": 200.0
+        "x": 312.0,
+        "y": 40.0
       },
       {
         "config": {
@@ -3025,8 +3025,8 @@
         "kind": "task_action",
         "parent": "retrying",
         "title": "やり直す時刻を決める（2・4・8分後）",
-        "x": 238.0,
-        "y": 200.0
+        "x": 608.0,
+        "y": 40.0
       },
       {
         "config": {
@@ -3038,8 +3038,8 @@
         "kind": "task_action",
         "parent": "retrying",
         "title": "やり直しの指示を決める（エラーの続きから）",
-        "x": 460.0,
-        "y": 200.0
+        "x": 904.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -3048,8 +3048,8 @@
         "kind": "fn_output",
         "parent": "retrying",
         "title": "実行役にやり直させる",
-        "x": 682.0,
-        "y": 200.0
+        "x": 1200.0,
+        "y": 40.0
       },
       {
         "config": {},
@@ -3069,7 +3069,7 @@
         "parent": "pushing",
         "title": "止まったチケット",
         "x": 16.0,
-        "y": 220.0
+        "y": 180.0
       },
       {
         "config": {
@@ -3088,7 +3088,7 @@
         "kind": "filter",
         "parent": "pushing",
         "title": "段階を踏む仕事の変化？",
-        "x": 238.0,
+        "x": 312.0,
         "y": 40.0
       },
       {
@@ -3108,8 +3108,8 @@
         "kind": "filter",
         "parent": "pushing",
         "title": "段階を踏む仕事？",
-        "x": 238.0,
-        "y": 220.0
+        "x": 312.0,
+        "y": 180.0
       },
       {
         "config": {
@@ -3131,7 +3131,7 @@
         "kind": "agent",
         "parent": "pushing",
         "title": "開発の推進役: 受け入れ要件から次の一手を決める",
-        "x": 460.0,
+        "x": 608.0,
         "y": 40.0
       },
       {
@@ -3154,8 +3154,8 @@
         "kind": "agent",
         "parent": "pushing",
         "title": "推進役: 止まったチケットを AI が進めるか人に回す",
-        "x": 460.0,
-        "y": 220.0
+        "x": 608.0,
+        "y": 180.0
       },
       {
         "config": {},
@@ -3175,7 +3175,7 @@
         "parent": "idle",
         "title": "変化があった（数え直す）",
         "x": 16.0,
-        "y": 220.0
+        "y": 180.0
       },
       {
         "config": {
@@ -3187,8 +3187,8 @@
         "kind": "counter",
         "parent": "idle",
         "title": "変化なしが12回（1時間）続いた",
-        "x": 238.0,
-        "y": 130.0
+        "x": 312.0,
+        "y": 100.0
       },
       {
         "config": {
@@ -3210,8 +3210,8 @@
         "kind": "agent",
         "parent": "idle",
         "title": "見直し役: 静かな時に進められることを探す",
-        "x": 460.0,
-        "y": 130.0
+        "x": 608.0,
+        "y": 100.0
       },
       {
         "config": {},
@@ -3232,7 +3232,7 @@
         "kind": "gate",
         "parent": "execute",
         "title": "遂行の条件を満たすまで待つ",
-        "x": 238.0,
+        "x": 312.0,
         "y": 40.0
       },
       {
@@ -3242,7 +3242,7 @@
         "kind": "stages",
         "parent": "execute",
         "title": "再開の指示に、今の段階と残りの受け入れ要件を添える",
-        "x": 460.0,
+        "x": 608.0,
         "y": 40.0
       },
       {
@@ -3255,7 +3255,7 @@
         "kind": "agent",
         "parent": "execute",
         "title": "実行役: チケットの会話で作業する",
-        "x": 682.0,
+        "x": 904.0,
         "y": 40.0
       }
     ]

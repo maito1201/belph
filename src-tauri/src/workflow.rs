@@ -1094,10 +1094,15 @@ fn kind_id(kind: NodeKind) -> String {
     serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-// 足すノードの置き場所。列と行の間隔は既定の図と同じ（どの階層も4列）。ノードの大きさは画面の図と同じ
-const SLOT_X: [f64; 4] = [16.0, 238.0, 460.0, 682.0];
+// 図の列の位置と間隔。ノードの間を、線の曲がりと出口の名前（はい・いいえ）が収まる幅だけ空ける
+const COL_X: f64 = 16.0;
+const COL_PITCH: f64 = 296.0;
+// 足すノードの置き場所。列の間隔は既定の図と同じ。ノードの大きさは画面の図と同じ
+const SLOT_X: [f64; 4] = [COL_X, COL_X + COL_PITCH, COL_X + COL_PITCH * 2.0, COL_X + COL_PITCH * 3.0];
 const SLOT_Y: f64 = 40.0;
 const SLOT_ROW: f64 = 180.0;
+/// 足すノードと、上下のノードの間に空ける幅
+const SLOT_GAP: f64 = 24.0;
 const NODE_W: f64 = 208.0;
 const NODE_H: f64 = 96.0;
 const FN_PORTS_TOP: f64 = 84.0;
@@ -1114,10 +1119,10 @@ impl Workflow {
         NODE_H.max(FN_PORTS_TOP + FN_PORT_ROW * ports as f64 + 8.0)
     }
 
-    /// 階層 parent の中で、どのノードにも重ならない最初の置き場所（左上から右へ、行が埋まったら下の行へ）
+    /// 階層 parent の中で、どのノードにも重ならず、上下に間が空く最初の置き場所（左上から右へ、行が埋まったら下の行へ）
     fn free_slot(&self, parent: &str) -> (f64, f64) {
         let here: Vec<(&Node, f64)> = self.nodes.iter().filter(|n| n.parent == parent).map(|n| (n, self.height(n))).collect();
-        let free = |x: f64, y: f64| !here.iter().any(|(n, h)| (n.x - x).abs() < NODE_W && y < n.y + h && n.y < y + NODE_H);
+        let free = |x: f64, y: f64| !here.iter().any(|(n, h)| (n.x - x).abs() < NODE_W && y < n.y + h + SLOT_GAP && n.y < y + NODE_H + SLOT_GAP);
         let mut y = SLOT_Y;
         loop {
             if let Some(x) = SLOT_X.into_iter().find(|x| free(*x, y)) {
@@ -1353,16 +1358,15 @@ fn rule(field: &str, op: &str, value: Value) -> Value {
 pub fn default_workflow() -> Workflow {
     use crate::prompts;
     use NodeKind as K;
-    // 列の位置。4列（C0〜C3）が、既定の幅のウィンドウの図の領域（幅 910）に横スクロールなしで収まる間隔。
-    // どの階層も4列に収める。5つの部品が続く流れは、きっかけ（入口）を左上に置いて、その下から右へ進める
-    const C0: f64 = 16.0;
-    const C1: f64 = 238.0;
-    const C2: f64 = 460.0;
-    const C3: f64 = 682.0;
-    // 行の位置（ファンクションを縦に3つ並べても、図の領域の高さ 640 に収まる間隔）
-    const R0: f64 = 40.0;
-    const R1: f64 = 220.0;
-    const R2: f64 = 400.0;
+    // 列の位置。処理が進むごとに1列右へ置き、列の番号が順番になる。行の位置は、線どうしの交わりが少なく、
+    // 線がほかのノードの上を通らない高さ（上を通らないことは workflowGraph.test.ts が確かめる）。広い階層は、画面が縮めて全体を出す
+    const C0: f64 = COL_X;
+    const C1: f64 = COL_X + COL_PITCH;
+    const C2: f64 = COL_X + COL_PITCH * 2.0;
+    const C3: f64 = COL_X + COL_PITCH * 3.0;
+    const C4: f64 = COL_X + COL_PITCH * 4.0;
+    const C5: f64 = COL_X + COL_PITCH * 5.0;
+    const C6: f64 = COL_X + COL_PITCH * 6.0;
     let n = |id: &str, kind, title: &str, config: Value, x, y| Node {
         id: id.into(),
         kind,
@@ -1388,10 +1392,10 @@ pub fn default_workflow() -> Workflow {
 
     // ==== 最上位: 5分ごとに集め、チケットごとに次の一手を決め、決まったチケットを実行役に作業させる ====
     nodes.extend([
-        n("every_5min", K::Schedule, "5分ごと", json!({ "every": 5, "unit": "min" }), C0, 80.0),
-        func("collect", "収集", C1, 80.0),
-        func("organize", "整理", C2, 80.0),
-        func("execute", "遂行", C3, 80.0),
+        n("every_5min", K::Schedule, "5分ごと", json!({ "every": 5, "unit": "min" }), C0, 160.0),
+        func("collect", "収集", C1, 40.0),
+        func("organize", "整理", C2, 60.0),
+        func("execute", "遂行", C3, 60.0),
     ]);
     edges.extend([
         into("every_5min", "out", "collect", "c_tick"),
@@ -1407,9 +1411,9 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "collect",
         vec![
-            input("c_tick", "5分ごとの合図", C0, R0),
-            n("requested", K::Event, "チャットで収集を頼まれた", json!({ "event": "requested", "note": prompts::DEFAULT_NOTE_REQUESTED }), C0, 340.0),
-            n("github", K::GithubChanges, "GitHub で前回から変わったこと", json!({ "note": "GitHub で変化があった" }), C1, 100.0),
+            input("c_tick", "5分ごとの合図", C0, 320.0),
+            n("requested", K::Event, "チャットで収集を頼まれた", json!({ "event": "requested", "note": prompts::DEFAULT_NOTE_REQUESTED }), C0, 40.0),
+            n("github", K::GithubChanges, "GitHub で前回から変わったこと", json!({ "note": "GitHub で変化があった" }), C1, 240.0),
             // チケットの無い PR・Issue の変化は、新しい仕事かもしれないので収集役へ
             n(
                 "new_work",
@@ -1417,10 +1421,10 @@ pub fn default_workflow() -> Workflow {
                 "チケットの無い PR・Issue の変化？",
                 json!({ "rules": [rule("has_task", "is_false", off.clone()), rule("change", "not_in", json!(["pr_new_head", "pr_closed"]))] }),
                 C2,
-                220.0,
+                120.0,
             ),
-            output("c_changes", "GitHub の変化", C3, R0),
-            output("c_none", "変化が無かった", C3, 160.0),
+            output("c_changes", "GitHub の変化", C3, 180.0),
+            output("c_none", "変化が無かった", C3, 320.0),
             n(
                 "collector",
                 K::Agent,
@@ -1431,7 +1435,7 @@ pub fn default_workflow() -> Workflow {
                     "tools": ["list_tasks", "get_task", "create_task", "update_task", "get_profile", "approve"],
                 }),
                 C3,
-                300.0,
+                40.0,
             ),
         ],
     ));
@@ -1446,22 +1450,22 @@ pub fn default_workflow() -> Workflow {
     ]);
 
     // ==== 整理: チケットごとに次の一手を決める。何が起きてチケットを見ることになったかで、ファンクションを分ける ====
-    // 左の列は「外から来る合図」、中の2列は「決める」ファンクション、右の列は決めた先（AI に判断させる・実行役に作業させる）
+    // 左の列は「外から来る合図」、中の2列は「決める」ファンクション、右の列は決めた先（実行役に作業させる・推進役に判断させる）
     nodes.extend(inside(
         "organize",
         vec![
-            input("o_changes", "GitHub の変化", C0, R0),
-            input("o_patrol", "5分ごとの見回り", C0, R1),
-            input("o_none", "変化が無かった", C0, R2),
-            func("route_changes", "GitHub の変化に応じる", C1, R0),
-            func("waiting", "待っていたことが起きた仕事を再開させる", C1, R1),
-            func("starting", "新しい仕事を始める（踏む段階を決めてから）", C1, R2),
-            func("pr_loop", "PR レビューを回す", C2, R0),
-            func("stopped", "止まった仕事の次の一手を決める", C2, R1),
-            func("retrying", "エラーで止まった仕事をやり直す", C2, R2),
-            func("pushing", "推進役に判断させる", C3, R0),
-            func("idle", "静かな時に、進められることを探す", C3, R1),
-            output("o_run", "実行役に作業させるチケット", C3, R2),
+            input("o_changes", "GitHub の変化", C0, 440.0),
+            input("o_patrol", "5分ごとの見回り", C0, 800.0),
+            input("o_none", "変化が無かった", C0, 620.0),
+            func("route_changes", "GitHub の変化に応じる", C1, 400.0),
+            func("waiting", "待っていたことが起きた仕事を再開させる", C1, 760.0),
+            func("starting", "新しい仕事を始める（踏む段階を決めてから）", C2, 40.0),
+            func("pr_loop", "PR レビューを回す", C1, 240.0),
+            func("stopped", "止まった仕事の次の一手を決める", C2, 840.0),
+            func("retrying", "エラーで止まった仕事をやり直す", C2, 200.0),
+            func("pushing", "推進役に判断させる", C3, 600.0),
+            func("idle", "静かな時に、進められることを探す", C1, 580.0),
+            output("o_run", "実行役に作業させるチケット", C3, 280.0),
         ],
     ));
     edges.extend([
@@ -1486,14 +1490,14 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "route_changes",
         vec![
-            input("rc_in", "GitHub の変化", C0, R0),
+            input("rc_in", "GitHub の変化", C0, 120.0),
             n(
                 "task_change",
                 K::Filter,
                 "変化した PR・Issue を扱うチケットがある？",
                 json!({ "rules": [rule("has_task", "is_true", off.clone()), rule("change", "not_in", json!(["pr_new_head"]))] }),
-                C0,
-                200.0,
+                C1,
+                120.0,
             ),
             n(
                 "fixable",
@@ -1504,12 +1508,12 @@ pub fn default_workflow() -> Workflow {
                     rule("executor", "in", json!(["background", "desktop"])),
                     rule("running", "is_false", off.clone()),
                 ] }),
-                C1,
-                200.0,
+                C2,
+                100.0,
             ),
-            n("fix_it", K::TaskAction, "直す指示を決める（CI の失敗・修正の依頼・コンフリクト）", json!({ "op": "instruct", "instructions": prompts::WORKER_FIX_PROMPT }), C2, 110.0),
-            output("rc_fix", "実行役に直させる", C3, 110.0),
-            output("rc_push", "推進役に判断させる", C2, 290.0),
+            n("fix_it", K::TaskAction, "直す指示を決める（CI の失敗・修正の依頼・コンフリクト）", json!({ "op": "instruct", "instructions": prompts::WORKER_FIX_PROMPT }), C3, 40.0),
+            output("rc_fix", "実行役に直させる", C4, 40.0),
+            output("rc_push", "推進役に判断させる", C4, 180.0),
         ],
     ));
     edges.extend([
@@ -1524,13 +1528,13 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "waiting",
         vec![
-            input("w_tick", "5分ごとの見回り", C0, R0),
-            n("blocked", K::FindTasks, "ブロックのチケットを全部見る", json!({ "statuses": ["blocked"], "note": "待っていたことが起きたが、担当が AI ではない" }), C0, 200.0),
-            n("watch_met", K::Filter, "待っていたマージ・クローズ・CI 成功が起きた？", json!({ "rules": [rule("watch_met", "is_true", off.clone())] }), C1, 200.0),
-            n("ai_task", K::Filter, "担当が AI？", json!({ "rules": [rule("executor", "in", json!(["background", "desktop"]))] }), C2, 200.0),
-            n("continue_work", K::TaskAction, "続きの指示を決める（待っていたことが起きた）", json!({ "op": "instruct", "instructions": prompts::WORKER_WATCH_PROMPT }), C3, R0),
-            output("w_continue", "実行役に続きをさせる", C3, 190.0),
-            output("w_human", "担当が AI でない（次の一手を決める）", C3, 340.0),
+            input("w_tick", "5分ごとの見回り", C0, 180.0),
+            n("blocked", K::FindTasks, "ブロックのチケットを全部見る", json!({ "statuses": ["blocked"], "note": "待っていたことが起きたが、担当が AI ではない" }), C1, 180.0),
+            n("watch_met", K::Filter, "待っていたマージ・クローズ・CI 成功が起きた？", json!({ "rules": [rule("watch_met", "is_true", off.clone())] }), C2, 180.0),
+            n("ai_task", K::Filter, "担当が AI？", json!({ "rules": [rule("executor", "in", json!(["background", "desktop"]))] }), C3, 160.0),
+            n("continue_work", K::TaskAction, "続きの指示を決める（待っていたことが起きた）", json!({ "op": "instruct", "instructions": prompts::WORKER_WATCH_PROMPT }), C4, 100.0),
+            output("w_continue", "実行役に続きをさせる", C5, 40.0),
+            output("w_human", "担当が AI でない（次の一手を決める）", C5, 180.0),
         ],
     ));
     edges.extend([
@@ -1548,22 +1552,22 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "starting",
         vec![
-            n("every_10sec", K::Schedule, "10秒ごと", json!({ "every": 10, "unit": "sec" }), C0, R0),
-            n("todo", K::FindTasks, "新着のチケットを見つける（人・秘書・収集役が作ったチケット）", json!({ "statuses": ["todo"] }), C0, 190.0),
-            n("startable", K::Filter, "担当が AI（バックグラウンド）？", json!({ "rules": [rule("executor", "in", json!(["background"]))] }), C1, 190.0),
-            n("planned", K::Filter, "踏む段階が決まっている？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C2, 190.0),
-            output("s_out", "実行役に着手させる", C3, 190.0),
+            n("every_10sec", K::Schedule, "10秒ごと", json!({ "every": 10, "unit": "sec" }), C0, 80.0),
+            n("todo", K::FindTasks, "新着のチケットを見つける（人・秘書・収集役が作ったチケット）", json!({ "statuses": ["todo"] }), C1, 80.0),
+            n("startable", K::Filter, "担当が AI（バックグラウンド）？", json!({ "rules": [rule("executor", "in", json!(["background"]))] }), C2, 80.0),
+            n("planned", K::Filter, "踏む段階が決まっている？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C3, 60.0),
+            output("s_out", "実行役に着手させる", C6, 40.0),
             n(
                 "planner",
                 K::Agent,
                 "計画役: この仕事が踏む段階を決める",
                 json!({ "system": prompts::default_planner(), "prompt": prompts::DEFAULT_PLANNER_PROMPT, "tools": ["get_task", "plan_task", "get_profile", "approve"] }),
-                C1,
-                380.0,
+                C4,
+                120.0,
             ),
             // 計画役が終わると、渡したチケットが出口から流れてくる。決まっていれば、次の見回りを待たずに着手へ
             // （決まっていなければここで止まり、次の見回りで計画役の手前から人に回る）
-            n("decided", K::Filter, "計画役が段階を決めた？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C2, 380.0),
+            n("decided", K::Filter, "計画役が段階を決めた？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C5, 120.0),
         ],
     ));
     edges.extend([
@@ -1577,15 +1581,15 @@ pub fn default_workflow() -> Workflow {
     ]);
 
     // ---- 整理 › PR レビューを回す: push → レビュー → 結論 → 修正 → レビューし直し、の輪。ここで作った（新着にした）レビュー・修正のチケットは、
-    //      出口から遂行へ流れて、実行役の枠で動く（10秒ごとの見回りは待たない）。左から順に輪を回る ----
+    //      出口から遂行へ流れて、実行役の枠で動く（10秒ごとの見回りは待たない）。上から①②③の順に輪を回る ----
     nodes.extend(inside(
         "pr_loop",
         vec![
-            input("pr_in", "GitHub の変化", C0, R0),
-            func("pr_changes", "① push されたらレビューに出す・閉じたら片付ける", C1, R0),
-            func("review_result", "② レビューの結論を振り分ける", C2, R0),
-            func("fix_result", "③ 修正が終わったらレビューし直す", C3, R0),
-            output("pr_run", "実行役にレビュー・修正させる", C3, R1),
+            input("pr_in", "GitHub の変化", C0, 80.0),
+            func("pr_changes", "① push されたらレビューに出す・閉じたら片付ける", C1, 40.0),
+            func("review_result", "② レビューの結論を振り分ける", C1, 200.0),
+            func("fix_result", "③ 修正が終わったらレビューし直す", C1, 360.0),
+            output("pr_run", "実行役にレビュー・修正させる", C2, 240.0),
         ],
     ));
     edges.extend([
@@ -1599,12 +1603,12 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "pr_changes",
         vec![
-            input("prc_in", "GitHub の変化", C0, 130.0),
-            n("pushed", K::Filter, "自分の PR に新しい push があった？", json!({ "rules": [rule("change", "in", json!(["pr_new_head"]))] }), C1, R0),
-            n("review", K::TaskAction, "その head のレビューのチケットを作る", json!({ "op": "review" }), C2, R0),
-            output("prc_run", "実行役にレビューさせる", C3, R0),
-            n("closed", K::Filter, "PR がマージかクローズされた？", json!({ "rules": [rule("change", "in", json!(["pr_closed"]))] }), C1, R1),
-            n("close_review", K::TaskAction, "レビューと修正のチケットを閉じる", json!({ "op": "close_review" }), C2, R1),
+            input("prc_in", "GitHub の変化", C0, 60.0),
+            n("pushed", K::Filter, "自分の PR に新しい push があった？", json!({ "rules": [rule("change", "in", json!(["pr_new_head"]))] }), C1, 40.0),
+            n("review", K::TaskAction, "その head のレビューのチケットを作る", json!({ "op": "review" }), C2, 40.0),
+            output("prc_run", "実行役にレビューさせる", C3, 40.0),
+            n("closed", K::Filter, "PR がマージかクローズされた？", json!({ "rules": [rule("change", "in", json!(["pr_closed"]))] }), C1, 180.0),
+            n("close_review", K::TaskAction, "レビューと修正のチケットを閉じる", json!({ "op": "close_review" }), C2, 180.0),
         ],
     ));
     edges.extend([
@@ -1616,22 +1620,22 @@ pub fn default_workflow() -> Workflow {
     ]);
 
     // ---- PR レビューを回す › ②: 直す項目があれば修正のチケットを作り、3回直しても通らない・結果が無い・人の確認が要るなら人に回す。
-    //      左の列を上から順に確かめ、当てはまった所で右へ出る ----
+    //      左から順に確かめ、当てはまった所で出る ----
     nodes.extend(inside(
         "review_result",
         vec![
-            n("review_done", K::Event, "レビューが終わった", json!({ "event": "review_done" }), C0, R0),
-            n("stale", K::Filter, "レビュー中に新しい push があった？", json!({ "rules": [rule("new_push", "is_true", off.clone())] }), C1, R0),
-            n("review_again", K::TaskAction, "新しい head でレビューし直させる", json!({ "op": "review" }), C2, R0),
-            n("needs_fix", K::Filter, "直す項目がある？", json!({ "rules": [rule("verdict", "in", json!(["fix"]))] }), C1, 170.0),
-            n("round_cap", K::Filter, "直させたのが3回未満？", json!({ "rules": [rule("rounds", "lt", json!(3))] }), C2, 170.0),
-            n("fix", K::TaskAction, "修正のチケットを作る（指摘を直させる）", json!({ "op": "fix" }), C3, 170.0),
-            output("rr_run", "実行役にレビュー・修正させる", C3, R0),
-            n("review_stuck", K::TaskAction, "人に回す（直しても通らない）", json!({ "op": "hand_off", "message": prompts::REVIEW_STUCK_MESSAGE }), C3, 300.0),
-            n("no_result", K::Filter, "項目の結果を出さずに終わった？", json!({ "rules": [rule("verdict", "in", json!(["none"]))] }), C1, 300.0),
-            n("review_no_result", K::TaskAction, "人に回す（結果が無い）", json!({ "op": "hand_off", "message": prompts::REVIEW_NO_RESULT_MESSAGE }), C2, 360.0),
-            n("human_left", K::Filter, "人にしか確かめられない項目が残っている？", json!({ "rules": [rule("human_left", "is_true", off.clone())] }), C1, 430.0),
-            n("review_human", K::TaskAction, "人に回す（人の確認だけ残る）", json!({ "op": "hand_off", "message": prompts::REVIEW_HUMAN_MESSAGE }), C2, 480.0),
+            n("review_done", K::Event, "レビューが終わった", json!({ "event": "review_done" }), C0, 120.0),
+            n("stale", K::Filter, "レビュー中に新しい push があった？", json!({ "rules": [rule("new_push", "is_true", off.clone())] }), C1, 120.0),
+            n("review_again", K::TaskAction, "新しい head でレビューし直させる", json!({ "op": "review" }), C2, 60.0),
+            n("needs_fix", K::Filter, "直す項目がある？", json!({ "rules": [rule("verdict", "in", json!(["fix"]))] }), C2, 240.0),
+            n("round_cap", K::Filter, "直させたのが3回未満？", json!({ "rules": [rule("rounds", "lt", json!(3))] }), C3, 220.0),
+            n("fix", K::TaskAction, "修正のチケットを作る（指摘を直させる）", json!({ "op": "fix" }), C4, 120.0),
+            output("rr_run", "実行役にレビュー・修正させる", C5, 40.0),
+            n("review_stuck", K::TaskAction, "人に回す（直しても通らない）", json!({ "op": "hand_off", "message": prompts::REVIEW_STUCK_MESSAGE }), C4, 260.0),
+            n("no_result", K::Filter, "項目の結果を出さずに終わった？", json!({ "rules": [rule("verdict", "in", json!(["none"]))] }), C3, 420.0),
+            n("review_no_result", K::TaskAction, "人に回す（結果が無い）", json!({ "op": "hand_off", "message": prompts::REVIEW_NO_RESULT_MESSAGE }), C4, 400.0),
+            n("human_left", K::Filter, "人にしか確かめられない項目が残っている？", json!({ "rules": [rule("human_left", "is_true", off.clone())] }), C4, 540.0),
+            n("review_human", K::TaskAction, "人に回す（人の確認だけ残る）", json!({ "op": "hand_off", "message": prompts::REVIEW_HUMAN_MESSAGE }), C5, 520.0),
         ],
     ));
     edges.extend([
@@ -1653,25 +1657,25 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "fix_result",
         vec![
-            n("fix_done", K::Event, "PR の修正が終わった", json!({ "event": "fix_done" }), C0, 100.0),
-            n("fix_finished", K::Filter, "修正が完了で終わった？", json!({ "rules": [rule("fix_result", "in", json!(["done"]))] }), C1, 100.0),
-            n("recheck", K::TaskAction, "レビューし直させる（同じ head でも）", json!({ "op": "review" }), C2, R0),
-            n("fix_dropped", K::TaskAction, "人に回す（修正の取り下げ）", json!({ "op": "hand_off", "message": prompts::FIX_DROPPED_MESSAGE }), C2, 190.0),
-            output("fr_run", "実行役にレビューし直させる", C3, R0),
+            n("fix_done", K::Event, "PR の修正が終わった", json!({ "event": "fix_done" }), C0, 60.0),
+            n("fix_finished", K::Filter, "修正が完了で終わった？", json!({ "rules": [rule("fix_result", "in", json!(["done"]))] }), C1, 60.0),
+            n("recheck", K::TaskAction, "レビューし直させる（同じ head でも）", json!({ "op": "review" }), C2, 40.0),
+            n("fix_dropped", K::TaskAction, "人に回す（修正の取り下げ）", json!({ "op": "hand_off", "message": prompts::FIX_DROPPED_MESSAGE }), C2, 180.0),
+            output("fr_run", "実行役にレビューし直させる", C3, 40.0),
         ],
     ));
     edges.extend([e("fix_done", "out", "fix_finished"), e("fix_finished", "yes", "recheck"), e("recheck", "done", "fr_run"), e("fix_finished", "no", "fix_dropped")]);
     // 収集のきっかけ: 修正の push をすぐレビューに回すため、5分を待たずに GitHub を見る。
     // 同じ出来事のきっかけはノードの並び順に動くので、上の「レビューし直し」の後に置く
-    nodes.extend(inside("collect", vec![n("fix_done_look", K::Event, "PR の修正が終わったらすぐ見る", json!({ "event": "fix_done" }), C0, 190.0)]));
+    nodes.extend(inside("collect", vec![n("fix_done_look", K::Event, "PR の修正が終わったらすぐ見る", json!({ "event": "fix_done" }), C0, 180.0)]));
 
     // ---- 整理 › 止まった仕事: 要対応・ブロックになったチケットを、他の仕組みや人が扱っていなければ推進役に判断させる。
     //      前進しないまま2回再開させたら人に回す ----
     nodes.extend(inside(
         "stopped",
         vec![
-            n("settled", K::Event, "チケットが要対応・ブロックになった", json!({ "event": "settled", "note": "止まったばかり" }), C0, R0),
-            input("st_in", "待っていたことが起きた（担当が人）", C0, R1),
+            n("settled", K::Event, "チケットが要対応・ブロックになった", json!({ "event": "settled", "note": "止まったばかり" }), C0, 40.0),
+            input("st_in", "待っていたことが起きた（担当が人）", C0, 180.0),
             n(
                 "pushable",
                 K::Filter,
@@ -1687,11 +1691,11 @@ pub fn default_workflow() -> Workflow {
                     rule("handed_off", "is_false", off.clone()),
                 ] }),
                 C1,
-                130.0,
+                120.0,
             ),
-            n("push_cap", K::Filter, "AI が再開させたのが2回未満？", json!({ "rules": [rule("pushes", "lt", json!(2))] }), C2, 130.0),
-            output("st_push", "推進役に判断させる", C3, R0),
-            n("hand_off", K::TaskAction, "人に回す", json!({ "op": "hand_off" }), C3, R1),
+            n("push_cap", K::Filter, "AI が再開させたのが2回未満？", json!({ "rules": [rule("pushes", "lt", json!(2))] }), C2, 100.0),
+            output("st_push", "推進役に判断させる", C3, 40.0),
+            n("hand_off", K::TaskAction, "人に回す", json!({ "op": "hand_off" }), C3, 180.0),
         ],
     ));
     edges.extend([
@@ -1706,18 +1710,18 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "retrying",
         vec![
-            n("run_error", K::Event, "AI の作業がエラーで止まった", json!({ "event": "run_error" }), C0, R0),
+            n("run_error", K::Event, "AI の作業がエラーで止まった", json!({ "event": "run_error" }), C0, 40.0),
             n(
                 "transient",
                 K::Filter,
                 "一時的なエラーで、やり直しが3回未満？",
                 json!({ "rules": [rule("transient", "is_true", off.clone()), rule("retries", "lt", json!(3))] }),
-                C0,
-                200.0,
+                C1,
+                40.0,
             ),
-            n("retry", K::TaskAction, "やり直す時刻を決める（2・4・8分後）", json!({ "op": "retry", "backoff_min": 2 }), C1, 200.0),
-            n("retry_work", K::TaskAction, "やり直しの指示を決める（エラーの続きから）", json!({ "op": "instruct", "instructions": prompts::WORKER_RETRY_PROMPT }), C2, 200.0),
-            output("r_out", "実行役にやり直させる", C3, 200.0),
+            n("retry", K::TaskAction, "やり直す時刻を決める（2・4・8分後）", json!({ "op": "retry", "backoff_min": 2 }), C2, 40.0),
+            n("retry_work", K::TaskAction, "やり直しの指示を決める（エラーの続きから）", json!({ "op": "instruct", "instructions": prompts::WORKER_RETRY_PROMPT }), C3, 40.0),
+            output("r_out", "実行役にやり直させる", C4, 40.0),
         ],
     ));
     edges.extend([e("run_error", "out", "transient"), e("transient", "yes", "retry"), e("retry", "done", "retry_work"), e("retry_work", "done", "r_out")]);
@@ -1727,17 +1731,17 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "pushing",
         vec![
-            input("p_changes", "チケットのある PR・Issue の変化", C0, R0),
-            input("p_tasks", "止まったチケット", C0, R1),
-            n("dev_change", K::Filter, "段階を踏む仕事の変化？", json!({ "rules": [rule("phase", "not_in", json!(["none"]))] }), C1, R0),
-            n("is_dev", K::Filter, "段階を踏む仕事？", json!({ "rules": [rule("phase", "not_in", json!(["none"]))] }), C1, R1),
+            input("p_changes", "チケットのある PR・Issue の変化", C0, 40.0),
+            input("p_tasks", "止まったチケット", C0, 180.0),
+            n("dev_change", K::Filter, "段階を踏む仕事の変化？", json!({ "rules": [rule("phase", "not_in", json!(["none"]))] }), C1, 40.0),
+            n("is_dev", K::Filter, "段階を踏む仕事？", json!({ "rules": [rule("phase", "not_in", json!(["none"]))] }), C1, 180.0),
             n(
                 "dev_pusher",
                 K::Agent,
                 "開発の推進役: 受け入れ要件から次の一手を決める",
                 json!({ "system": prompts::default_dev_pusher(), "prompt": prompts::DEFAULT_DEV_PUSHER_PROMPT, "tools": pusher_tools.clone() }),
                 C2,
-                R0,
+                40.0,
             ),
             n(
                 "pusher",
@@ -1745,7 +1749,7 @@ pub fn default_workflow() -> Workflow {
                 "推進役: 止まったチケットを AI が進めるか人に回す",
                 json!({ "system": prompts::default_pusher(), "prompt": prompts::DEFAULT_PUSHER_PROMPT, "tools": pusher_tools.clone() }),
                 C2,
-                R1,
+                180.0,
             ),
         ],
     ));
@@ -1762,16 +1766,16 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "idle",
         vec![
-            input("i_none", "変化が無かった", C0, R0),
-            input("i_reset", "変化があった（数え直す）", C0, R1),
-            n("quiet", K::Counter, "変化なしが12回（1時間）続いた", json!({ "times": 12, "note": prompts::DEFAULT_NOTE_QUIET }), C1, 130.0),
+            input("i_none", "変化が無かった", C0, 40.0),
+            input("i_reset", "変化があった（数え直す）", C0, 180.0),
+            n("quiet", K::Counter, "変化なしが12回（1時間）続いた", json!({ "times": 12, "note": prompts::DEFAULT_NOTE_QUIET }), C1, 100.0),
             n(
                 "rethink",
                 K::Agent,
                 "見直し役: 静かな時に進められることを探す",
                 json!({ "system": prompts::default_pusher(), "prompt": prompts::DEFAULT_RETHINK_PROMPT, "tools": pusher_tools }),
                 C2,
-                130.0,
+                100.0,
             ),
         ],
     ));
@@ -1784,10 +1788,10 @@ pub fn default_workflow() -> Workflow {
     nodes.extend(inside(
         "execute",
         vec![
-            input("x_in", "実行役に作業させるチケット", C0, R0),
-            n("ready", K::Gate, "遂行の条件を満たすまで待つ", json!({ "rate_ceiling": 95 }), C1, R0),
-            n("stages", K::Stages, "再開の指示に、今の段階と残りの受け入れ要件を添える", json!({}), C2, R0),
-            n("worker", K::Agent, "実行役: チケットの会話で作業する", worker(""), C3, R0),
+            input("x_in", "実行役に作業させるチケット", C0, 40.0),
+            n("ready", K::Gate, "遂行の条件を満たすまで待つ", json!({ "rate_ceiling": 95 }), C1, 40.0),
+            n("stages", K::Stages, "再開の指示に、今の段階と残りの受け入れ要件を添える", json!({}), C2, 40.0),
+            n("worker", K::Agent, "実行役: チケットの会話で作業する", worker(""), C3, 40.0),
         ],
     ));
     edges.extend([e("x_in", "out", "ready"), e("ready", "out", "stages"), e("stages", "out", "worker")]);
@@ -2154,13 +2158,13 @@ mod tests {
 
     #[test]
     fn added_nodes_sit_on_the_grid_without_covering_anything() {
-        // 4列×3行が埋まっている階層・高さの違うノードが不揃いに並ぶ階層・最上位・空のファンクション
+        // ノードの多い階層・高さの違うノードが不揃いに並ぶ階層・最上位・空のファンクション
         let mut wf = default_workflow();
         for parent in ["organize", "collect", "review_result", "", "idle"] {
             let add = (0..6).map(|_| new_node("", "filter", parent, json!({}))).collect();
             wf = edit_graph(wf, GraphEdit { add_nodes: add, ..Default::default() }).unwrap().workflow;
         }
-        let done = edit_graph(wf, GraphEdit { add_nodes: vec![new_node("f", "function", "", json!({})), new_node("", "fn_input", "f", json!({})), new_node("", "agent", "f", json!({}))], ..Default::default() }).unwrap();
+        let done = edit_graph(wf, GraphEdit { add_nodes: vec![new_node("f", "function", "", json!({})), new_node("", "fn_input", "f", json!({})), new_node("", "agent", "f", json!({})), new_node("", "agent", "f", json!({})), new_node("", "agent", "f", json!({})), new_node("", "agent", "f", json!({}))], ..Default::default() }).unwrap();
         let wf = validate(done.workflow).unwrap();
         for (i, a) in wf.nodes.iter().enumerate() {
             for b in &wf.nodes[i + 1..] {
@@ -2171,10 +2175,10 @@ mod tests {
         for n in wf.nodes.iter().filter(|n| !default_ids.contains(&n.id)) {
             assert!(SLOT_X.contains(&n.x) && (n.y - SLOT_Y) % SLOT_ROW == 0.0, "{}: 列と行の間隔に合う位置 ({}, {})", n.id, n.x, n.y);
         }
-        // 埋まった階層では下の行へ。空のファンクションの中は左上から右へ
+        // 空のファンクションの中は左上から右へ、行が埋まったら下の行へ
         let at = |id: &str| wf.node(id).map(|n| (n.x, n.y)).unwrap();
-        assert_eq!(at("filter_1"), (SLOT_X[0], SLOT_Y + SLOT_ROW * 3.0), "整理は3行とも埋まっている");
         assert_eq!((at("fn_input_1"), at("agent_1")), ((SLOT_X[0], SLOT_Y), (SLOT_X[1], SLOT_Y)));
+        assert_eq!((at("agent_3"), at("agent_4")), ((SLOT_X[3], SLOT_Y), (SLOT_X[0], SLOT_Y + SLOT_ROW)));
     }
 
     #[test]

@@ -943,6 +943,47 @@ describe("オートメーション", () => {
     expect(screen.getByRole("button", { name: "オートメーションを保存" })).toBeDisabled();
   });
 
+  it("図はスクロールとピンチで拡大・縮小し、背景のドラッグで動く。拡大していても、ノードはポインタに付いて動く", async () => {
+    const { user } = await open();
+    const area = document.querySelector<HTMLElement>(".wf-area")!;
+    const canvas = document.querySelector<HTMLElement>(".wf-canvas")!;
+    const zoom = () => Number(/scale\((.+)\)/.exec(canvas.style.transform)![1]);
+    expect(zoom()).toBe(1);
+    // 画面ごとの拡大やスクロールは起こさない
+    expect(fireEvent.wheel(area, { deltaY: 100 })).toBe(false);
+    expect(zoom()).toBeLessThan(1);
+    const small = zoom();
+    fireEvent.wheel(area, { deltaY: -20, ctrlKey: true });
+    expect(zoom()).toBeGreaterThan(small);
+    // WebKit のピンチ。始まりからの倍率が届く
+    const before = zoom();
+    const gesture = (type: string, scale: number) => fireEvent(area, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { scale, clientX: 0, clientY: 0 }));
+    gesture("gesturestart", 1);
+    gesture("gesturechange", 1.2);
+    gesture("gesturechange", 1.5);
+    gesture("gestureend", 1.5);
+    expect(zoom()).toBeCloseTo(before * 1.5);
+
+    const collect = nodeButton("ファンクション 収集");
+    const [left, z] = [parseFloat(collect.style.left), zoom()];
+    fireEvent.pointerDown(collect, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(collect, { clientX: 100 * z, clientY: 0 });
+    fireEvent.pointerUp(collect);
+    expect(parseFloat(collect.style.left)).toBe(left + 100);
+
+    // 背景は、動かした時は選択を保ち、押しただけの時は選択を外す
+    await user.click(collect);
+    const at = canvas.style.transform;
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { clientX: 50, clientY: 30 });
+    fireEvent.pointerUp(window);
+    expect(canvas.style.transform).not.toBe(at);
+    expect(inspector()).toBeInTheDocument();
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(window);
+    expect(screen.queryByRole("complementary", { name: "ノードの設定" })).not.toBeInTheDocument();
+  });
+
   it("ファンクションを開くと中の図に入り、階層の名前で外へ戻れる。今の動き（既定の図）は中に汎用の部品で出る", async () => {
     const { user, enter, top } = await open((s) => {
       s.engine.agents = { collector: "収集役" };

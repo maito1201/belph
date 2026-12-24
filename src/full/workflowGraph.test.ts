@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Catalog, Workflow } from "../api/types";
 import fixture from "../api/workflowFixture.json";
-import { bezierLength, curve, curveLength, flatten, fromEvent, heightOf, inflows, inPoint, inPorts, isStructure, linkProblem, outPoint, outPorts, portY, sources, targets, wireEnds, wireFlow } from "./workflowGraph";
+import { bezierLength, childrenOf, curve, curveLength, flatten, fromEvent, heightOf, inflows, inPoint, inPorts, isStructure, linkProblem, NODE_W, outPoint, outPorts, parentOf, portY, sources, targets, wireEnds, wireFlow } from "./workflowGraph";
 
 const catalog = fixture.catalog as unknown as Catalog;
 const wf = fixture.defaultWorkflow as unknown as Workflow;
@@ -59,8 +59,8 @@ describe("ファンクションの入口・出口", () => {
   it("中に置いた入口・出口が、中の図で上にあるものから並ぶ", () => {
     expect(inPorts(wf, node("organize"), specs)).toEqual([
       { id: "o_changes", label: "GitHub の変化" },
-      { id: "o_patrol", label: "5分ごとの見回り" },
       { id: "o_none", label: "変化が無かった" },
+      { id: "o_patrol", label: "5分ごとの見回り" },
     ]);
     expect(outPorts(wf, node("organize"), specs).map((p) => p.label)).toEqual(["実行役に作業させるチケット"]);
     expect(inPorts(wf, node("execute"), specs).map((p) => p.label)).toEqual(["実行役に作業させるチケット"]);
@@ -85,6 +85,40 @@ describe("つなげるか", () => {
   });
 });
 
+describe("既定の図の配置", () => {
+  const levels = [...new Set(wf.nodes.map(parentOf))];
+
+  it.each(levels.map((l) => [l || "最上位", l]))("%s: 線は左から右へ進み、ほかのノードの上を通らない。ノードどうしは離れている", (_, level) => {
+    const here = childrenOf(wf, level);
+    const at = new Map(here.map((n) => [n.id, n]));
+    for (const e of wf.edges) {
+      const [a, b] = [at.get(e.from), at.get(e.to)];
+      if (!a || !b) continue;
+      const p = outPoint(wf, a, e.port, specs);
+      const q = inPoint(wf, b, e.toPort, specs);
+      expect(q.x - p.x, `${e.from} → ${e.to} の間隔`).toBeGreaterThanOrEqual(80);
+      const [x0, y0, x1, y1, x2, y2, x3, y3] = curve(p.x, p.y, q.x, q.y).match(/-?[\d.]+/g)!.map(Number);
+      const bez = (t: number, c: number[]) => (1 - t) ** 3 * c[0] + 3 * (1 - t) ** 2 * t * c[1] + 3 * (1 - t) * t * t * c[2] + t ** 3 * c[3];
+      const hit = here.filter(
+        (n) =>
+          n !== a &&
+          n !== b &&
+          Array.from({ length: 201 }, (_, i) => i / 200).some((t) => {
+            const [x, y] = [bez(t, [x0, x1, x2, x3]), bez(t, [y0, y1, y2, y3])];
+            return x >= n.x && x <= n.x + NODE_W && y >= n.y - 8 && y <= n.y + heightOf(wf, n, specs) + 8;
+          }),
+      );
+      expect(hit.map((n) => n.id), `${e.from} → ${e.to} が上を通るノード`).toEqual([]);
+    }
+    for (const a of here) {
+      for (const b of here) {
+        if (a === b || a.x !== b.x || a.y > b.y) continue;
+        expect(b.y - a.y - heightOf(wf, a, specs), `${a.id} と ${b.id} の間`).toBeGreaterThanOrEqual(20);
+      }
+    }
+  });
+});
+
 describe("図の座標", () => {
   it("ファンクションは入口・出口の多い方の行数だけ伸び、ほかのノードは同じ高さ", () => {
     expect(heightOf(wf, node("every_5min"), specs)).toBe(96);
@@ -100,15 +134,15 @@ describe("図の座標", () => {
   });
 
   it("出口の点はノードの右の辺、入口の点は左の辺にある", () => {
-    expect(outPoint(wf, node("every_5min"), "out", specs)).toEqual({ x: 224, y: 128 });
-    expect(outPoint(wf, node("collect"), "c_none", specs)).toEqual({ x: 446, y: 197 });
-    expect(inPoint(wf, node("organize"), "o_patrol", specs)).toEqual({ x: 460, y: 197 });
-    expect(inPoint(wf, node("organize"), "o_none", specs)).toEqual({ x: 460, y: 219 });
+    expect(outPoint(wf, node("every_5min"), "out", specs)).toEqual({ x: 224, y: 208 });
+    expect(outPoint(wf, node("collect"), "c_none", specs)).toEqual({ x: 520, y: 157 });
+    expect(inPoint(wf, node("organize"), "o_none", specs)).toEqual({ x: 608, y: 177 });
+    expect(inPoint(wf, node("organize"), "o_patrol", specs)).toEqual({ x: 608, y: 199 });
   });
 
   it("無い出口・入口は、最初の点の位置になる", () => {
-    expect(outPoint(wf, node("collect"), "nowhere", specs)).toEqual({ x: 446, y: 175 });
-    expect(inPoint(wf, node("organize"), "nowhere", specs)).toEqual({ x: 460, y: 175 });
+    expect(outPoint(wf, node("collect"), "nowhere", specs)).toEqual({ x: 520, y: 135 });
+    expect(inPoint(wf, node("organize"), "nowhere", specs)).toEqual({ x: 608, y: 155 });
   });
 
   it("線は出口から右へ出て入口へ左から入る。近い2点でも張り出しは 40 を下回らない", () => {
@@ -125,8 +159,8 @@ describe("図の座標", () => {
   });
 
   it("2つのノードをつなぐ最初の線の両端を返す。線が無い・階層が違う・ノードが無い時は null", () => {
-    expect(wireEnds(wf, specs, "every_5min", "collect")).toEqual({ out: { x: 224, y: 128 }, in: { x: 238, y: 175 } });
-    expect(wireEnds(wf, specs, "collect", "organize")).toEqual({ out: { x: 446, y: 175 }, in: { x: 460, y: 175 } });
+    expect(wireEnds(wf, specs, "every_5min", "collect")).toEqual({ out: { x: 224, y: 208 }, in: { x: 312, y: 135 } });
+    expect(wireEnds(wf, specs, "collect", "organize")).toEqual({ out: { x: 520, y: 135 }, in: { x: 608, y: 155 } });
     expect(wireEnds(wf, specs, "collect", "execute")).toBeNull();
     expect(wireEnds(wf, specs, "collect", "nowhere")).toBeNull();
     const crossed = { ...wf, edges: [...wf.edges, edge("every_5min", "out", "pr_loop", "pr_in")] };

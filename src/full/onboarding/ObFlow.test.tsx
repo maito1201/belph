@@ -33,12 +33,12 @@ describe("図を実データから描く", () => {
   it("最上位は、きっかけと3つのファンクションを、保存された位置と中身の数で出す", () => {
     const { container } = show();
     const collect = screen.getByRole("group", { name: "ファンクション 収集" });
-    expect(collect).toHaveStyle({ left: "238px", top: "80px", width: "208px", height: "136px" });
+    expect(collect).toHaveStyle({ left: "312px", top: "40px", width: "208px", height: "136px" });
     expect(within(collect).getByText(/^ノード \d+個 · きっかけ \d+つ$/)).toBeInTheDocument();
     expect(within(collect).getByText("変化が無かった")).toBeInTheDocument();
     for (const name of ["きっかけ 5分ごと", "ファンクション 整理", "ファンクション 遂行"]) expect(screen.getByRole("group", { name })).toBeInTheDocument();
     expect(container.querySelectorAll(".wf-node")).toHaveLength(4);
-    expect([...container.querySelectorAll("[data-k=edges] path")].map((p) => p.getAttribute("d"))).toContain("M224,128 C264,128 198,175 238,175");
+    expect([...container.querySelectorAll("[data-k=edges] path")].map((p) => p.getAttribute("d"))).toContain("M224,208 C268,208 268,135 312,135");
   });
 
   it("見るだけの図で、組み替えの操作と階層の移動は出さない", () => {
@@ -51,7 +51,7 @@ describe("図を実データから描く", () => {
   it("中の階層は、そのファンクションの中のノードと、そこまでの道を出す。例は出さない", () => {
     const { container } = show({ level: "organize", play: "loop" });
     expect(within(screen.getByRole("navigation", { name: "階層" })).getByText("整理")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("group", { name: "ファンクション PR レビューを回す" })).toHaveStyle({ left: "460px", top: "40px" });
+    expect(screen.getByRole("group", { name: "ファンクション PR レビューを回す" })).toHaveStyle({ left: "312px", top: "240px" });
     expect(screen.queryByRole("group", { name: "ファンクション 収集" })).toBeNull();
     expect(container.querySelector(".ob-under")).toBeNull();
     pass(10_000);

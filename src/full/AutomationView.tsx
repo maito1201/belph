@@ -1,9 +1,10 @@
-import { ChevronRight, CircleHelp, FolderOpen, Milestone, Plus, X } from "lucide-react";
-import { Fragment, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { ChevronRight, CircleHelp, FolderOpen, Maximize, Milestone, Plus, X } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { BelphClient } from "../api/client";
 import type { ChecksView, NodeKind, Snapshot, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
 import { buildPipeline } from "./dev";
 import { formatTime } from "./board";
+import { useCanvasView, type Rect } from "./canvasView";
 import NodeInspector from "./NodeInspector";
 import { useAction } from "./useAction";
 import {
@@ -95,7 +96,10 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const [linking, setLinking] = useState<{ from: string; port: string; x: number; y: number } | null>(null);
   const save = useAction();
   const canvasRef = useRef<HTMLDivElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  const areaRef = useRef<HTMLDivElement>(null);
+  const { view, fit, reveal, startPan } = useCanvasView(areaRef);
+  /** 図を丸ごと入れ替えた回数。増えたら全体を出し直す */
+  const [replaced, setReplaced] = useState(0);
   const dragRef = useRef<{ id: string; sx: number; sy: number; x0: number; y0: number; moved: boolean } | null>(null);
   const dirty = !same(draft, base);
 
@@ -126,6 +130,23 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const inflow = useMemo(() => inflows(flat, specs), [flat, specs]);
 
   const heightOf = (n: WorkflowNode) => nodeHeight(draft, n, specs);
+  const rectOf = (n: WorkflowNode): Rect => ({ x: n.x, y: n.y, w: NODE_W, h: heightOf(n) });
+
+  const fitAll = () => {
+    if (!here.length) return;
+    const x = Math.min(...here.map((n) => n.x));
+    const y = Math.min(...here.map((n) => n.y));
+    fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y });
+  };
+  // 階層を開いた時と図を入れ替えた時は、全体を出して順番を見渡せるようにする（ノードを動かしている間は変えない）
+  useLayoutEffect(fitAll, [level, replaced]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 選んだノードが、開いた設定パネルの裏や枠の外に隠れないようにする
+  const selectedId = selected?.type === "node" ? selected.id : null;
+  useLayoutEffect(() => {
+    const n = here.find((x) => x.id === selectedId);
+    if (n) reveal(rectOf(n));
+  }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = (f: (wf: Workflow) => Workflow) => {
     setNotice(null);
@@ -138,7 +159,6 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     setPath([...open, id]);
     setSelected(null);
     setMenuOpen(false);
-    scrollRef.current?.scrollTo?.(0, 0);
   };
   const goTo = (depth: number) => {
     setPath(open.slice(0, depth));
@@ -174,9 +194,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     const taken = new Set(draft.nodes.map((n) => n.id));
     let i = 1;
     while (taken.has(`${kind}_${i}`)) i++;
-    const el = scrollRef.current;
-    const x = Math.round(((el?.scrollLeft ?? 0) + 40) / GRID) * GRID;
-    let y = Math.round(((el?.scrollTop ?? 0) + 60) / GRID) * GRID;
+    // 今見えている所の左上に置く
+    const x = Math.max(0, Math.round((40 - view.x) / view.z / GRID) * GRID);
+    let y = Math.max(0, Math.round((60 - view.y) / view.z / GRID) * GRID);
     // ほかのノードに重ならない所まで下へずらす
     const covered = () => here.some((n) => Math.abs(n.x - x) < NODE_W + 16 && y < n.y + heightOf(n) + 16 && n.y < y + NODE_H + 16);
     while (covered()) y += GRID * 6;
@@ -203,7 +223,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
 
   const canvasPoint = (clientX: number, clientY: number) => {
     const r = canvasRef.current!.getBoundingClientRect();
-    return { x: clientX - r.left, y: clientY - r.top };
+    return { x: (clientX - r.left) / view.z, y: (clientY - r.top) / view.z };
   };
 
   const onNodePointerDown = (e: ReactPointerEvent, n: WorkflowNode) => {
@@ -218,8 +238,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     const dy = e.clientY - d.sy;
     if (!d.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
     d.moved = true;
-    const x = Math.max(0, Math.round((d.x0 + dx) / GRID) * GRID);
-    const y = Math.max(0, Math.round((d.y0 + dy) / GRID) * GRID);
+    const x = Math.max(0, Math.round((d.x0 + dx / view.z) / GRID) * GRID);
+    const y = Math.max(0, Math.round((d.y0 + dy / view.z) / GRID) * GRID);
     patchNode(d.id, (n) => ({ ...n, x, y }));
   };
   const onNodePointerUp = (n: WorkflowNode) => {
@@ -264,8 +284,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
 
   // ---- 描く ----
 
-  const width = Math.max(...here.map((n) => n.x + NODE_W), 600) + 240;
-  const height = Math.max(...here.map((n) => n.y + heightOf(n)), 400) + 160;
+  const width = Math.max(...here.map((n) => n.x + NODE_W), 600);
+  const height = Math.max(...here.map((n) => n.y + heightOf(n)), 400);
 
   const outPoint = (n: WorkflowNode, port: string) => nodeOutPoint(draft, n, port, specs);
 
@@ -316,12 +336,16 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               </div>
             )}
           </div>
-          <button type="button" className="btn btn-ghost btn-s" disabled={same(draft, defaultWorkflow)} onClick={() => update(() => structuredClone(defaultWorkflow))}>
+          <button type="button" className="btn btn-ghost btn-s" disabled={same(draft, defaultWorkflow)} onClick={() => (update(() => structuredClone(defaultWorkflow)), setReplaced((n) => n + 1))}>
             既定に戻す
           </button>
           <button type="button" className="btn btn-ghost btn-s" aria-pressed={helpOpen} onClick={() => setHelpOpen((o) => !o)}>
             <CircleHelp width={14} height={14} aria-hidden="true" />
             この図について
+          </button>
+          <button type="button" className="btn btn-ghost btn-s" onClick={fitAll}>
+            <Maximize width={14} height={14} aria-hidden="true" />
+            全体を表示
           </button>
           <span className="wf-spacer" />
           <span className="settings-status" role="status">
@@ -358,8 +382,13 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             {save.error ? `保存できませんでした: ${save.error}` : notice}
           </p>
         )}
-        <div className="wf-scroll" ref={scrollRef} onPointerDown={(e) => e.target === e.currentTarget && setSelected(null)}>
-          <div className="wf-canvas" ref={canvasRef} style={{ width, height }} onPointerDown={(e) => e.target === e.currentTarget && setSelected(null)}>
+        <div
+          className="wf-scroll wf-area"
+          ref={areaRef}
+          style={{ backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${20 * view.z}px ${20 * view.z}px` }}
+          onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => setSelected(null))}
+        >
+          <div className="wf-canvas" ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
             <svg className="wf-edges" width={width} height={height} aria-hidden="true">
               {draft.edges.map((e) => {
                 const a = here.find((n) => n.id === e.from);
@@ -414,6 +443,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                   onPointerDown={(e) => onNodePointerDown(e, n)}
                   onPointerMove={onNodePointerMove}
                   onPointerUp={() => onNodePointerUp(n)}
+                  onFocus={(e) => e.currentTarget.matches(":focus-visible") && reveal(rectOf(n))}
                   onDoubleClick={() => n.kind === "function" && enter(n.id)}
                   onKeyDown={(e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && setSelected({ type: "node", id: n.id })}
                 >
@@ -532,6 +562,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               <li>収集・整理・遂行はファンクション（ノードの集まりを1つにまとめたノード）です。「開く」かダブルクリックで中の図に入り、中を組み替えられます</li>
               <li>チケットが止まった・エラーで終わった・レビューが終わったなどの出来事は、5分を待たずに整理の中のきっかけから流れます</li>
               <li>線には合図・チケット・GitHub の変化のどれかが流れます。条件はルールで「はい／いいえ」に分けます。トークンを使うのは AI エージェントだけです</li>
+              <li>スクロールかピンチで拡大・縮小し、背景のドラッグで見る場所を動かします。「全体を表示」で全体に戻ります</li>
               <li>ノードはドラッグで動かせます。右の点から別のノードへドラッグするとつながります。線もノードも、選んで Delete で消せます</li>
               <li>「ノードを追加」のファンクションで、新しいまとまりを作れます。中に「入口」「出口」を置くと、外のノードとつなげます</li>
               <li>

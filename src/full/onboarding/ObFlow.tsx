@@ -35,7 +35,7 @@ const ROOT = "オートメーション";
 const PAD_T = 26;
 const PAD_B = 8;
 /** 合図の速さ（図の座標の px / ms） */
-const SPEED = 0.55;
+const SPEED = 0.73;
 /** 合図がノードを通る間、ノードを点けておく時間 */
 const STAY = NODE_W / SPEED;
 /** 発言を読み始めた頃に、図を動かし始める */

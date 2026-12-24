@@ -91,8 +91,25 @@
   background-size: 20px 20px;
 }
 
+/* 拡大・縮小と移動ができる枠。はみ出した所へは、スクロールせずに見え方（transform）を動かして行く */
+.wf-area {
+  overflow: hidden;
+  overflow: clip;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.wf-area:active {
+  cursor: grabbing;
+}
+
 .wf-canvas {
   position: relative;
+}
+
+.wf-area > .wf-canvas {
+  transform-origin: 0 0;
 }
 
 .wf-edges {
@@ -101,10 +118,12 @@
   overflow: visible;
 }
 
+/* 図を縮めても、線は同じ太さのまま追えるようにする */
 .wf-edge-line {
   fill: none;
-  stroke: var(--line-strong);
+  stroke: var(--line-focus);
   stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
   pointer-events: none;
 }
 
@@ -116,11 +135,11 @@
 }
 
 .wf-edge:hover .wf-edge-line {
-  stroke: var(--line-focus);
+  stroke: var(--fg-muted);
 }
 
 .wf-edge.is-selected .wf-edge-line {
-  stroke: var(--fg-muted);
+  stroke: var(--fg);
   stroke-width: 2;
 }
 

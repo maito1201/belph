@@ -1,0 +1,120 @@
+import { useCallback, useEffect, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import type { Point } from "./workflowGraph";
+
+/** 図の見え方。図の点 p は、画面の枠の左上から (x + p.x * z, y + p.y * z) に出る */
+export interface View extends Point {
+  z: number;
+}
+export interface Size {
+  w: number;
+  h: number;
+}
+export type Rect = Point & Size;
+
+export const ZOOM_MIN = 0.25;
+export const ZOOM_MAX = 2;
+const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+/** 全体を出す時に、図の周りに空ける幅（画面の px） */
+const PAD = 32;
+
+/** 図の全体が枠の中央に収まる見え方。小さい図を等倍より大きくはしない */
+export function fitView(box: Rect, area: Size): View {
+  const z = clampZoom(Math.min(1, (area.w - PAD * 2) / box.w, (area.h - PAD * 2) / box.h));
+  return { x: (area.w - box.w * z) / 2 - box.x * z, y: (area.h - box.h * z) / 2 - box.y * z, z };
+}
+
+/** 枠の中の点 at に見えている所を動かさずに、factor 倍する */
+export function zoomAt(v: View, at: Point, factor: number): View {
+  const z = clampZoom(v.z * factor);
+  const k = z / v.z;
+  return { x: at.x - (at.x - v.x) * k, y: at.y - (at.y - v.y) * k, z };
+}
+
+/** rect が枠からはみ出していれば、見える所まで最小限ずらす */
+export function revealView(v: View, rect: Rect, area: Size): View {
+  const shift = (from: number, size: number, limit: number) => (from < PAD ? PAD - from : from + size > limit - PAD ? Math.max(PAD - from, limit - PAD - from - size) : 0);
+  const dx = shift(v.x + rect.x * v.z, rect.w * v.z, area.w);
+  const dy = shift(v.y + rect.y * v.z, rect.h * v.z, area.h);
+  return dx || dy ? { ...v, x: v.x + dx, y: v.y + dy } : v;
+}
+
+/** ホイールの送り量を倍率にする。ピンチ（ctrlKey 付きで届く）は送り量が小さいので、指の動きに合うよう強めに効かせる */
+export const wheelFactor = (e: Pick<WheelEvent, "deltaY" | "ctrlKey">) => Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * (e.ctrlKey ? 0.01 : 0.0015));
+
+/** WebKit（アプリの画面）がトラックパッドのピンチで出すイベント。scale はピンチの始まりからの倍率 */
+type GestureEvent = UIEvent & { scale: number; clientX: number; clientY: number };
+
+const sizeOf = (el: HTMLElement): Size => ({ w: el.clientWidth, h: el.clientHeight });
+
+/** 枠 areaRef の中の図を、スクロールとピンチで拡大縮小し、背景のドラッグで動かす */
+export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
+  const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
+
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    const zoom = (e: { clientX: number; clientY: number }, factor: number) => {
+      const r = el.getBoundingClientRect();
+      setView((v) => zoomAt(v, { x: e.clientX - r.left, y: e.clientY - r.top }, factor));
+    };
+    /** ピンチの間だけ、直前の倍率を持つ */
+    let pinch: number | null = null;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (pinch === null) zoom(e, wheelFactor(e));
+    };
+    const onGesture = (ev: Event) => {
+      const e = ev as GestureEvent;
+      e.preventDefault();
+      if (e.type === "gesturechange" && pinch !== null) zoom(e, e.scale / pinch);
+      pinch = e.type === "gestureend" ? null : e.scale;
+    };
+    const gestures = ["gesturestart", "gesturechange", "gestureend"];
+    // React の onWheel は passive で、画面ごと拡大されるのを止められないので、直に付ける
+    el.addEventListener("wheel", onWheel, { passive: false });
+    for (const g of gestures) el.addEventListener(g, onGesture, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      for (const g of gestures) el.removeEventListener(g, onGesture);
+    };
+  }, [areaRef]);
+
+  const fit = useCallback(
+    (box: Rect | null) => {
+      const el = areaRef.current;
+      if (el?.clientWidth && box) setView(fitView(box, sizeOf(el)));
+    },
+    [areaRef],
+  );
+  const reveal = useCallback(
+    (rect: Rect) => {
+      const el = areaRef.current;
+      if (el?.clientWidth) setView((v) => revealView(v, rect, sizeOf(el)));
+    },
+    [areaRef],
+  );
+
+  /** 背景をつかんで動かす。動かさずに離したら onClick */
+  const startPan = (e: ReactPointerEvent, onClick: () => void) => {
+    const { clientX, clientY } = e;
+    let moved = false;
+    const move = (ev: PointerEvent) => {
+      const dx = ev.clientX - clientX;
+      const dy = ev.clientY - clientY;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+      moved = true;
+      setView((v) => ({ ...v, x: view.x + dx, y: view.y + dy }));
+    };
+    const end = (ev: PointerEvent) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+      if (!moved && ev.type === "pointerup") onClick();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  };
+
+  return { view, fit, reveal, startPan };
+}
