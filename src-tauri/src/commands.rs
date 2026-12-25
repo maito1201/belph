@@ -56,6 +56,8 @@ pub fn apply_workflow(core: &Core, wf: Option<crate::workflow::Workflow>) -> any
             crate::workflow::default_workflow()
         }
     };
+    // 前の図で止まっていた新着も、新しい図に流し直す
+    core.store.note_all_arrivals()?;
     core.sink.emit(crate::events::WORKFLOW_CHANGED, serde_json::json!(saved));
     Ok(saved)
 }

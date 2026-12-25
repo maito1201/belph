@@ -35,13 +35,15 @@ use std::time::Duration;
 
 /// エンジンの時計。定期のノードは、この刻みで自分の間隔が来たかを見る
 const TICK: Duration = Duration::from_secs(10);
+/// 新着の合図から図に流すまでの間。1つの操作がチケットを何回かに分けて書き込むので、書き終わるのを待つ
+const ARRIVAL_SETTLE: Duration = Duration::from_millis(300);
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 /// 1回の gh で見る、チケットが持つ Issue の上限（超えた分は次の機会に回さず log に出す）
 const MAX_HELD: usize = 50;
 /// 1回の gh で見る、ブロックのチケットが待つ PR・Issue の上限
 const MAX_WATCHED: usize = 50;
 
-/// 起動時に保存してある状態を画面に出し、見回りを始める
+/// 起動時に保存してある状態を画面に出し、エンジンの時計を始める
 pub fn spawn(core: SharedCore) {
     match core.store.get_automaton() {
         Ok(st) => core.update_engine(|e| {
@@ -52,12 +54,18 @@ pub fn spawn(core: SharedCore) {
         Err(e) => log::warn!("Automaton Engine の状態を読めません: {e:#}"),
     }
     refresh_drive_stats(&core);
+    if let Err(e) = core.store.note_all_arrivals() {
+        set_error(&core, format!("新着のチケットを読めません: {e:#}"));
+    }
     let c = core.clone();
     tokio::spawn(async move {
         let mut tick = interval(TICK);
         let mut clock = Clock::default();
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = c.store.arrived.notified() => tokio::time::sleep(ARRIVAL_SETTLE).await,
+            }
             run_tick(&c, &mut clock).await;
         }
     });
@@ -124,7 +132,7 @@ fn report(core: &Core, name: &str, r: Result<()>) {
     }
 }
 
-/// 10秒ごと: 間隔が来た定期のノードと、PR のレビュー・修正が終わった出来事を流し、AI エージェントにたまった項目を渡し、順番待ちのチケットを実行役に動かす
+/// 10秒ごとと、チケットが新着になった時: 間隔が来た定期のノードと、PR のレビュー・修正が終わった・チケットが新着になった出来事を流し、AI エージェントにたまった項目を渡し、順番待ちのチケットを実行役に動かす
 async fn run_tick(core: &SharedCore, clock: &mut Clock) {
     let (wf, sw) = match engine_workflow(core).and_then(|wf| Ok((wf, Sw::read(core)?))) {
         Ok(v) => v,
@@ -142,6 +150,8 @@ async fn run_tick(core: &SharedCore, clock: &mut Clock) {
     }
     if sw.agent {
         report(core, "PR レビュー", pr_events(core, &wf, sw).await);
+        // 図の中で作ったレビュー・修正のチケットは上の線で順番待ちに入るので、その後に見る
+        report(core, "新着のチケット", arrivals(core, &wf, sw).await);
     }
     match flush_agents(core, &wf, sw, None).await {
         Ok(_) => clear_error(core, "AI エージェント"),
@@ -171,15 +181,31 @@ pub(crate) async fn agents_done(core: &SharedCore, wf: &Workflow, sw: Sw) -> Res
     for id in ended {
         let given = core.agent_given.lock().unwrap().remove(&id).unwrap_or_default();
         let Some(node) = wf.nodes.iter().find(|n| n.id == id && n.enabled) else { continue };
+        let queued: Vec<i64> = core.store.queued_work()?.iter().map(|w| w.task_id).collect();
         let mut items = Vec::new();
+        let mut undecided = Vec::new();
         for task in given {
-            if let Some(t) = core.store.get_task(task)? {
-                items.push(task_item(core, &t, "", &watched)?);
+            let Some(t) = core.store.get_task(task)? else { continue };
+            let item = task_item(core, &t, "", &watched)?;
+            if is_planner(node) {
+                // 段階が決まったチケットは、新着になった出来事からもう着手へ進んでいることが多い。二重に流さない
+                if t.status != TaskStatus::Todo || queued.contains(&t.id) || core.runs.is_task_running(t.id) {
+                    continue;
+                }
+                if t.plan.is_none() {
+                    ask_human_after_planner(core, node, &t)?;
+                    undecided.push(item);
+                    continue;
+                }
             }
+            items.push(item);
         }
-        if !items.is_empty() {
-            w.enter(node, None, "", &items);
-            w.note(node, "判断を終えた", false);
+        if !items.is_empty() || !undecided.is_empty() {
+            w.enter(node, None, "", &[undecided.as_slice(), items.as_slice()].concat());
+            match undecided.len() {
+                0 => w.note(node, "判断を終えた", false),
+                n => w.note(node, format!("{n}件は段階が決まらず、人に回した"), true),
+            }
         }
         if let Err(e) = w.follow(node, "done", Batch { flow: Flow::Tasks, items }).await {
             r = Err(e);
@@ -221,6 +247,37 @@ pub(crate) async fn pr_events(core: &SharedCore, wf: &Workflow, sw: Sw) -> Resul
     let open = known_prs(core)?.map(|m| m.into_iter().map(|(url, p)| (url, p.head_sha)).collect());
     let reviews = gate::finished_reviews(core, open.as_ref())?;
     fire_task_event(core, wf, sw, "review_done", &reviews).await?;
+    r
+}
+
+/// 新着になったチケットを、出来事として図に流す。自動実行が OFF の間は呼ばれず、たまった分は ON にした時に流れる
+async fn arrivals(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<()> {
+    let ids = core.store.take_arrivals();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let r = async {
+        let queued: Vec<i64> = core.store.queued_work()?.iter().map(|w| w.task_id).collect();
+        let mut list = Vec::new();
+        for id in &ids {
+            let Some(t) = core.store.get_task(*id)? else { continue };
+            // もう新着でない・実行役に動かすと決まっているチケットは流さない
+            if t.status != TaskStatus::Todo || queued.contains(id) {
+                continue;
+            }
+            // 前の作業のプロセスが終わりきっていない間は着手できないので、終わってから流す
+            if core.runs.is_task_running(*id) {
+                core.store.put_back_arrivals([*id]);
+                continue;
+            }
+            list.push((*id, Map::new()));
+        }
+        fire_task_event(core, wf, sw, "arrived", &list).await
+    }
+    .await;
+    if r.is_err() {
+        core.store.put_back_arrivals(ids);
+    }
     r
 }
 
@@ -1258,12 +1315,10 @@ const PLAN_ASKED: &str = "plan_ask";
 
 /// 計画役に流れてきたチケットのうち、これから段階を決めさせるものを残す。
 /// - もう段階が決まっているチケットは渡さない
-/// - 計画役が動いている間は、何も足さない・人にも回さない（今まさに決めているチケットかもしれない）
-/// - 計画役に1度渡したのに決まっていないチケットは、人に回す（黙って段階なしにしない・10秒ごとに渡し直さない）
+/// - 動いている計画役に渡してあるチケットは、渡し直さない・人にも回さない（今まさに決めている。終わった時に agents_done が確かめる）
+/// - 計画役に1度渡したのに決まっていないチケットは、人に回す（黙って段階なしにしない・何度も渡し直さない）
 fn to_plan(core: &Core, node: &Node, items: Vec<Item>) -> Result<Vec<Item>> {
-    if core.runs.is_agent_running(&node.id) {
-        return Ok(Vec::new());
-    }
+    let given = core.agent_given.lock().unwrap().get(&node.id).cloned().unwrap_or_default();
     let mut out = Vec::new();
     for item in items {
         // チケットでない項目（合図・GitHub の変化）は、そのまま渡す
@@ -1272,20 +1327,25 @@ fn to_plan(core: &Core, node: &Node, items: Vec<Item>) -> Result<Vec<Item>> {
             continue;
         }
         let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
-        if t.plan.is_some() || t.status.is_closed() || core.runs.is_task_running(t.id) {
+        if t.plan.is_some() || t.status.is_closed() || core.runs.is_task_running(t.id) || given.contains(&t.id) {
             continue;
         }
         if core.store.count_events_since_progress(t.id, PLAN_ASKED, "")? > 0 {
-            let needs = match last_failure(core, t.id, &node.name())? {
-                Some(why) => prompts::plan_failed(&why),
-                None => prompts::PLAN_UNDECIDED.to_string(),
-            };
-            ask_human_to_plan(core, &t, &needs)?;
+            ask_human_after_planner(core, node, &t)?;
             continue;
         }
         out.push(item);
     }
     Ok(out)
+}
+
+/// 計画役に渡しても段階が決まらなかったチケットを、分かっていれば失敗の理由を添えて人に回す
+fn ask_human_after_planner(core: &Core, node: &Node, t: &Task) -> Result<()> {
+    let needs = match last_failure(core, t.id, &node.name())? {
+        Some(why) => prompts::plan_failed(&why),
+        None => prompts::PLAN_UNDECIDED.to_string(),
+    };
+    ask_human_to_plan(core, t, &needs)
 }
 
 /// この AI エージェントに渡した後に残った、失敗の理由（最後の1つ）
@@ -1402,6 +1462,10 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
             Some(id) => {
                 let Some(t) = core.store.get_task(id)? else { continue };
                 if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id) {
+                    continue;
+                }
+                // 順番を待つ間に段階が決まったチケットは、計画役に決め直させない
+                if is_planner(node) && t.plan.is_some() {
                     continue;
                 }
                 lines.push(task_line(&t, item));
@@ -1775,7 +1839,7 @@ async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> 
 
 /// PR レビューの操作。次に実行役が作業するチケットを返す:
 /// レビューさせる操作は新着にしたレビューのチケット、直させる操作は作った修正のチケット（Claude Desktop に頼んだ修正は、もう頼んであるので流さない）。
-/// 後ろに実行役をつなぐと、10秒ごとの新着の見回りを待たずにそのチケットが順番待ちに入る
+/// 後ろに実行役をつなぐと、そのチケットがそのまま順番待ちに入る
 fn pr_action(core: &SharedCore, op: &str, items: &[Item]) -> Result<Vec<Item>> {
     let mut moved = Vec::new();
     let known = known_prs(core)?;
@@ -2440,24 +2504,98 @@ mod tests {
     async fn a_round_is_recorded_as_eventful_only_when_it_moves_something() {
         let (core, _) = core_with_sink();
         agent_on(&core);
-        let wf = engine_workflow(&core).unwrap();
-        let tick = wf.node("every_10sec").unwrap();
         let states = || core.store.list_runs().unwrap().iter().map(|r| (r.state, r.repeats)).collect::<Vec<_>>();
-        fire_tick(&core, &wf, tick).await.unwrap();
-        fire_tick(&core, &wf, tick).await.unwrap();
-        assert_eq!(states(), [(RunState::Quiet, 2)]);
-        let t = core.store.create_task(crate::models::NewTask { title: "在庫の表示を直す".into(), ..Default::default() }).unwrap();
-        crate::phases::set_plan(&core, t.id, vec![], None, "計画役").unwrap();
-        fire_tick(&core, &wf, tick).await.unwrap();
-        // 順番待ちに入ったチケットは次の見回りでも見つかるが、もう何も動かさない
-        fire_tick(&core, &wf, tick).await.unwrap();
-        fire_tick(&core, &wf, tick).await.unwrap();
-        assert_eq!(states(), [(RunState::Quiet, 2), (RunState::Done, 1), (RunState::Quiet, 2)]);
-        let done = core.store.list_runs().unwrap().remove(1);
-        assert_eq!(done.steps.iter().map(|s| s.node.as_str()).collect::<Vec<_>>(), ["every_10sec", "todo", "startable", "planned", "ready", "stages", "worker"]);
+        // 何も新着になっていなければ、流れも記録も起きない
+        look_at_new_tasks(&core).await;
+        assert!(states().is_empty());
+        // 人の担当は、着手できるかを確かめるだけで終わる
+        stuck(&core, "返品の電話をする", TaskStatus::Todo, Executor::Human);
+        look_at_new_tasks(&core).await;
+        assert_eq!(states(), [(RunState::Quiet, 1)]);
+        let t = core.store.create_task(NewTask { title: "在庫の表示を直す".into(), plan: Some(vec![]), ..Default::default() }).unwrap();
+        look_at_new_tasks(&core).await;
+        // 流れたチケットは、もう一度は流れない
+        look_at_new_tasks(&core).await;
+        assert_eq!(states(), [(RunState::Done, 1), (RunState::Quiet, 1)]);
+        let done = core.store.list_runs().unwrap().remove(0);
+        assert_eq!(done.steps.iter().map(|s| s.node.as_str()).collect::<Vec<_>>(), ["arrived", "startable", "planned", "ready", "stages", "worker"]);
         assert_eq!(done.functions, ["", "starting", "organize", "execute"]);
         let last = done.steps.last().unwrap();
         assert_eq!((last.result.as_str(), last.items.clone()), ("1件を順番待ちに入れた", vec![format!("#{} 在庫の表示を直す", t.id)]));
+    }
+
+    #[tokio::test]
+    async fn a_task_starts_whenever_it_becomes_startable() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "送料の計算を直す", TaskStatus::Todo, Executor::Human);
+        look_at_new_tasks(&core).await;
+        assert!(queued_work(&core).is_empty());
+        let started = vec![(t.id, "worker".to_string())];
+        // 担当を AI に変えた
+        core.store.update_task(t.id, TaskPatch { executor: Some(Executor::Background), ..Default::default() }).unwrap();
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), started);
+        // 止まっていたチケットを新着に戻した
+        core.store.unqueue_work(t.id).unwrap();
+        core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::NeedsYou), ..Default::default() }).unwrap();
+        look_at_new_tasks(&core).await;
+        assert!(queued_work(&core).is_empty());
+        core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::Todo), ..Default::default() }).unwrap();
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), started);
+        // 着手できるかに関わらない書き込みでは流れない
+        core.store.unqueue_work(t.id).unwrap();
+        core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::Todo), title: Some("送料の計算".into()), ..Default::default() }).unwrap();
+        assert!(core.store.take_arrivals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tasks_that_could_not_flow_are_picked_up_later() {
+        let (core, _) = core_with_sink();
+        let mut clock = Clock::default();
+        // 自動実行が OFF の間に来た新着は、ON にした時に流れる
+        let t = stuck(&core, "領収書の宛名を直す", TaskStatus::Todo, Executor::Background);
+        run_tick(&core, &mut clock).await;
+        assert!(queued_work(&core).is_empty());
+        agent_on(&core);
+        run_tick(&core, &mut clock).await;
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string())]);
+        // きっかけの無い図で流れ先が無かった新着は、図を直して保存すると流れる
+        save(&core, |wf| remove(wf, "arrived"));
+        let u = stuck(&core, "注文の並びを直す", TaskStatus::Todo, Executor::Background);
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core).len(), 1);
+        crate::commands::apply_workflow(&core, None).unwrap();
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (u.id, "worker".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn the_engine_reacts_to_a_new_task_without_waiting_for_its_clock() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        // 5分ごとのきっかけは GitHub を見に行くので外す
+        save(&core, |wf| remove(wf, "every_5min"));
+        let before = stuck(&core, "起動の前からある新着", TaskStatus::Todo, Executor::Background);
+        core.store.take_arrivals();
+        spawn(core.clone());
+        let wait = |n: usize| {
+            let core = core.clone();
+            async move {
+                for _ in 0..150 {
+                    if queued_work(&core).len() == n {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                false
+            }
+        };
+        assert!(wait(1).await, "起動した時は、今ある新着を流す");
+        let t = stuck(&core, "起動の後に来た新着", TaskStatus::Todo, Executor::Background);
+        assert!(wait(2).await, "時計（10秒）を待たずに流す");
+        assert_eq!(queued_work(&core).iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![before.id, t.id]);
     }
 
     #[tokio::test]
@@ -2727,10 +2865,11 @@ mod tests {
         let slow = wf.node("every_5min").unwrap();
         assert!(Clock::default().due(&core, slow).unwrap());
         assert!(!Clock::default().due(&core, slow).unwrap(), "再起動しても5分たつまで動かない");
-        let fast = wf.node("every_10sec").unwrap();
+        let mut fast = slow.clone();
+        fast.config.extend([("every".to_string(), json!(10)), ("unit".to_string(), json!("sec"))]);
         let mut clock = Clock::default();
-        assert!(clock.due(&core, fast).unwrap());
-        assert!(!clock.due(&core, fast).unwrap());
+        assert!(clock.due(&core, &fast).unwrap());
+        assert!(!clock.due(&core, &fast).unwrap());
     }
 
 
@@ -2751,19 +2890,22 @@ mod tests {
         assert!(pass(&review), "PR レビューのチケットも同じ条件で着手させる");
         assert!(!pass(&human));
         // 届いたチケットは、チケットの中身から作る最初の指示で順番待ちに入る
-        let mut w = Walk::new(&core, &wf, Sw::read(&core).unwrap());
-        w.step(wf.node("todo").unwrap(), "in", Batch::tick(String::new(), false)).await.unwrap();
+        look_at_new_tasks(&core).await;
         // PR レビューのチケットも、自動実行のスイッチで同じように着手する
         assert_eq!(queued_work(&core), vec![(review.id, "worker".to_string()), (bg.id, "worker".to_string())]);
         assert_eq!(instructions(&core, bg.id), "");
     }
 
     /// 新着のチケットを1回見る（10秒ごとの刻みの、新着の分）
+    /// 新着になったチケットを図に流す
     async fn look_at_new_tasks(core: &SharedCore) {
-        let wf = engine_workflow(core).unwrap();
-        let mut w = Walk::new(core, &wf, Sw::read(core).unwrap());
-        w.step(wf.node("todo").unwrap(), "in", Batch::tick(String::new(), false)).await.unwrap();
-        w.finish();
+        arrivals(core, &engine_workflow(core).unwrap(), Sw::read(core).unwrap()).await.unwrap();
+    }
+
+    /// 今ある新着を全部、もう一度流す
+    async fn look_again(core: &SharedCore) {
+        core.store.note_all_arrivals().unwrap();
+        look_at_new_tasks(core).await;
     }
 
     fn undecided(core: &Core, title: &str) -> Task {
@@ -2780,8 +2922,8 @@ mod tests {
         look_at_new_tasks(&core).await;
         assert_eq!(queued_work(&core), vec![(decided.id, "worker".to_string())]);
         assert_eq!(queued(&core, "planner").iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![t.id]);
-        // 計画役に渡る前に何度見ても、1件のまま・人にも回さない
-        look_at_new_tasks(&core).await;
+        // 計画役に渡る前に何度流れても、1件のまま・人にも回さない
+        look_again(&core).await;
         assert_eq!(queued(&core, "planner").len(), 1);
         assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
 
@@ -2790,14 +2932,14 @@ mod tests {
         let types = core.store.get_settings().unwrap().phase_rules;
         let plan = phases::resolve_plan(&types, &[], serde_json::from_value(json!([{ "label": "直す", "acceptance": [{ "title": "直っている" }] }, "review"])).unwrap()).unwrap();
         phases::set_plan(&core, t.id, plan, None, "計画役").unwrap();
-        // 計画役が終わると、渡してあったチケットが出口から流れ、決まったチケットは見回りを待たずに着手へ入る
+        // 計画役が終わると、渡してあったチケットが出口から流れ、決まったチケットは着手へ入る
         core.agent_given.lock().unwrap().insert("planner".into(), vec![t.id]);
         let wf = engine_workflow(&core).unwrap();
         agents_done(&core, &wf, Sw::read(&core).unwrap()).await.unwrap();
         assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (decided.id, "worker".to_string())], "ボードの並び順");
         assert!(core.agent_given.lock().unwrap().is_empty(), "出口から流すのは1回だけ");
-        // 次の見回りでも同じ（二重に入れない）。計画役にはもう渡さない
-        look_at_new_tasks(&core).await;
+        // もう一度流れても同じ（二重に入れない）。計画役にはもう渡さない
+        look_again(&core).await;
         assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string()), (decided.id, "worker".to_string())], "ボードの並び順");
         assert!(queued(&core, "planner").is_empty());
     }
@@ -2819,20 +2961,26 @@ mod tests {
         assert_eq!(core.store.count_events_since_progress(t.id, PLAN_ASKED, "").unwrap(), 1);
         // 計画役が動いている間は、渡し直さない・人にも回さない（今まさに決めているかもしれない）
         assert!(core.runs.is_agent_running("planner"));
-        look_at_new_tasks(&core).await;
+        look_again(&core).await;
         assert!(queued(&core, "planner").is_empty());
         assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Todo);
-        // 計画役が終わると、渡したチケットが出口から流れる。決まっていないチケットは「段階が決まった？」で止まり、実行役へは流れない
-        // 計画役が決めずに終わった: 黙って段階なしにせず、人に回す。実行役へは流さない
+        // その間に来た新着は、捨てずに計画役の順番待ちに入れる
+        let next = undecided(&core, "検索を速くする");
+        look_at_new_tasks(&core).await;
+        assert_eq!(queued(&core, "planner").iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![next.id]);
+        // 待つ間に人が段階を決めたら、計画役を起こさない
+        phases::set_plan(&core, next.id, vec![], None, "利用者").unwrap();
+        let waiting = core.agent_queue.lock().unwrap().remove("planner").unwrap();
         core.runs.end_agent("planner");
+        assert!(!run_one(&core, planner, &waiting).unwrap());
+        core.store.update_task(next.id, TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+        // 計画役が決めずに終わった: 黙って段階なしにせず、人に回す。実行役へは流さない
         assert_eq!(core.agent_given.lock().unwrap().get("planner"), Some(&vec![t.id]), "起こした時に、渡したチケットを覚えている");
         agents_done(&core, &wf, Sw::read(&core).unwrap()).await.unwrap();
-        assert!(queued_work(&core).is_empty(), "決まっていないチケットは「計画役が段階を決めた？」で止まる");
-        look_at_new_tasks(&core).await;
         let asked = core.store.get_task(t.id).unwrap().unwrap();
         assert_eq!((asked.status, asked.needs.as_deref(), asked.plan.clone()), (TaskStatus::NeedsYou, Some(prompts::PLAN_UNDECIDED), None));
         assert!(queued_work(&core).is_empty() && queued(&core, "planner").is_empty());
-        look_at_new_tasks(&core).await;
+        look_again(&core).await;
         assert!(queued(&core, "planner").is_empty(), "人に回したチケットは、もう新着ではない");
 
         // 人が詳細パネルで段階を決めると、新着に戻って着手へ流れる
@@ -2880,7 +3028,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        look_at_new_tasks(&core).await;
+        agents_done(&core, &wf, Sw::read(&core).unwrap()).await.unwrap();
         let asked = core.store.get_task(t.id).unwrap().unwrap();
         let needs = asked.needs.unwrap_or_default();
         assert_eq!(asked.status, TaskStatus::NeedsYou);

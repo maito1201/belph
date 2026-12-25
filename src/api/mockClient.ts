@@ -525,7 +525,7 @@ export function demoSnapshot(): Snapshot {
       lastWakeAt: iso(25),
       lastWakeReason: "収集役: PR belph#12「ハートビート」 の CI: PENDING → FAILURE",
       drive: { pushed: 9, handedOff: 2, retried: 1, unblocked: 3, humanReplies: 4 },
-      nodes: { every_5min: iso(1), github: iso(1), collector: iso(25), settled: iso(14), pushable: iso(14), push_cap: iso(14), pusher: iso(14), every_10sec: iso(0), todo: iso(0), startable: iso(0), start: iso(0) },
+      nodes: { every_5min: iso(1), github: iso(1), collector: iso(25), settled: iso(14), pushable: iso(14), push_cap: iso(14), pusher: iso(14), arrived: iso(0), startable: iso(0) },
     },
     defaultAutoPrompts: {
       autonomy: "- 自分で確かめられることは人に聞かず、自分で確かめる。",

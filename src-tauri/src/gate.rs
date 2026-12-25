@@ -1023,7 +1023,7 @@ mod tests {
 
     #[tokio::test]
     async fn reviews_and_fixes_made_by_the_workflow_go_straight_to_the_worker_queue() {
-        // 図の中で作ったレビュー・修正のチケットは、10秒ごとの新着の見回りを待たずに、線で実行役の順番待ちに入る
+        // 図の中で作ったレビュー・修正のチケットは、線で実行役の順番待ちに入る
         let (core, _) = pr_core(false);
         see_prs(&core, &[pr("a1")]).await;
         let id = gate(&core).task_id;

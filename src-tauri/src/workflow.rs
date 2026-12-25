@@ -261,7 +261,7 @@ pub fn item_fields(stages: &[PhaseRule]) -> Vec<ItemField> {
         f("planned", "踏む段階が決まっている（段階を踏まないと決めたチケットも含む）", Some(Tasks), ValueType::Bool),
         f("title", "タイトル", Some(Tasks), ValueType::Text),
         f("running", "AI が今このチケットの作業をしている", Some(Tasks), ValueType::Bool),
-        f("ai_waiting", "新着で担当が AI（10秒以内に実行役が着手する）", Some(Tasks), ValueType::Bool),
+        f("ai_waiting", "新着で担当が AI（実行役が着手する）", Some(Tasks), ValueType::Bool),
         f("queued", "実行役に動かすと決まり、空き枠を待っている", Some(Tasks), ValueType::Bool),
         f("pr_review", "PR レビューの仕組みが作ったチケット（レビュー・修正）", Some(Tasks), ValueType::Bool),
         f("paused", "人が停止させた", Some(Tasks), ValueType::Bool),
@@ -371,7 +371,8 @@ fn noted(mut f: FieldSpec, note: &'static str) -> FieldSpec {
     f
 }
 
-pub const EVENTS: [(&str, &str); 5] = [
+pub const EVENTS: [(&str, &str); 6] = [
+    ("arrived", "チケットが新着になった"),
     ("settled", "チケットが要対応・ブロックになった"),
     ("run_error", "AI の作業がエラーで終わった"),
     ("requested", "チャットで収集を頼まれた"),
@@ -392,7 +393,7 @@ pub const ACTIONS: [(&str, &str); 7] = [
 /// 出来事が流す項目の種類
 pub fn event_flow(event: &str) -> Flow {
     match event {
-        "settled" | "run_error" | "review_done" | "fix_done" => Flow::Tasks,
+        "arrived" | "settled" | "run_error" | "review_done" | "fix_done" => Flow::Tasks,
         _ => Flow::Tick,
     }
 }
@@ -1366,7 +1367,6 @@ pub fn default_workflow() -> Workflow {
     const C3: f64 = COL_X + COL_PITCH * 3.0;
     const C4: f64 = COL_X + COL_PITCH * 4.0;
     const C5: f64 = COL_X + COL_PITCH * 5.0;
-    const C6: f64 = COL_X + COL_PITCH * 6.0;
     let n = |id: &str, kind, title: &str, config: Value, x, y| Node {
         id: id.into(),
         kind,
@@ -1547,41 +1547,38 @@ pub fn default_workflow() -> Workflow {
     ]);
 
     // ---- 整理 › 新しい仕事を始める: 図の外で生まれた新着のチケット（人・秘書・収集役が作った、担当を AI に変えた、計画役が段階を決めた）を
-    //      10秒ごとに見つける。踏む段階が決まっていれば着手させ、決まっていなければ計画役が先に決める（決めたチケットは、計画役の出口から着手へ流れる）。
+    //      新着になった時に受け取る。踏む段階が決まっていれば着手させ、決まっていなければ計画役が先に決める（決まると、もう一度ここから着手へ流れる）。
     //      図の中で作ったチケット（PR レビュー・修正）は線で遂行へ流れるので、ここは取りこぼした時の受け皿でしかない ----
     nodes.extend(inside(
         "starting",
         vec![
-            n("every_10sec", K::Schedule, "10秒ごと", json!({ "every": 10, "unit": "sec" }), C0, 80.0),
-            n("todo", K::FindTasks, "新着のチケットを見つける（人・秘書・収集役が作ったチケット）", json!({ "statuses": ["todo"] }), C1, 80.0),
-            n("startable", K::Filter, "担当が AI（バックグラウンド）？", json!({ "rules": [rule("executor", "in", json!(["background"]))] }), C2, 80.0),
-            n("planned", K::Filter, "踏む段階が決まっている？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C3, 60.0),
-            output("s_out", "実行役に着手させる", C6, 40.0),
+            n("arrived", K::Event, "チケットが新着になった", json!({ "event": "arrived", "note": "新着" }), C0, 80.0),
+            n("startable", K::Filter, "担当が AI（バックグラウンド）？", json!({ "rules": [rule("executor", "in", json!(["background"]))] }), C1, 80.0),
+            n("planned", K::Filter, "踏む段階が決まっている？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C2, 60.0),
+            output("s_out", "実行役に着手させる", C5, 40.0),
             n(
                 "planner",
                 K::Agent,
                 "計画役: この仕事が踏む段階を決める",
                 json!({ "system": prompts::default_planner(), "prompt": prompts::DEFAULT_PLANNER_PROMPT, "tools": ["get_task", "plan_task", "get_profile", "approve"] }),
-                C4,
+                C3,
                 120.0,
             ),
-            // 計画役が終わると、渡したチケットが出口から流れてくる。決まっていれば、次の見回りを待たずに着手へ
-            // （決まっていなければここで止まり、次の見回りで計画役の手前から人に回る）
-            n("decided", K::Filter, "計画役が段階を決めた？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C5, 120.0),
+            // 計画役が終わると、渡したチケットのうち、まだ着手へ進んでいないものが出口から流れてくる（決まらなかったチケットは、エンジンが人に回す）
+            n("decided", K::Filter, "計画役が段階を決めた？", json!({ "rules": [rule("planned", "is_true", off.clone())] }), C4, 120.0),
         ],
     ));
     edges.extend([
         e("planner", "done", "decided"),
         e("decided", "yes", "s_out"),
-        e("every_10sec", "out", "todo"),
-        e("todo", "out", "startable"),
+        e("arrived", "out", "startable"),
         e("startable", "yes", "planned"),
         e("planned", "yes", "s_out"),
         e("planned", "no", "planner"),
     ]);
 
     // ---- 整理 › PR レビューを回す: push → レビュー → 結論 → 修正 → レビューし直し、の輪。ここで作った（新着にした）レビュー・修正のチケットは、
-    //      出口から遂行へ流れて、実行役の枠で動く（10秒ごとの見回りは待たない）。上から①②③の順に輪を回る ----
+    //      出口から遂行へ流れて、実行役の枠で動く。上から①②③の順に輪を回る ----
     nodes.extend(inside(
         "pr_loop",
         vec![
@@ -1856,7 +1853,7 @@ mod tests {
         assert_eq!(wf.edges.iter().filter(|e| e.from == "organize" && e.to == "execute").count(), 1);
         let flat = wf.flatten().unwrap();
         let into_gate: Vec<&str> = flat.edges.iter().filter(|e| e.to == "ready").map(|e| e.from.as_str()).collect();
-        // 図の中で作ったチケット（レビュー・修正）も、新着の見回りを待たずに線で遂行へ流れる
+        // 図の中で作ったチケット（レビュー・修正）も、線で遂行へ流れる
         assert_eq!(into_gate, vec!["fix_it", "continue_work", "decided", "planned", "review", "review_again", "fix", "recheck", "retry_work"]);
         // 遂行の条件 → 開発の段階 → 実行役
         assert_eq!(flat.next("ready", "out").map(|(n, _)| n.id.as_str()).collect::<Vec<_>>(), vec!["stages"]);
@@ -1910,7 +1907,7 @@ mod tests {
         assert!(bad(&|wf| wf.edges.push(edge("execute", "x_out", "collect", "c_tick"))).contains("出口「x_out」はありません"));
         assert!(bad(&|wf| {
             wf.nodes.push(part("loop_in", NodeKind::FnInput, "starting"));
-            wf.edges.push(edge("loop_in", "out", "todo", "in"));
+            wf.edges.push(edge("loop_in", "out", "startable", "in"));
             wf.edges.push(edge("starting", "s_out", "starting", "loop_in"));
         })
         .contains("輪になっています"));

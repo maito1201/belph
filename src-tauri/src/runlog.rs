@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn rounds_where_nothing_happened_are_one_entry_with_a_count() {
         let (core, _) = core_with_sink();
-        let quiet = || run(RunState::Quiet, vec![step("every_10sec", None), step("todo", Some("every_10sec"))]);
+        let quiet = || run(RunState::Quiet, vec![step("every_5min", None), step("blocked", Some("every_5min"))]);
         for _ in 0..3 {
             finish(&core, quiet());
         }
@@ -180,7 +180,7 @@ mod tests {
         let all = core.store.list_runs().unwrap();
         assert_eq!((all.len(), all[0].repeats), (1, 4));
         // 別の道を通った回・何か起きた回は分ける。起きた後の見回りも、前の見回りにはまとめない
-        finish(&core, run(RunState::Done, vec![step("every_10sec", None)]));
+        finish(&core, run(RunState::Done, vec![step("every_5min", None)]));
         finish(&core, quiet());
         assert_eq!(core.store.list_runs().unwrap().iter().map(|r| r.repeats).collect::<Vec<_>>(), [1, 1, 4]);
     }

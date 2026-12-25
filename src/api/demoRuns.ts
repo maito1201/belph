@@ -56,7 +56,6 @@ function make(hops: Hop[], ago: number, took: number | null, rest: Partial<Autom
   };
 }
 
-const LOOK: Hop[] = [["every_10sec", null, "", ""], ["todo", "every_10sec", "out", "該当なし"]];
 const NO_CHANGE: Hop[] = [
   ["every_5min", null, "", ""],
   ["github", "every_5min", "out", "変化なし"],
@@ -85,16 +84,16 @@ const ciFailed = (text: string, task: string): Hop[] => [
   ["worker", "stages", "out", "1件を順番待ちに入れた", [task], true],
 ];
 const plan = (task: string): Hop[] => [
-  ["every_10sec", null, "", ""],
-  ["todo", "every_10sec", "out", "1件", [task]],
-  ["startable", "todo", "out", "はい", [task]],
+  ["arrived", null, "", "", [task]],
+  ["startable", "arrived", "out", "はい", [task]],
   ["planned", "startable", "yes", "いいえ", [task]],
   ["planner", "planned", "no", "1件を渡した", [task], true],
 ];
 const start = (task: string): Hop[] => [
-  ["planner", null, "", "判断を終えた", [task]],
-  ["decided", "planner", "done", "はい", [task]],
-  ["ready", "decided", "yes", "", [task]],
+  ["arrived", null, "", "", [task]],
+  ["startable", "arrived", "out", "はい", [task]],
+  ["planned", "startable", "yes", "はい", [task]],
+  ["ready", "planned", "yes", "", [task]],
   ["stages", "ready", "out", "", [task]],
   ["worker", "stages", "out", "1件を順番待ちに入れた", [task], true],
 ];
@@ -126,7 +125,6 @@ function history(): AutomationRun[] {
   const work = (task: string, ago: number, took: number, result: string, rest: Partial<AutomationRun> = {}) =>
     make(agent("worker", task), ago, took, { source: "work", result, acts: [{ at: at(ago - 8), text: "Read orders.ts" }, { at: at(ago - took / 2), text: "pnpm test" }], ...rest });
   return [
-    make(LOOK, 4, 0, { repeats: 41, startedAt: at(7 * min) }),
     make(NO_CHANGE, 3 * min, 2, { repeats: 2, startedAt: at(8 * min) }),
     make(reviewed("#40 レビュー api#118 通知メールの送信漏れ"), 7 * min, 1),
     work("#28 送料の計算を注文単位にそろえる", 22 * min, 13 * min, "送料の計算を1か所にまとめ、PR を出した"),
@@ -166,12 +164,6 @@ export function playDemoEngine(client: MockClient) {
       then?.();
     });
   };
-
-  let look = client.runs[0];
-  setInterval(() => {
-    look = look.state === "quiet" ? { ...look, lastAt: at(0), endedAt: at(0), repeats: look.repeats + 1 } : make(LOOK, 0, 0);
-    put(look);
-  }, 10_000);
 
   const worker = (task: string, result: string) =>
     ai(agent("worker", task), "work", ["Read orders.ts", "Grep findOrders", "Edit orderFilter.ts", "Edit orderFilter.test.ts", "pnpm test", "git diff --stat", "pnpm lint", "gh pr create"], 4, result);

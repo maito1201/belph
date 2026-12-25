@@ -3,11 +3,16 @@
 use crate::models::*;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// 新着になってから、まだ図に流していないチケット。どこから書き込んでもここを通るので、エンジンは探しに行かなくてよい
+    arrivals: Mutex<BTreeSet<i64>>,
+    /// arrivals に足した合図
+    pub arrived: tokio::sync::Notify,
 }
 
 /// 現在時刻（RFC3339, ローカルタイムゾーン）
@@ -428,10 +433,31 @@ impl Store {
             }
             conn.pragma_update(None, "user_version", (i + 1) as i64)?;
         }
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Store { conn: Mutex::new(conn), arrivals: Mutex::default(), arrived: tokio::sync::Notify::new() })
     }
 
     // ---- tasks ----
+
+    fn note_arrivals(&self, ids: impl IntoIterator<Item = i64>) {
+        self.arrivals.lock().unwrap().extend(ids);
+        self.arrived.notify_one();
+    }
+
+    /// 今ある新着を全部、新着になったものとして数え直す（起動した時・図を保存した時）
+    pub fn note_all_arrivals(&self) -> Result<()> {
+        self.note_arrivals(self.list_tasks(Some(&[TaskStatus::Todo]), false)?.into_iter().map(|t| t.id));
+        Ok(())
+    }
+
+    /// 新着になったチケットを取り出す
+    pub fn take_arrivals(&self) -> BTreeSet<i64> {
+        std::mem::take(&mut *self.arrivals.lock().unwrap())
+    }
+
+    /// 今は流せなかったチケットを戻す。合図は出さない（次の時計で流し直す）
+    pub fn put_back_arrivals(&self, ids: impl IntoIterator<Item = i64>) {
+        self.arrivals.lock().unwrap().extend(ids);
+    }
 
     pub fn create_task(&self, t: NewTask) -> Result<Task> {
         let title = t.title.trim();
@@ -472,7 +498,11 @@ impl Store {
             place_by_priority(&conn, id, priority)?;
             id
         };
-        self.get_task(id)?.ok_or_else(|| anyhow!("作成したタスク #{id} が読めません"))
+        let task = self.get_task(id)?.ok_or_else(|| anyhow!("作成したタスク #{id} が読めません"))?;
+        if task.status == TaskStatus::Todo {
+            self.note_arrivals([id]);
+        }
+        Ok(task)
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<Task>> {
@@ -541,6 +571,8 @@ impl Store {
 
     /// 存在しない id はエラー。updated_at を更新する
     pub fn update_task(&self, id: i64, patch: TaskPatch) -> Result<Task> {
+        // 着手できるかを決める項目に触る時だけ、前の中身と比べる
+        let before = if patch.status.is_some() || patch.executor.is_some() || patch.plan.is_some() { self.get_task(id)? } else { None };
         let mut sets: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         let mut push = |col: &str, v: rusqlite::types::Value| {
@@ -613,7 +645,12 @@ impl Store {
         if changed == 0 {
             return Err(anyhow!("タスク #{id} が見つかりません"));
         }
-        self.get_task(id)?.ok_or_else(|| anyhow!("タスク #{id} が見つかりません"))
+        let task = self.get_task(id)?.ok_or_else(|| anyhow!("タスク #{id} が見つかりません"))?;
+        let changed = before.is_some_and(|b| (b.status, b.executor, &b.plan) != (task.status, task.executor, &task.plan));
+        if changed && task.status == TaskStatus::Todo {
+            self.note_arrivals([id]);
+        }
+        Ok(task)
     }
 
     /// 並べ替え。id を before_id の直前に置く。before_id が None なら一番下。

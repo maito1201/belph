@@ -118,7 +118,7 @@
       {
         "flow": "tasks",
         "key": "ai_waiting",
-        "label": "新着で担当が AI（10秒以内に実行役が着手する）",
+        "label": "新着で担当が AI（実行役が着手する）",
         "value": {
           "type": "bool"
         }
@@ -499,6 +499,10 @@
             "kind": {
               "default": "settled",
               "options": [
+                [
+                  "arrived",
+                  "チケットが新着になった"
+                ],
                 [
                   "settled",
                   "チケットが要対応・ブロックになった"
@@ -1589,13 +1593,7 @@
         "toPort": "in"
       },
       {
-        "from": "every_10sec",
-        "port": "out",
-        "to": "todo",
-        "toPort": "in"
-      },
-      {
-        "from": "todo",
+        "from": "arrived",
         "port": "out",
         "to": "startable",
         "toPort": "in"
@@ -2359,29 +2357,15 @@
       },
       {
         "config": {
-          "every": 10,
-          "unit": "sec"
+          "event": "arrived",
+          "note": "新着"
         },
         "enabled": true,
-        "id": "every_10sec",
-        "kind": "schedule",
+        "id": "arrived",
+        "kind": "event",
         "parent": "starting",
-        "title": "10秒ごと",
+        "title": "チケットが新着になった",
         "x": 16.0,
-        "y": 80.0
-      },
-      {
-        "config": {
-          "statuses": [
-            "todo"
-          ]
-        },
-        "enabled": true,
-        "id": "todo",
-        "kind": "find_tasks",
-        "parent": "starting",
-        "title": "新着のチケットを見つける（人・秘書・収集役が作ったチケット）",
-        "x": 312.0,
         "y": 80.0
       },
       {
@@ -2401,7 +2385,7 @@
         "kind": "filter",
         "parent": "starting",
         "title": "担当が AI（バックグラウンド）？",
-        "x": 608.0,
+        "x": 312.0,
         "y": 80.0
       },
       {
@@ -2419,7 +2403,7 @@
         "kind": "filter",
         "parent": "starting",
         "title": "踏む段階が決まっている？",
-        "x": 904.0,
+        "x": 608.0,
         "y": 60.0
       },
       {
@@ -2429,7 +2413,7 @@
         "kind": "fn_output",
         "parent": "starting",
         "title": "実行役に着手させる",
-        "x": 1792.0,
+        "x": 1496.0,
         "y": 40.0
       },
       {
@@ -2448,7 +2432,7 @@
         "kind": "agent",
         "parent": "starting",
         "title": "計画役: この仕事が踏む段階を決める",
-        "x": 1200.0,
+        "x": 904.0,
         "y": 120.0
       },
       {
@@ -2466,7 +2450,7 @@
         "kind": "filter",
         "parent": "starting",
         "title": "計画役が段階を決めた？",
-        "x": 1496.0,
+        "x": 1200.0,
         "y": 120.0
       },
       {

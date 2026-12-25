@@ -1095,7 +1095,7 @@ describe("オートメーション", () => {
     // 新着は、踏む段階が決まっていなければ計画役が先に決める（計画役は同じ画面に見える）
     await user.click(crumbs().getByRole("button", { name: "整理" }));
     await enter("新しい仕事を始める（踏む段階を決めてから）");
-    for (const name of ["きっかけ 10秒ごと", "条件 踏む段階が決まっている？", "AI エージェント 計画役: この仕事が踏む段階を決める", "条件 計画役が段階を決めた？", "階層 実行役に着手させる"]) {
+    for (const name of ["きっかけ チケットが新着になった", "条件 踏む段階が決まっている？", "AI エージェント 計画役: この仕事が踏む段階を決める", "条件 計画役が段階を決めた？", "階層 実行役に着手させる"]) {
       expect(nodeButton(name)).toBeInTheDocument();
     }
     // PR レビューの輪は、①②③の順に並ぶ
@@ -1345,10 +1345,9 @@ describe("オートメーション", () => {
   it("昔の保存（ファンクションの無い平らな図）はそのまま1枚で出て、既定に戻すと階層の図になる", async () => {
     const { user } = await open((s) => {
       s.workflow = {
-        nodes: s.workflow.nodes.filter((n) => ["every_10sec", "todo", "startable", "worker"].includes(n.id)).map((n) => ({ ...n, parent: undefined })),
+        nodes: s.workflow.nodes.filter((n) => ["arrived", "startable", "worker"].includes(n.id)).map((n) => ({ ...n, parent: undefined })),
         edges: [
-          { from: "every_10sec", port: "out", to: "todo", toPort: "in" },
-          { from: "todo", port: "out", to: "startable", toPort: "in" },
+          { from: "arrived", port: "out", to: "startable", toPort: "in" },
           { from: "startable", port: "yes", to: "worker", toPort: "in" },
         ],
       };

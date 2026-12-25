@@ -221,7 +221,7 @@ export function flatten(wf: Workflow): Workflow {
 // ---- 線を流れる項目（平らな図で見る） ----
 
 /** チケットを流す出来事（ほかの出来事は合図を流す）。workflow.rs の event_flow と同じ */
-const TASK_EVENTS = ["settled", "run_error", "review_done", "fix_done"];
+const TASK_EVENTS = ["arrived", "settled", "run_error", "review_done", "fix_done"];
 
 /** 働く部品の出口から出る項目の種類。入口に何も来ていない条件は null */
 function portFlow(specs: Specs, inflow: Map<string, Flow>, from: WorkflowNode, port: string): Flow | null {
