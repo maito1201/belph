@@ -161,7 +161,23 @@ ALTER TABLE tasks ADD COLUMN plan TEXT;
 CREATE TABLE task_prs (
     task_id INTEGER PRIMARY KEY,
     pr_url TEXT NOT NULL
-);"#];
+);"#, r#"
+-- オートメーションの実行の記録（runlog.rs。models::AutomationRun の JSON）。ファンクションごとに直近の分だけを残す
+CREATE TABLE automation_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+CREATE INDEX idx_automation_runs_root ON automation_runs(root, at_ms);
+CREATE TABLE automation_run_functions (
+    function TEXT NOT NULL,
+    run_id INTEGER NOT NULL REFERENCES automation_runs(id) ON DELETE CASCADE,
+    PRIMARY KEY (function, run_id)
+);
+CREATE INDEX idx_automation_run_functions_run ON automation_run_functions(run_id);
+"#];
 
 /// チケットごとの段階の並び（plan 列）を足したマイグレーションの番号（1始まり）。これを通った時に1度だけ、既存のチケットの plan を埋める
 const PLAN_MIGRATION: usize = 13;
@@ -231,6 +247,33 @@ fn read_automaton(conn: &Connection) -> Result<AutomatonState> {
         Some(j) => serde_json::from_str(&j).context("automaton の JSON が壊れています")?,
         None => AutomatonState::default(),
     })
+}
+
+fn write_run(conn: &Connection, run: &mut AutomationRun) -> Result<()> {
+    let at_ms = chrono::DateTime::parse_from_rfc3339(&run.last_at).context("実行の記録の時刻が不正です")?.timestamp_millis();
+    let state = serde_json::to_value(run.state)?.as_str().unwrap_or_default().to_string();
+    let row = params![run.root(), at_ms, state, serde_json::to_string(run)?];
+    if run.id == 0 {
+        conn.execute("INSERT INTO automation_runs (root, at_ms, state, json) VALUES (?1, ?2, ?3, ?4)", row)?;
+        run.id = conn.last_insert_rowid();
+    } else {
+        conn.execute(
+            "UPDATE automation_runs SET root = ?1, at_ms = ?2, state = ?3, json = ?4 WHERE id = ?5",
+            params![run.root(), at_ms, state, serde_json::to_string(run)?, run.id],
+        )?;
+    }
+    for f in &run.functions {
+        conn.execute("INSERT OR IGNORE INTO automation_run_functions (function, run_id) VALUES (?1, ?2)", params![f, run.id])?;
+        // 動いている記録は、古くても捨てない
+        conn.execute(
+            "DELETE FROM automation_run_functions WHERE function = ?1 AND run_id IN (
+                 SELECT r.id FROM automation_run_functions f JOIN automation_runs r ON r.id = f.run_id
+                 WHERE f.function = ?1 AND r.state != 'running' ORDER BY r.at_ms DESC, r.id DESC LIMIT -1 OFFSET ?2)",
+            params![f, crate::runlog::KEEP],
+        )?;
+    }
+    conn.execute("DELETE FROM automation_runs WHERE id NOT IN (SELECT run_id FROM automation_run_functions)", [])?;
+    Ok(())
 }
 
 const PR_GATE_COLUMNS: &str = "pr_url, task_id, checked_sha, fix_task_id, rounds, check_after, judged, fix_seen";
@@ -975,6 +1018,61 @@ impl Store {
             params![serde_json::to_string(&st)?],
         )?;
         Ok(st)
+    }
+
+    // ---- automation runs ----
+
+    /// 実行の記録を残す（id が 0 なら新しく作って id を入れる）。通ったファンクションごとに、古い記録を捨てる
+    pub fn save_run(&self, run: &mut AutomationRun) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        write_run(&tx, run)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 読んで変えて書くまでを1つのロックで行う。もう捨てた記録なら None
+    pub fn change_run(&self, id: i64, f: impl FnOnce(&mut AutomationRun)) -> Result<Option<AutomationRun>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let json: Option<String> = tx.query_row("SELECT json FROM automation_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let Some(json) = json else { return Ok(None) };
+        let mut run: AutomationRun = serde_json::from_str(&json)?;
+        run.id = id;
+        f(&mut run);
+        write_run(&tx, &mut run)?;
+        tx.commit()?;
+        Ok(Some(run))
+    }
+
+    pub fn delete_run(&self, id: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM automation_runs WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// root から始まった、except 以外の最後の記録
+    pub fn last_run_of(&self, root: &str, except: i64) -> Result<Option<AutomationRun>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, json FROM automation_runs WHERE root = ?1 AND id != ?2 ORDER BY at_ms DESC, id DESC LIMIT 1",
+                params![root, except],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, json)| Ok(AutomationRun { id, ..serde_json::from_str(&json)? })).transpose()
+    }
+
+    /// 残っている記録の全部（新しい順）
+    pub fn list_runs(&self) -> Result<Vec<AutomationRun>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, json FROM automation_runs ORDER BY at_ms DESC, id DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, json) = row?;
+            Ok(AutomationRun { id, ..serde_json::from_str(&json).context("実行の記録の JSON が壊れています")? })
+        })
+        .collect()
     }
 
     /// 保存したオートメーションの図。無ければ None（既定の図を使う）

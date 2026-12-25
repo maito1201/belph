@@ -729,3 +729,251 @@ button.wf-crumb:hover {
 .wf-inspector[hidden] {
   display: none;
 }
+
+/* ---- 動き: 図の上に出す光・動いているノード・潜る動き ---- */
+
+.wf-area {
+  position: relative;
+  contain: strict;
+}
+
+.wf-node,
+.wf-edge-line {
+  transition:
+    opacity 0.22s var(--ease),
+    border-color 0.22s var(--ease),
+    stroke 0.22s var(--ease);
+}
+
+/* 記録を選ぶ・乗せると、通った所だけを残して、ほかを引かせる */
+.has-trace .wf-node:not(.on-trace, .is-running) {
+  opacity: 0.32;
+}
+
+.has-trace .wf-edge:not(.on-trace) {
+  opacity: 0.25;
+}
+
+.has-trace .wf-edge.on-trace .wf-edge-line {
+  stroke: var(--fg);
+  stroke-width: 2;
+}
+
+/* 光は図の部品に重ねるだけで、操作は通す */
+.wf-light {
+  position: absolute;
+  inset: 0;
+  color: #fff;
+  pointer-events: none;
+}
+
+.wf-light .is-error {
+  color: var(--st-blocked);
+}
+
+.wf-comet {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* 尾の先頭が線を走り切った後、尾も終点に吸い込まれる。--len は尾の長さ（線の長さを 100 とする） */
+.wf-comet path {
+  --len: 34;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: calc(3px * var(--inv, 1));
+  stroke-linecap: round;
+  stroke-dasharray: var(--len) 300;
+  stroke-dashoffset: calc(var(--len) + 1);
+  opacity: 0;
+  animation: wf-comet var(--dur) linear var(--at) both;
+}
+
+.wf-comet path + path {
+  --len: 14;
+  stroke-width: calc(2px * var(--inv, 1));
+  --o: 0.95;
+}
+
+@keyframes wf-comet {
+  0% {
+    stroke-dashoffset: var(--len);
+    opacity: 0;
+  }
+  8%,
+  88% {
+    opacity: var(--o, 0.3);
+  }
+  100% {
+    stroke-dashoffset: calc(var(--len) - 134);
+    opacity: 0;
+  }
+}
+
+.wf-spark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, color-mix(in srgb, currentColor 85%, transparent), color-mix(in srgb, currentColor 22%, transparent) 42%, transparent);
+  opacity: 0;
+  animation: wf-spark calc(var(--dur) * 0.746) linear var(--at) both;
+}
+
+@keyframes wf-spark {
+  0% {
+    offset-distance: 0%;
+    opacity: 0;
+  }
+  12%,
+  92% {
+    opacity: 1;
+  }
+  100% {
+    offset-distance: 100%;
+    opacity: 0;
+  }
+}
+
+.wf-halo {
+  position: absolute;
+  border-radius: var(--radius-m);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, currentColor 80%, transparent),
+    0 0 28px 2px color-mix(in srgb, currentColor 26%, transparent);
+  opacity: 0;
+  animation: wf-halo 1.1s var(--ease) var(--at) both;
+}
+
+@keyframes wf-halo {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.025);
+  }
+}
+
+/* 動いているノード: 枠を光が回り続ける */
+@property --wf-beam {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.wf-node.is-running {
+  border-color: rgb(255 255 255 / 0.28);
+}
+
+.wf-node.is-running::before {
+  position: absolute;
+  inset: -2px;
+  border-radius: 9px;
+  padding: 2px;
+  background: conic-gradient(from var(--wf-beam), transparent 0 58%, rgb(255 255 255 / 0.3) 80%, #fff 97%, transparent);
+  content: "";
+  pointer-events: none;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  animation: wf-beam 2.6s linear infinite;
+}
+
+.wf-node.is-running::after {
+  position: absolute;
+  z-index: -1;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow: 0 0 30px 1px rgb(255 255 255 / 0.14);
+  content: "";
+  pointer-events: none;
+  animation: wf-breathe 2.6s ease-in-out infinite;
+}
+
+@keyframes wf-beam {
+  to {
+    --wf-beam: 360deg;
+  }
+}
+
+@keyframes wf-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.wf-node.is-running .wf-live {
+  color: var(--st-running);
+}
+
+/* 今している事の文: 左から右へ光が通る */
+.wf-doing,
+.rl-item.is-running .rl-text {
+  background: linear-gradient(100deg, var(--fg-muted) 40%, #fff 50%, var(--fg-muted) 60%) 100% 0 / 250% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: wf-shimmer 2.4s linear infinite;
+}
+
+@keyframes wf-shimmer {
+  to {
+    background-position: -25% 0;
+  }
+}
+
+/* 定期のノード: 次に動くまでの、過ぎた分 */
+.wf-clock {
+  position: absolute;
+  right: 8px;
+  bottom: 0;
+  left: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--wf-trigger);
+  opacity: 0.75;
+  transform: scaleX(var(--p));
+  transform-origin: 0 50%;
+  transition: transform 1s linear;
+}
+
+/* 潜る・戻る動き */
+.wf-canvas.is-ghost,
+.wf-portal {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.wf-portal {
+  border: 1px solid var(--line-focus);
+  border-radius: var(--radius-l);
+  background: var(--app-surface), var(--bg-app);
+  box-shadow: 0 0 80px rgb(255 255 255 / 0.08);
+}
+
+.is-ghost .wf-light {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-light {
+    display: none;
+  }
+
+  .wf-node.is-running::before,
+  .wf-node.is-running::after,
+  .wf-doing,
+  .rl-item.is-running .rl-text {
+    animation: none;
+  }
+}

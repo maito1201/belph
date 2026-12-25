@@ -16,11 +16,12 @@ use crate::desktop;
 use crate::gate::{self, OpenPr};
 use crate::models::{CheckStatus, 
     Executor, IssueRef, IssueStatus, Observation, PrStatus, Task, TaskPatch, TaskStatus, Watch, WatchUntil,
-    WatchedState,
+    WatchedState, AutomationRun, RunSource, RunState, RunStep,
 };
 use crate::orchestrator::{self, clear_error, clip, set_error, start_task};
 use crate::phases;
 use crate::prompts;
+use crate::runlog;
 use crate::runner;
 use crate::sessions;
 use crate::state::{Core, SharedCore};
@@ -175,6 +176,10 @@ pub(crate) async fn agents_done(core: &SharedCore, wf: &Workflow, sw: Sw) -> Res
             if let Some(t) = core.store.get_task(task)? {
                 items.push(task_item(core, &t, "", &watched)?);
             }
+        }
+        if !items.is_empty() {
+            w.enter(node, None, "", &items);
+            w.note(node, "判断を終えた", false);
         }
         if let Err(e) = w.follow(node, "done", Batch { flow: Flow::Tasks, items }).await {
             r = Err(e);
@@ -846,21 +851,59 @@ fn filter_holds(node: &Node, item: &Item, globals: &Map<String, Value>) -> bool 
 
 type Step<'b> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'b>>;
 
-/// きっかけから線をたどる1回分。働いたノードは画面に出す（finish）
+/// 記録に出す、項目の名前
+fn item_label(core: &Core, item: &Item) -> Option<String> {
+    if let Some(text) = item.fields.get("text").and_then(Value::as_str) {
+        return Some(text.to_string());
+    }
+    let t = core.store.get_task(item.task?).ok().flatten()?;
+    Some(format!("#{} {}", t.id, t.title))
+}
+
+/// きっかけから線をたどる1回分。働いたノードは画面に出し、通った道は実行の記録に残す（finish）
 struct Walk<'a> {
     core: &'a SharedCore,
     wf: &'a Workflow,
     sw: Sw,
     lit: Vec<String>,
+    /// 通ったノード（通った順）
+    run: AutomationRun,
 }
 
 impl<'a> Walk<'a> {
     fn new(core: &'a SharedCore, wf: &'a Workflow, sw: Sw) -> Self {
-        Walk { core, wf, sw, lit: Vec::new() }
+        let now = now_rfc3339();
+        let run = AutomationRun { state: RunState::Running, started_at: now.clone(), last_at: now, repeats: 1, ..Default::default() };
+        Walk { core, wf, sw, lit: Vec::new(), run }
+    }
+
+    /// 通ったノードを記録に足す。from は前のノードと、その出口（きっかけは None）
+    fn enter(&mut self, node: &Node, from: Option<(&Node, &str)>, port: &str, items: &[Item]) {
+        self.run.steps.push(RunStep {
+            node: node.id.clone(),
+            name: node.name(),
+            from: from.map(|(n, _)| n.id.clone()),
+            from_port: from.map_or(String::new(), |(_, p)| p.to_string()),
+            port: port.to_string(),
+            count: items.len(),
+            items: runlog::item_labels(items.iter().take(3).filter_map(|i| item_label(self.core, i))),
+            ..Default::default()
+        });
+    }
+
+    /// 今いるノードで、どうなったか。acted は、見ただけでなく何かが起きたか
+    fn note(&mut self, node: &Node, result: impl Into<String>, acted: bool) {
+        if let Some(s) = self.run.steps.iter_mut().rev().find(|s| s.node == node.id) {
+            s.result = result.into();
+            s.acted = acted;
+        }
     }
 
     /// きっかけのノードの出口から流す。後ろのどこかが働いたら true
     async fn fire(&mut self, trigger: &Node, batch: Batch) -> Result<bool> {
+        if !batch.items.is_empty() {
+            self.enter(trigger, None, "", &batch.items);
+        }
         let acted = self.follow(trigger, "out", batch).await?;
         if acted {
             self.lit.push(trigger.id.clone());
@@ -877,9 +920,22 @@ impl<'a> Walk<'a> {
             let wf = self.wf;
             let mut acted = false;
             for (next, to_port) in wf.next(&from.id, port).collect::<Vec<_>>() {
-                if self.step(next, to_port, batch.clone()).await? {
-                    self.lit.push(next.id.clone());
-                    acted = true;
+                self.enter(next, Some((from, port)), to_port, &batch.items);
+                match self.step(next, to_port, batch.clone()).await {
+                    Ok(true) => {
+                        self.lit.push(next.id.clone());
+                        acted = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        // 奥のノードの失敗は、奥で残してある
+                        if self.run.state != RunState::Error {
+                            self.run.state = RunState::Error;
+                            self.run.result = clip(&format!("{e:#}"), 200);
+                            self.note(next, self.run.result.clone(), true);
+                        }
+                        return Err(e);
+                    }
                 }
             }
             Ok(acted)
@@ -905,9 +961,12 @@ impl<'a> Walk<'a> {
                     for t in core.store.list_tasks(Some(&statuses), false)? {
                         items.push(task_item(core, &t, &note, &watched)?);
                     }
+                    self.note(node, if items.is_empty() { "該当なし".into() } else { format!("{}件", items.len()) }, false);
                     self.follow(node, "out", Batch { flow: Flow::Tasks, items }).await
                 }
                 NodeKind::GithubChanges => {
+                    self.note(node, "GitHub を見ている", false);
+                    runlog::progress(core, &mut self.run);
                     let held = held_issues(&core.store.list_tasks(None, false)?);
                     let watched = watched_urls(&core.store.list_watches()?);
                     let obs = fetch(core, &held, &watched).await.context("GitHub を見られませんでした")?;
@@ -916,6 +975,7 @@ impl<'a> Walk<'a> {
                 NodeKind::Counter => {
                     let times = node.num("times").max(1.0) as u32;
                     let mut reached = false;
+                    let mut count = 0;
                     core.store.update_automaton(|st| {
                         let n = st.counters.entry(node.id.clone()).or_default();
                         if port == "reset" {
@@ -923,11 +983,13 @@ impl<'a> Walk<'a> {
                             return;
                         }
                         *n += 1;
+                        count = *n;
                         if *n >= times {
                             *n = 0;
                             reached = true;
                         }
                     })?;
+                    self.note(node, if port == "reset" { "数え直す".to_string() } else { format!("{count}/{times}回") }, reached);
                     if !reached {
                         return Ok(port == "reset");
                     }
@@ -945,6 +1007,12 @@ impl<'a> Walk<'a> {
                 NodeKind::Filter => {
                     let globals = global_fields(core)?;
                     let (yes, no): (Vec<Item>, Vec<Item>) = batch.items.into_iter().partition(|i| filter_holds(node, i, &globals));
+                    let result = match (yes.len(), no.len()) {
+                        (1, 0) => "はい".to_string(),
+                        (0, 1) => "いいえ".to_string(),
+                        (y, n) => format!("はい {y}・いいえ {n}"),
+                    };
+                    self.note(node, result, false);
                     let a = self.follow(node, "yes", Batch { flow: batch.flow, items: yes }).await?;
                     let b = self.follow(node, "no", Batch { flow: batch.flow, items: no }).await?;
                     Ok(a || b)
@@ -953,19 +1021,25 @@ impl<'a> Walk<'a> {
                     if batch.flow == Flow::Tick {
                         bail!("{}はチケットの会話で作業させるので、チケットか GitHub の変化だけを流せます", node.name());
                     }
-                    queue_workers(core, node, self.sw, &batch.items)
+                    let before = core.store.queued_work()?.len();
+                    let taken = queue_workers(core, node, self.sw, &batch.items)?;
+                    let added = core.store.queued_work()?.len().saturating_sub(before);
+                    self.note(node, if added > 0 { format!("{added}件を順番待ちに入れた") } else { "順番待ちのまま".into() }, added > 0);
+                    Ok(taken)
                 }
                 NodeKind::Agent if is_planner(node) => {
                     let items = to_plan(core, node, batch.items)?;
-                    Ok(enqueue(core, node, Batch { flow: batch.flow, items }))
+                    Ok(self.hand_over(node, Batch { flow: batch.flow, items }))
                 }
-                NodeKind::Agent => Ok(enqueue(core, node, batch)),
+                NodeKind::Agent => Ok(self.hand_over(node, batch)),
                 NodeKind::TaskAction => {
                     if batch.flow == Flow::Tick {
                         bail!("{}にはチケットか GitHub の変化だけを流せます", node.name());
                     }
                     let moved = task_action(core, node, self.sw, &batch.items).await?;
                     let acted = !moved.is_empty();
+                    // 指示を決めるだけの操作は、まだ何も動かしていない（動かすのは後ろの実行役）
+                    self.note(node, if acted { format!("{}件", moved.len()) } else { "動かす物が無い".into() }, acted && node.select("op") != "instruct");
                     // 動かした後のチケットの中身で後ろへ流す（エラーの値は残す）
                     let watched = core.store.get_automaton()?.watched;
                     let mut items = Vec::new();
@@ -981,6 +1055,16 @@ impl<'a> Walk<'a> {
                 }
             }
         })
+    }
+
+    /// AI エージェントに項目をためる。まだたまっていなかった分だけを、起きたこととして記録する
+    fn hand_over(&mut self, node: &Node, batch: Batch) -> bool {
+        let len = || self.core.agent_queue.lock().unwrap().get(&node.id).map_or(0, Vec::len);
+        let before = len();
+        let taken = enqueue(self.core, node, batch);
+        let added = len() - before;
+        self.note(node, if added > 0 { format!("{added}件を渡した") } else { "渡してある".into() }, added > 0);
+        taken
     }
 
     /// GitHub で見た様子を前回と比べ、変化を1件ずつ流す（gh の後半。テストはここに様子を渡す）
@@ -1014,6 +1098,7 @@ impl<'a> Walk<'a> {
             st.last_beat_at = Some(now.clone());
         })?;
         core.update_engine(|e| e.last_beat_at = Some(now));
+        self.note(node, if changes.is_empty() { "変化なし".into() } else { format!("変化 {}件", changes.len()) }, !changes.is_empty());
         if changes.is_empty() {
             self.follow(node, "none", Batch::tick(note.to_string(), false)).await?;
             self.lit.push(node.id.clone());
@@ -1041,8 +1126,14 @@ impl<'a> Walk<'a> {
         Ok(true)
     }
 
-    /// 働いたノードを画面に出す
-    fn finish(self) {
+    /// 働いたノードを画面に出し、通った道を実行の記録に残す
+    fn finish(mut self) {
+        if !self.run.steps.is_empty() {
+            if self.run.state != RunState::Error {
+                self.run.state = if self.run.steps.iter().any(|s| s.acted) { RunState::Done } else { RunState::Quiet };
+            }
+            runlog::finish(self.core, std::mem::take(&mut self.run));
+        }
         if self.lit.is_empty() {
             return;
         }
@@ -1104,15 +1195,21 @@ pub fn on_run_error(core: &SharedCore, id: i64, message: &str) -> Result<bool> {
     let Some(t) = core.store.get_task(id)? else { return Ok(false) };
     let watched = core.store.get_automaton()?.watched;
     let mut w = Walk::new(core, &wf, Sw::read(core)?);
-    let mut acted = false;
+    let mut acted = Ok(false);
     for node in wf.events("run_error") {
         let mut item = task_item(core, &t, &node.text("note"), &watched)?;
         item.fields.insert("error".into(), Value::from(message));
         item.fields.insert("transient".into(), Value::from(orchestrator::is_transient(message)));
-        acted |= run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] }))?;
+        match run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] })) {
+            Ok(a) => acted = acted.map(|b| a || b),
+            Err(e) => {
+                acted = Err(e);
+                break;
+            }
+        }
     }
     w.finish();
-    Ok(acted)
+    acted
 }
 
 /// チケットが要対応・ブロックになった（Core::toast の要対応・ブロック・エラー。出来事「チケットが要対応・ブロックになった」）。人に見せる前に図に流す。
@@ -1134,12 +1231,16 @@ pub fn on_settled(core: &SharedCore, task_id: i64, kind: &str) {
         let Some(t) = core.store.get_task(task_id)? else { return Ok(()) };
         let watched = core.store.get_automaton()?.watched;
         let mut w = Walk::new(core, &wf, sw);
+        let mut r = Ok(false);
         for node in nodes {
             let item = task_item(core, &t, &node.text("note"), &watched)?;
-            run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] }))?;
+            r = run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] }));
+            if r.is_err() {
+                break;
+            }
         }
         w.finish();
-        Ok(())
+        r.map(drop)
     })() {
         log::warn!("#{task_id} を止まった時の流れに回せません: {e:#}");
     }
@@ -1324,6 +1425,10 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
     let st = core.store.get_automaton()?;
     let now = now_rfc3339();
     let open = core.store.list_tasks(None, false)?;
+    let mut given: Vec<String> = queued.iter().filter(|i| i.task.is_none_or(|id| tasks.iter().any(|(t, _)| *t == id))).filter_map(|i| item_label(core, i)).collect();
+    if given.is_empty() {
+        given.clone_from(&notes);
+    }
     let prompt = prompts::agent_prompt(
         &node.text("prompt"),
         &prompts::AgentVars {
@@ -1335,7 +1440,7 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
             open_tasks: &open,
         },
     );
-    if !orchestrator::run_agent(core, &node.id, &name, &node.text("system"), prompt, tasks.iter().map(|(id, _)| *id).collect())? {
+    if !orchestrator::run_agent(core, &node.id, &name, &node.text("system"), prompt, tasks.iter().map(|(id, _)| *id).collect(), given)? {
         return Ok(false);
     }
     if !tasks.is_empty() {
@@ -1372,6 +1477,15 @@ const INSTRUCTIONS: &str = "instructions";
 /// チケットの会話で作業させる AI エージェント（実行役）か
 fn is_worker(n: &Node) -> bool {
     n.kind == NodeKind::Agent && n.select("session") == workflow::SESSION_TASK
+}
+
+/// チケット id を作業させている実行役のノード（id と名前。実行の記録に使う）。図を通さずに着手させた時は、図の最初の実行役
+pub(crate) fn worker_node(core: &Core, id: i64) -> (String, String) {
+    if let Some(n) = core.worker_of.lock().unwrap().get(&id) {
+        return n.clone();
+    }
+    let found = engine_workflow(core).ok().and_then(|wf| wf.nodes.into_iter().find(|n| n.enabled && is_worker(n)));
+    found.map_or_else(|| (String::new(), "実行役".into()), |n| (n.id.clone(), n.name()))
 }
 
 /// ノードより前（線をさかのぼった先）にある、有効な「遂行の条件」
@@ -1526,8 +1640,20 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
             Some(brief) => format!("{}\n\n{brief}", w.instructions.trim()),
             None => w.instructions.clone(),
         };
-        match work(core, &t, &instructions).await {
-            Ok(()) => started += 1,
+        if let Some(n) = node {
+            core.worker_of.lock().unwrap().insert(id, (n.id.clone(), n.name()));
+        }
+        let r = work(core, &t, &instructions).await;
+        core.worker_of.lock().unwrap().remove(&id);
+        match r {
+            Ok(()) => {
+                started += 1;
+                // Claude Desktop の会話はこのマシンの実行役の枠で動かないので、頼んだことだけを記録する
+                if t.executor == Executor::Desktop && !here && let Some(n) = node {
+                    let log = runlog::begin_ai(core, RunSource::Work, &n.id, &n.name(), Some(id), vec![format!("#{id} {}", t.title)]);
+                    runlog::end_ai(core, log, RunState::Done, "Claude Desktop の会話に頼んだ");
+                }
+            }
             Err(e) => {
                 // 同じ失敗を繰り返さないよう人に回す
                 log::warn!("実行役 #{id}: {e:#}");
@@ -2308,6 +2434,48 @@ mod tests {
         assert_eq!(flush_agents(&core, &wf, Sw::read(&core).unwrap(), None).await.unwrap(), 0, "claude が無い");
         assert_eq!(queued_changes(&core, "collector").len(), 1);
         assert!(core.engine.lock().unwrap().nodes.contains_key("github"), "働いたノードを画面に出す");
+    }
+
+    #[tokio::test]
+    async fn a_round_is_recorded_as_eventful_only_when_it_moves_something() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let wf = engine_workflow(&core).unwrap();
+        let tick = wf.node("every_10sec").unwrap();
+        let states = || core.store.list_runs().unwrap().iter().map(|r| (r.state, r.repeats)).collect::<Vec<_>>();
+        fire_tick(&core, &wf, tick).await.unwrap();
+        fire_tick(&core, &wf, tick).await.unwrap();
+        assert_eq!(states(), [(RunState::Quiet, 2)]);
+        let t = core.store.create_task(crate::models::NewTask { title: "在庫の表示を直す".into(), ..Default::default() }).unwrap();
+        crate::phases::set_plan(&core, t.id, vec![], None, "計画役").unwrap();
+        fire_tick(&core, &wf, tick).await.unwrap();
+        // 順番待ちに入ったチケットは次の見回りでも見つかるが、もう何も動かさない
+        fire_tick(&core, &wf, tick).await.unwrap();
+        fire_tick(&core, &wf, tick).await.unwrap();
+        assert_eq!(states(), [(RunState::Quiet, 2), (RunState::Done, 1), (RunState::Quiet, 2)]);
+        let done = core.store.list_runs().unwrap().remove(1);
+        assert_eq!(done.steps.iter().map(|s| s.node.as_str()).collect::<Vec<_>>(), ["every_10sec", "todo", "startable", "planned", "ready", "stages", "worker"]);
+        assert_eq!(done.functions, ["", "starting", "organize", "execute"]);
+        let last = done.steps.last().unwrap();
+        assert_eq!((last.result.as_str(), last.items.clone()), ("1件を順番待ちに入れた", vec![format!("#{} 在庫の表示を直す", t.id)]));
+    }
+
+    #[tokio::test]
+    async fn a_round_that_fails_is_recorded_with_the_node_and_the_reason() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let mut wf = engine_workflow(&core).unwrap();
+        node_mut(&mut wf, "retry").config.insert("op".into(), "unknown".into());
+        let t = stuck(&core, "止まった", TaskStatus::Running, Executor::Background);
+        let mut w = Walk::new(&core, &wf, Sw::read(&core).unwrap());
+        let mut item = task_item(&core, &t, "", &BTreeMap::new()).unwrap();
+        item.fields.insert("transient".into(), true.into());
+        assert!(w.fire(wf.node("run_error").unwrap(), Batch { flow: Flow::Tasks, items: vec![item] }).await.is_err());
+        w.finish();
+        let run = core.store.list_runs().unwrap().remove(0);
+        assert_eq!(run.state, RunState::Error);
+        assert_eq!(run.steps.last().unwrap().node, "retry");
+        assert!(run.result.contains("操作が不正です") && run.steps.last().unwrap().result == run.result);
     }
 
     #[tokio::test]

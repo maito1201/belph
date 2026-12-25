@@ -1,0 +1,398 @@
+/* 実行ログ（RunLog）。図の下に置く */
+
+.runlog {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  height: clamp(186px, 27%, 320px);
+  min-height: 0;
+  border-top: 1px solid var(--line-strong);
+  background: var(--bg-sidebar);
+}
+
+.runlog.is-closed {
+  height: auto;
+}
+
+.rl-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px 0 8px;
+  font-size: 12.5px;
+}
+
+.rl-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--fg-strong);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rl-toggle:hover {
+  background: var(--bg-hover);
+}
+
+.rl-toggle svg {
+  color: var(--fg-faint);
+  transition: transform 0.18s var(--ease);
+}
+
+.is-closed .rl-toggle svg {
+  transform: rotate(-90deg);
+}
+
+.rl-scope {
+  overflow: hidden;
+  color: var(--fg-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  animation: rl-scope 0.4s var(--ease);
+}
+
+@keyframes rl-scope {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.rl-sum {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.rl-cap {
+  flex: none;
+  color: var(--fg-faint);
+  font-size: 11.5px;
+}
+
+.rl-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0 8px 10px;
+  overflow-y: auto;
+  list-style: none;
+  overscroll-behavior: contain;
+}
+
+/* 行は、高さごと開いて現れる。階層を移った時は上から順に */
+.rl-item {
+  display: grid;
+  animation: rl-in 0.42s var(--ease) calc(var(--i) * 18ms) both;
+}
+
+.rl-grow {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--radius-s);
+}
+
+@keyframes rl-in {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    grid-template-rows: 1fr;
+  }
+}
+
+.rl-row {
+  display: grid;
+  grid-template-columns: 14px 62px minmax(0, 1fr) 72px 13px;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rl-item:hover .rl-grow {
+  background: var(--bg-hover);
+}
+
+.rl-item.is-open .rl-grow {
+  background: var(--bg-active);
+}
+
+.rl-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.rl-mark {
+  display: grid;
+  place-items: center;
+}
+
+.rl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--st-done);
+}
+
+.rl-dot.is-quiet {
+  background: var(--fg-ghost);
+}
+
+.rl-err {
+  color: var(--st-blocked);
+}
+
+.rl-stop {
+  color: var(--fg-faint);
+}
+
+/* 動いている印: 中心の点から輪が広がり続ける */
+.rl-orb {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--st-running);
+}
+
+.rl-orb::after {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--st-running);
+  content: "";
+  animation: rl-orb 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes rl-orb {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 0;
+    transform: scale(3.2);
+  }
+}
+
+.rl-time,
+.rl-len {
+  color: var(--fg-faint);
+  font-size: 11.5px;
+}
+
+.rl-len {
+  text-align: right;
+}
+
+.rl-item.is-running .rl-len {
+  color: var(--st-running);
+}
+
+.rl-what {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.rl-what b {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--fg-strong);
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.rl-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-muted);
+  text-overflow: ellipsis;
+}
+
+.rl-items {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-faint);
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.rl-item.is-quiet .rl-what b,
+.rl-item.is-quiet .rl-text {
+  color: var(--fg-faint);
+  font-weight: 400;
+}
+
+.rl-item.is-error .rl-text {
+  color: var(--st-blocked);
+}
+
+.rl-chev {
+  color: var(--fg-ghost);
+  transition: transform 0.18s var(--ease);
+}
+
+.is-open .rl-chev {
+  transform: rotate(90deg);
+}
+
+.rl-detail {
+  padding: 2px 12px 12px 104px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  animation: rl-scope 0.28s var(--ease);
+}
+
+.rl-steps,
+.rl-acts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rl-steps li {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0 3px 18px;
+}
+
+.rl-steps li::before {
+  position: absolute;
+  top: 9px;
+  left: 0;
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--fg-ghost);
+  border-radius: 50%;
+  content: "";
+}
+
+.rl-steps li.is-acted::before {
+  border-color: var(--fg);
+  background: var(--fg);
+}
+
+.rl-steps li:not(:last-child)::after {
+  position: absolute;
+  top: 18px;
+  bottom: -7px;
+  left: 3px;
+  width: 1px;
+  background: var(--line-strong);
+  content: "";
+}
+
+.rl-step-name {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rl-step-text {
+  min-width: 0;
+}
+
+.rl-in {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.rl-in:hover {
+  border-color: var(--fg-muted);
+  color: var(--fg-strong);
+}
+
+.rl-steps + .rl-acts {
+  margin-top: 8px;
+}
+
+.rl-acts li {
+  display: flex;
+  gap: 12px;
+  padding: 2px 0;
+  overflow-wrap: anywhere;
+}
+
+.rl-acts time {
+  flex: none;
+  color: var(--fg-faint);
+}
+
+.is-running .rl-acts li:last-child {
+  color: var(--fg-strong);
+}
+
+.rl-result,
+.rl-note {
+  margin: 8px 0 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.rl-result {
+  color: var(--fg);
+}
+
+.rl-note {
+  color: var(--fg-faint);
+}
+
+.rl-empty {
+  padding: 18px 10px;
+  color: var(--fg-faint);
+  font-size: 12.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rl-item,
+  .rl-scope,
+  .rl-detail,
+  .rl-orb::after {
+    animation: none;
+  }
+}

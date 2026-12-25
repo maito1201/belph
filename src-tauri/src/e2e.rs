@@ -322,7 +322,7 @@ async fn e2e_planner_decides_stages() {
             })
             .unwrap();
         let prompt = format!("次のチケットが踏む段階を plan_task で決めてください。\n- #{} {}", t.id, t.title);
-        assert!(orchestrator::run_agent(&h.core, "planner", "計画役", &planner, prompt, vec![t.id]).unwrap());
+        assert!(orchestrator::run_agent(&h.core, "planner", "計画役", &planner, prompt, vec![t.id], vec![]).unwrap());
         wait_for(Duration::from_secs(180), || (!h.core.runs.is_agent_running("planner")).then_some(())).await.expect("計画役が終わらなかった");
         let events = h.core.store.list_events(t.id, 50).unwrap();
         eprintln!("[e2e] approve={with_approve}: {events:?}");
@@ -352,7 +352,7 @@ async fn e2e_planner_states_the_business_outcome() {
     let vague = h.core.store.create_task(NewTask { title: "例の画面を直す".into(), detail: "この前話した画面を、言っていたとおりに直す。".into(), executor: Some(Executor::Background), ..Default::default() }).unwrap().id;
     let items = ids.iter().chain([&vague]).map(|id| format!("- #{id}")).collect::<Vec<_>>().join("\n");
     let prompt = format!("次のチケットが踏む段階を plan_task で決めてください。リポジトリは手元に無いので、内容だけで判断してください。\n{items}");
-    assert!(orchestrator::run_agent(&h.core, "planner", "計画役", &crate::prompts::default_planner(), prompt, ids.clone()).unwrap());
+    assert!(orchestrator::run_agent(&h.core, "planner", "計画役", &crate::prompts::default_planner(), prompt, ids.clone(), vec![]).unwrap());
     wait_for(Duration::from_secs(280), || (!h.core.runs.is_agent_running("planner")).then_some(())).await.expect("計画役が終わらなかった");
     for id in ids {
         let t = h.core.store.get_task(id).unwrap().unwrap();

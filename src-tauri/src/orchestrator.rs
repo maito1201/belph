@@ -3,8 +3,9 @@
 use crate::desktop::{self, Brief};
 use crate::gate;
 use crate::mcp::McpScope;
-use crate::models::{DevPhase, Executor, Task, TaskPatch, TaskStatus};
+use crate::models::{DevPhase, Executor, RunSource, RunState, Task, TaskPatch, TaskStatus};
 use crate::prompts;
+use crate::runlog;
 use crate::runner::{self, RunControl, RunKind, RunMsg, RunSpec, SessionMode};
 use crate::sessions::{self, Holder};
 use crate::state::{Core, SharedCore};
@@ -257,7 +258,9 @@ fn launch(
             return Err(e);
         }
     };
-    tokio::spawn(monitor_worker(core.clone(), id, run_id, control, running.rx));
+    let (node, name) = crate::automaton::worker_node(core, id);
+    let log = runlog::begin_ai(core, RunSource::Work, &node, &name, Some(id), vec![format!("#{id} {}", task.title)]);
+    tokio::spawn(monitor_worker(core.clone(), id, run_id, log, control, running.rx));
     // ここから先の失敗で Err を返すと、動いている worker が見えなくなるので記録だけにする
     log_err(core.store.add_event(id, "status", event_text).map(drop));
     core.emit_tasks();
@@ -341,7 +344,7 @@ pub fn worker_activity(name: &str, input: &Value) -> Option<String> {
     })
 }
 
-async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, control: Arc<RunControl>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
+async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, log: Option<i64>, control: Arc<RunControl>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
     let mut last_activity = String::new();
     let mut summary: Option<TurnSummary> = None;
     let mut result: Option<RunResult> = None;
@@ -354,6 +357,7 @@ async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, control: Arc<Run
                 }
                 if let Some(act) = worker_activity(&name, &input) {
                     log_err(core.store.add_event(id, "tool", &act).map(drop));
+                    runlog::act(&core, log, &act);
                     if act != last_activity && is_running(&core, id) {
                         log_err(core.store.update_task(id, TaskPatch { activity: Some(act.clone()), ..Default::default() }).map(drop));
                         core.emit_tasks();
@@ -385,6 +389,7 @@ async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, control: Arc<Run
     }
     let (code, stderr_tail, killed) = exit.unwrap_or((None, String::new(), control.is_killed()));
     if killed {
+        runlog::end_ai(&core, log, RunState::Stopped, "途中で止めた");
         core.runs.unregister_task(id, run_id);
         return; // stop_task / update_task が状態を決める
     }
@@ -394,8 +399,15 @@ async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, control: Arc<Run
     // 次の着手を受け付けられるよう、確定より先に実行枠を外す
     core.runs.unregister_task(id, run_id);
     if control.is_killed() {
+        runlog::end_ai(&core, log, RunState::Stopped, "途中で止めた");
         return;
     }
+    let (state, text) = match &guarded {
+        Ok(Guarded::Retry(_)) => (RunState::Done, "受け入れ要件の結果が無いので、出し直させる".to_string()),
+        Ok(Guarded::Finalize(o)) => run_end(&core, id, o),
+        Err(e) => (RunState::Error, format!("{e:#}")),
+    };
+    runlog::end_ai(&core, log, state, &text);
     let outcome = match guarded {
         Ok(Guarded::Retry(nudge)) => match Box::pin(start_task(&core, id, Some(nudge))).await {
             Ok(_) => return,
@@ -408,6 +420,21 @@ async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, control: Arc<Run
         }
     };
     log_err(finalize_worker(&core, id, outcome));
+}
+
+/// 実行の記録に残す終わり方。実行役が自分で報告して状態を変えていれば（running でない）、その報告の一言
+fn run_end(core: &Core, id: i64, outcome: &Outcome) -> (RunState, String) {
+    if let Outcome::Error { message } = outcome {
+        return (RunState::Error, message.clone());
+    }
+    let reported = core.store.get_task(id).ok().flatten().filter(|t| t.status != TaskStatus::Running);
+    let text = match (reported, outcome) {
+        (Some(t), _) => t.status_line,
+        (None, Outcome::Done { result }) => result.clone(),
+        (None, Outcome::NeedsYou { needs }) => format!("人に回した: {needs}"),
+        (None, _) => "会話が見つからないので、最初からやり直す".into(),
+    };
+    (RunState::Done, text)
 }
 
 /// 工程の決まりに従うタスクの実行役が、受け入れ要件の結果を受け取られないまま「終わった」と言って終了した時の扱い
@@ -732,8 +759,9 @@ fn plain_text(s: &str) -> String {
 }
 
 /// オートメーションの AI エージェントを1回起こす。起こしてよいか・何を渡すかは automaton が決める（ここを直接呼ばない）。
-/// 同じノードが動いていれば Ok(false)。tasks は渡すチケット（失敗したら、その理由を履歴に残す）
-pub(crate) fn run_agent(core: &SharedCore, node: &str, name: &str, system: &str, prompt: String, tasks: Vec<i64>) -> anyhow::Result<bool> {
+/// 同じノードが動いていれば Ok(false)。tasks は渡すチケット（失敗したら、その理由を履歴に残す）、
+/// given は渡す物の名前（実行の記録に出す）
+pub(crate) fn run_agent(core: &SharedCore, node: &str, name: &str, system: &str, prompt: String, tasks: Vec<i64>, given: Vec<String>) -> anyhow::Result<bool> {
     if !core.runs.try_begin_agent(node) {
         return Ok(false);
     }
@@ -763,7 +791,8 @@ pub(crate) fn run_agent(core: &SharedCore, node: &str, name: &str, system: &str,
             core.update_engine(|e| {
                 e.agents.insert(node.to_string(), name.to_string());
             });
-            tokio::spawn(monitor_agent(core.clone(), node.to_string(), name.to_string(), tasks, running.rx));
+            let log = runlog::begin_ai(core, RunSource::Agent, node, name, None, given);
+            tokio::spawn(monitor_agent(core.clone(), node.to_string(), name.to_string(), tasks, log, running.rx));
             Ok(true)
         }
         Err(e) => {
@@ -779,13 +808,18 @@ pub(crate) fn agent_failure_prefix(name: &str) -> String {
     format!("{name}が失敗しました: ")
 }
 
-async fn monitor_agent(core: SharedCore, node: String, name: String, tasks: Vec<i64>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
+async fn monitor_agent(core: SharedCore, node: String, name: String, tasks: Vec<i64>, log: Option<i64>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
     let mut result: Option<(bool, String)> = None;
     let mut stderr = String::new();
     while let Some(msg) = rx.recv().await {
         match msg {
             RunMsg::Event(StreamEvent::RateLimit { utilization: Some(u) }) => core.update_engine(|e| e.rate_limit_utilization = Some(u)),
             RunMsg::Event(StreamEvent::Result { ok, text, .. }) => result = Some((ok, text)),
+            RunMsg::Event(StreamEvent::ToolUse { name, input, .. }) => {
+                if let Some(text) = runlog::agent_activity(&name, &input) {
+                    runlog::act(&core, log, &text);
+                }
+            }
             RunMsg::Event(_) => {}
             RunMsg::Exited { stderr_tail, .. } => {
                 stderr = stderr_tail;
@@ -796,12 +830,16 @@ async fn monitor_agent(core: SharedCore, node: String, name: String, tasks: Vec<
     let failure = match result {
         Some((true, text)) => {
             log::info!("{name}: {}", clip(text.trim(), 200));
+            runlog::end_ai(&core, log, RunState::Done, &text);
             None
         }
         Some((false, text)) => Some(text),
         None => Some(stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("途中で終了しました").to_string()),
     }
     .map(|why| format!("{}{}", agent_failure_prefix(&name), clip(why.trim(), 200)));
+    if let Some(msg) = &failure {
+        runlog::end_ai(&core, log, RunState::Error, msg);
+    }
     // 終わった印より先に残す（終わったと見えた時には、渡したチケットから失敗の理由を読める）
     if let Some(msg) = &failure {
         for id in tasks {
@@ -912,6 +950,9 @@ pub fn apply_report(core: &Core, task_id: i64, report: WorkerReport) -> anyhow::
 
 /// 起動時: 前回実行中のまま終わったタスクを todo に戻す等
 pub fn recover_on_startup(core: &Core) -> anyhow::Result<()> {
+    for run in core.store.list_runs()?.iter().filter(|r| r.state == RunState::Running) {
+        runlog::end_ai(core, Some(run.id), RunState::Stopped, "アプリの終了で途切れた");
+    }
     // 承認待ちで needs_you にしていたタスクは、待ち手（worker）が居ないので todo に戻す
     let waiting: Vec<i64> = core.store.pending_approvals()?.iter().filter_map(|a| a.task_id).collect();
     for id in waiting {
@@ -1387,10 +1428,10 @@ touch "$(dirname "$0")/launched"; exit 0"#,
     async fn an_agent_runs_one_at_a_time_and_surfaces_start_failure() {
         let (core, _sink) = core_with_sink();
         assert!(core.runs.try_begin_agent("collector"));
-        assert!(!run_agent(&core, "collector", "収集役", "役割", "指示".into(), vec![]).unwrap()); // 動いていれば false
+        assert!(!run_agent(&core, "collector", "収集役", "役割", "指示".into(), vec![], vec![]).unwrap()); // 動いていれば false
         core.runs.end_agent("collector");
 
-        assert!(run_agent(&core, "collector", "収集役", "役割", "指示".into(), vec![]).is_err()); // claude なし
+        assert!(run_agent(&core, "collector", "収集役", "役割", "指示".into(), vec![], vec![]).is_err()); // claude なし
         assert!(!core.runs.is_agent_running("collector"));
         assert!(core.engine.lock().unwrap().last_error.as_deref().unwrap().starts_with("収集役を起こせません"));
     }

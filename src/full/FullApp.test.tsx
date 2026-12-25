@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockClient, demoFactoryTasks, demoFirstRun, demoSnapshot, type MockClient } from "../api/mockClient";
-import type { PhaseRule, Snapshot, Workflow } from "../api/types";
+import type { AutomationRun, PhaseRule, Snapshot, Workflow } from "../api/types";
 import { formatTime } from "./board";
 import FullApp from "./FullApp";
 
@@ -941,6 +941,70 @@ describe("オートメーション", () => {
     await help(user);
     expect(within(inspector()).getByText(/遂行の条件は、遂行の中の「遂行の条件」ノードで決めます.*エンジンが守ります: 自動実行はON/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "オートメーションを保存" })).toBeDisabled();
+  });
+
+  const step = (node: string, name: string, from: string | null, fromPort: string, rest = {}) => ({ node, name, from, fromPort, port: from ? "in" : "", count: 1, items: [], result: "", acted: false, ...rest });
+  const collected = (over: Partial<AutomationRun> = {}): AutomationRun => ({
+    id: 1,
+    source: "flow",
+    state: "done",
+    startedAt: "2026-01-05T10:00:00Z",
+    lastAt: "2026-01-05T10:00:00Z",
+    endedAt: "2026-01-05T10:00:02Z",
+    repeats: 1,
+    taskId: null,
+    functions: ["", "collect"],
+    steps: [step("every_5min", "5分ごと", null, ""), step("github", "GitHub で前回から変わったこと", "every_5min", "out", { result: "変化 1件", items: ["絞り込みの Issue"], acted: true })],
+    acts: [],
+    result: "",
+    ...over,
+  });
+  const log = (name: string) => within(screen.getByRole("region", { name: `${name}の実行ログ` }));
+
+  it("実行ログは見ている階層の分を出し、選んだ記録を開いたままファンクションの中のログへ入れる", async () => {
+    const { client, user, enter, top } = await open();
+    expect(log("オートメーション").getByText(/まだ動いていません/)).toBeInTheDocument();
+    act(() => client.emit("automation-run", { run: collected(), removed: null }));
+    const row = () => log("オートメーション").getByRole("button", { name: /5分ごと.*変化 1件.*絞り込みの Issue/ });
+    await user.click(row());
+    expect(row()).toHaveAttribute("aria-expanded", "true");
+    // 図では、通った所だけが残る
+    expect(nodeButton("ファンクション 収集").className).toContain("on-trace");
+    expect(nodeButton("ファンクション 遂行").className).not.toContain("on-trace");
+    await user.click(log("オートメーション").getByRole("button", { name: "中のログを見る" }));
+    expect(crumbs().getByText("収集")).toHaveAttribute("aria-current", "page");
+    expect(log("収集").getByRole("button", { name: /変化 1件/ })).toHaveAttribute("aria-expanded", "true");
+    await top();
+    await enter("遂行");
+    expect(log("遂行").getByText(/まだ動いていません/)).toBeInTheDocument();
+  });
+
+  it("動いている AI は、今していることがログとノードに出て、終わると結果に替わる", async () => {
+    const { client } = await open();
+    const working = collected({ source: "work", state: "running", endedAt: null, functions: ["", "execute"], steps: [step("worker", "実行役", null, "", { items: ["#3 送料の計算"], acted: true })] });
+    act(() => client.emit("automation-run", { run: working, removed: null }));
+    act(() => client.emit("automation-run", { run: { ...working, acts: [{ at: "2026-01-05T10:00:01Z", text: "pnpm test" }] }, removed: null }));
+    expect(log("オートメーション").getByRole("status")).toHaveTextContent("1件が実行中");
+    expect(log("オートメーション").getByText("pnpm test")).toBeInTheDocument();
+    expect(nodeButton("ファンクション 遂行")).toHaveTextContent("#3 送料の計算 · pnpm test");
+    expect(nodeButton("ファンクション 遂行").className).toContain("is-running");
+    act(() => client.emit("automation-run", { run: { ...working, state: "done", endedAt: "2026-01-05T10:00:09Z", result: "計算を直した" }, removed: null }));
+    expect(log("オートメーション").getByRole("status")).toHaveTextContent("待機中");
+    expect(log("オートメーション").getByText("計算を直した")).toBeInTheDocument();
+    expect(nodeButton("ファンクション 遂行").className).not.toContain("is-running");
+  });
+
+  it("記録を読めなければ、ログにその理由を出す。自動実行が OFF なら、止まっていると出す", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const s = demoSnapshot();
+    s.settings.autopilot = false;
+    const client = createMockClient(s, "full");
+    client.getAutomationRuns = () => Promise.reject(new Error("database is locked"));
+    render(<FullApp client={client} />);
+    await screen.findByRole("region", { name: /^要対応/ });
+    await userEvent.setup().click(viewButton("オートメーション"));
+    expect(await log("オートメーション").findByText(/実行ログを読めませんでした.*database is locked/)).toBeInTheDocument();
+    expect(log("オートメーション").getByRole("status")).toHaveTextContent("自動実行が OFF なので止まっています");
   });
 
   it("図はスクロールとピンチで拡大・縮小し、背景のドラッグで動く。拡大していても、ノードはポインタに付いて動く", async () => {

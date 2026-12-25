@@ -1,11 +1,15 @@
 import { ChevronRight, CircleHelp, FolderOpen, Maximize, Milestone, Plus, X } from "lucide-react";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { BelphClient } from "../api/client";
-import type { ChecksView, NodeKind, Snapshot, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
+import type { AutomationRun, ChecksView, NodeKind, Snapshot, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
 import { buildPipeline } from "./dev";
 import { formatTime } from "./board";
-import { useCanvasView, type Rect } from "./canvasView";
+import { useCanvasView, type Rect, type View } from "./canvasView";
+import { canDive, ghostOf, playDive } from "./dive";
 import NodeInspector from "./NodeInspector";
+import RunLight, { useRunLight } from "./RunLight";
+import RunLog from "./RunLog";
+import { lineOf, nodeAt, playbackOf, useRuns } from "./runs";
 import { useAction } from "./useAction";
 import {
   CATEGORIES,
@@ -48,6 +52,32 @@ function ancestors(wf: Workflow, id: string | undefined): string[] {
     at = wf.nodes.find((n) => n.id === up);
   }
   return path;
+}
+
+/** 定期のノードが次に動くまでの残り。間隔のうち過ぎた分を、カードの下の線の長さでも見せる */
+function NextTick({ last, every }: { last: string; every: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const left = Math.max(0, Math.ceil((Date.parse(last) + every - now) / 1000));
+  return (
+    <>
+      <span className="wf-live num">{left > 0 ? `次まで ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "まもなく"}</span>
+      <span className="wf-clock" style={{ "--p": Math.min(1, 1 - (left * 1000) / every) } as CSSProperties} aria-hidden="true" />
+    </>
+  );
+}
+
+/** 階層を移る直前の様子。移った後の図と合わせて、潜る・戻る動きにする */
+interface Leaving {
+  ghost: HTMLElement;
+  view: View;
+  /** 潜る先のノードの枠（図の座標）。戻る時は null */
+  into: Rect | null;
+  /** 戻る時に、出てきたファンクションの id */
+  outOf: string | null;
 }
 
 /** キーの並びに左右されない形にする（画面で組み直した図と、保存から読んだ図を比べるため） */
@@ -132,14 +162,64 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const heightOf = (n: WorkflowNode) => nodeHeight(draft, n, specs);
   const rectOf = (n: WorkflowNode): Rect => ({ x: n.x, y: n.y, w: NODE_W, h: heightOf(n) });
 
-  const fitAll = () => {
-    if (!here.length) return;
+  const { runs, error: runsError } = useRuns(client);
+  const { plays, replay, clear } = useRunLight(client, draft, specs, level);
+  const [logOpen, setLogOpen] = useState(true);
+  /** 選んだ記録（id）と、ポインタを乗せている記録。通り道を図で光らせる */
+  const [pickedId, setPickedId] = useState<number | null>(null);
+  const [hoveredId, setHoveredId] = useState<number | null>(null);
+  const traced = runs.find((r) => r.id === (hoveredId ?? pickedId));
+  const trace = useMemo(() => {
+    if (!traced) return null;
+    const pb = playbackOf(traced, draft, specs, level);
+    return pb.nodes.length ? { nodes: new Set(pb.nodes.map((n) => n.id)), edges: new Set(pb.wires.map((w) => w.edge)) } : null;
+  }, [traced, draft, specs, level]);
+  /** 今動いている AI。この階層で見えるノードごとに、今していること */
+  const working = new Map<string, string[]>();
+  for (const r of runs) {
+    if (r.state !== "running") continue;
+    const at = nodeAt(draft, r.steps[r.steps.length - 1].node, level);
+    if (!at) continue;
+    const line = lineOf(r, r.steps);
+    working.set(at.id, [...(working.get(at.id) ?? []), r.source === "flow" ? line.text : `${line.title} · ${line.text}`]);
+  }
+
+  const leaving = useRef<Leaving | null>(null);
+  const endDive = useRef<(() => void) | null>(null);
+
+  const fitAll = (): View | null => {
+    if (!here.length) return null;
     const x = Math.min(...here.map((n) => n.x));
     const y = Math.min(...here.map((n) => n.y));
-    fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y });
+    return fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y });
   };
   // 階層を開いた時と図を入れ替えた時は、全体を出して順番を見渡せるようにする（ノードを動かしている間は変えない）
-  useLayoutEffect(fitAll, [level, replaced]); // eslint-disable-line react-hooks/exhaustive-deps
+  // ファンクションを出入りした時は、そのノードの中へ潜る・外へ戻る動きでつなぐ
+  useLayoutEffect(() => {
+    const to = fitAll();
+    const from = leaving.current;
+    leaving.current = null;
+    clear();
+    const area = areaRef.current;
+    const canvas = canvasRef.current;
+    if (!from || !to || !area || !canvas) return;
+    const door = from.into ?? (() => {
+      const n = here.find((x) => x.id === from.outOf);
+      return n ? rectOf(n) : null;
+    })();
+    if (!door) return;
+    const outer = from.into ? from.view : to;
+    const node = { x: outer.x + door.x * outer.z, y: outer.y + door.y * outer.z, w: door.w * outer.z, h: door.h * outer.z };
+    endDive.current = playDive({ dir: from.into ? "in" : "out", area, canvas, ghost: from.ghost, node, outer, inner: from.into ? to : from.view });
+  }, [level, replaced]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => endDive.current?.(), []);
+  // ログを開け閉めして図の枠の高さが変わったら、全体を出し直す
+  const fitted = useRef(logOpen);
+  useLayoutEffect(() => {
+    if (fitted.current === logOpen) return;
+    fitted.current = logOpen;
+    fitAll();
+  }, [logOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 選んだノードが、開いた設定パネルの裏や枠の外に隠れないようにする
   const selectedId = selected?.type === "node" ? selected.id : null;
@@ -155,12 +235,22 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const patchNode = (id: string, f: (n: WorkflowNode) => WorkflowNode) =>
     update((wf) => ({ ...wf, nodes: wf.nodes.map((n) => (n.id === id ? f(n) : n)) }));
 
+  /** 階層を移る直前に、今の図の写しを取る */
+  const leave = (into: Rect | null, outOf: string | null) => {
+    endDive.current?.();
+    if (canvasRef.current && canDive()) leaving.current = { ghost: ghostOf(canvasRef.current), view, into, outOf };
+  };
   const enter = (id: string) => {
+    const n = node(id);
+    if (n) leave(rectOf(n), null);
+    setHoveredId(null);
     setPath([...open, id]);
     setSelected(null);
     setMenuOpen(false);
   };
   const goTo = (depth: number) => {
+    leave(null, open[depth]);
+    setHoveredId(null);
     setPath(open.slice(0, depth));
     setSelected(null);
   };
@@ -292,9 +382,22 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   /** 最後に働いた時刻と実行中。ファンクションは中のノードをまとめて出す */
   const lastWorked = (n: WorkflowNode): { text: string; running: boolean } | null => {
     const ids = n.kind === "function" ? descendants(draft, n.id).map((x) => x.id) : [n.id];
-    if (ids.some((id) => engine.agents[id])) return { text: "実行中", running: true };
+    const busy = working.get(n.id)?.length ?? 0;
+    if (busy > 0 || ids.some((id) => engine.agents[id])) return { text: busy > 1 ? `${busy}件 実行中` : "実行中", running: true };
     const at = ids.map((id) => engine.nodes[id]).filter(Boolean).sort().pop();
     return at ? { text: formatTime(at), running: false } : null;
+  };
+
+  /** 定期のノードの、最後に動いた時刻と間隔（ミリ秒）。まだ動いた記録が無い・止めてある時は null */
+  const clockOf = (n: WorkflowNode) => {
+    if (n.kind !== "schedule" || !n.enabled || !snapshot.settings.autopilot) return null;
+    const last = runs.filter((r) => r.steps[0]?.node === n.id).map((r) => r.lastAt).sort((a, b) => Date.parse(a) - Date.parse(b)).pop();
+    const every = Number(n.config.every ?? 0) * (n.config.unit === "sec" ? 1000 : 60_000);
+    return last && every > 0 ? { last, every } : null;
+  };
+  const onPick = (run: AutomationRun | null) => {
+    setPickedId(run?.id ?? null);
+    if (run) replay(run);
   };
 
   /** 選んだノードの入口に流れてくる項目の種類（入口・出口・ファンクションは、つながっている線から） */
@@ -386,9 +489,11 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           className="wf-scroll wf-area"
           ref={areaRef}
           style={{ backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${20 * view.z}px ${20 * view.z}px` }}
-          onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => setSelected(null))}
+          onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => (setSelected(null), setPickedId(null)))}
+          onPointerDownCapture={() => endDive.current?.()}
+          onWheelCapture={() => endDive.current?.()}
         >
-          <div className="wf-canvas" ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
+          <div className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
             <svg className="wf-edges" width={width} height={height} aria-hidden="true">
               {draft.edges.map((e) => {
                 const a = here.find((n) => n.id === e.from);
@@ -403,7 +508,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 const isSel = selected?.type === "edge" && sameEdge(selected.edge, e);
                 const off = !a.enabled || !b.enabled;
                 return (
-                  <g key={`${e.from}:${e.port}:${e.to}:${e.toPort}`} className={`wf-edge${isSel ? " is-selected" : ""}${off ? " is-off" : ""}`}>
+                  <g key={`${e.from}:${e.port}:${e.to}:${e.toPort}`} className={`wf-edge${isSel ? " is-selected" : ""}${off ? " is-off" : ""}${trace?.edges.has(e) ? " on-trace" : ""}`}>
                     <path className="wf-edge-hit" d={d} onPointerDown={(ev) => (ev.stopPropagation(), setSelected({ type: "edge", edge: e }))} />
                     <path className="wf-edge-line" d={d} />
                     {showLabel && (
@@ -425,6 +530,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             {here.map((n) => {
               const s = spec(n.kind);
               const live = lastWorked(n);
+              const doing = working.get(n.id);
+              const clock = clockOf(n);
               const isSel = selected?.type === "node" && selected.id === n.id;
               const ins = inPorts(draft, n, specs);
               const outs = outPorts(draft, n, specs);
@@ -434,7 +541,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 <div
                   key={n.id}
                   data-node-id={n.id}
-                  className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}`}
+                  className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}${live?.running ? " is-running" : ""}${trace?.nodes.has(n.id) ? " on-trace" : ""}`}
                   style={{ left: n.x, top: n.y, width: NODE_W, height: h }}
                   role="button"
                   tabIndex={0}
@@ -450,7 +557,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                   <div className="wf-node-head">
                     <span className={`wf-chip c-${s.category}`}>{n.kind === "function" ? s.label : CATEGORY_LABEL[s.category]}</span>
                     {n.kind !== "function" && s.label !== name && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
-                    {live && (
+                    {clock && !live?.running && <NextTick {...clock} />}
+                    {live && (live.running || !clock) && (
                       <span className="wf-live num">
                         <span className={`wf-dot${live.running ? " is-running" : ""}`} aria-hidden="true" />
                         {live.text}
@@ -459,7 +567,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                   </div>
                   <div className="wf-node-title">{name}</div>
                   <div className="wf-node-sub">
-                    <span>{n.kind === "stages" ? `段階を踏んでいる仕事 ${staged}件` : summarize(draft, n, s, workflowCatalog)}</span>
+                    <span className={doing ? "wf-doing" : undefined} title={doing?.join("\n")}>{doing ? doing[0] : n.kind === "stages" ? `段階を踏んでいる仕事 ${staged}件` : summarize(draft, n, s, workflowCatalog)}</span>
                     {n.kind === "stages" && (
                       <button type="button" className="wf-enter" aria-label="開発ビューで段階と仕事を見る" title="段階の並びは仕事ごとに決まります。開発ビューで仕事ごとの段階と受け入れ要件を見ます" onClick={onOpenDev}>
                         <Milestone width={12} height={12} aria-hidden="true" />
@@ -493,6 +601,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 </div>
               );
             })}
+            <RunLight plays={plays} wf={draft} specs={specs} here={here} />
             {here.length === 0 && (
               <p className="wf-empty">
                 まだ何もありません。「ノードを追加」から部品を置きます。「入口」「出口」を置くと、このファンクションを外のノードとつなげます。
@@ -500,6 +609,21 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             )}
           </div>
         </div>
+        <RunLog
+          runs={runs}
+          wf={draft}
+          specs={specs}
+          level={level}
+          name={crumbs[crumbs.length - 1]}
+          autopilot={snapshot.settings.autopilot}
+          error={runsError}
+          open={logOpen}
+          onToggle={() => setLogOpen((o) => !o)}
+          selected={pickedId}
+          onSelect={onPick}
+          onHover={(r) => setHoveredId(r?.id ?? null)}
+          onEnter={enter}
+        />
       </div>
       <aside className="wf-inspector" aria-label="ノードの設定" hidden={!panelOpen}>
         {selectedNode ? (

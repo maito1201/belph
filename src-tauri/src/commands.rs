@@ -121,6 +121,12 @@ pub async fn get_checks(core: State<'_, SharedCore>) -> CmdResult<ChecksView> {
     crate::gate::checks_view(core.inner()).map_err(to_msg)
 }
 
+/// オートメーションの実行の記録（新しい順。ファンクションごとに直近の分）
+#[tauri::command]
+pub async fn get_automation_runs(core: State<'_, SharedCore>) -> CmdResult<Vec<AutomationRun>> {
+    core.store.list_runs().map_err(to_msg)
+}
+
 /// 人が詳細パネルで、チケットが踏む段階の並びを決める・決め直す。plan は段階の決まりごと渡す（型から写したものも、その仕事だけのものも）。
 /// phase は今の段階（省くと、今の段階が新しい並びにあればそのまま、無ければ最初の段階）
 #[tauri::command]

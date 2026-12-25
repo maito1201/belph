@@ -79,10 +79,14 @@ export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
     };
   }, [areaRef]);
 
+  /** box の全体を出す。出した見え方を返す（枠の大きさがまだ無ければ null） */
   const fit = useCallback(
-    (box: Rect | null) => {
+    (box: Rect): View | null => {
       const el = areaRef.current;
-      if (el?.clientWidth && box) setView(fitView(box, sizeOf(el)));
+      if (!el?.clientWidth) return null;
+      const v = fitView(box, sizeOf(el));
+      setView(v);
+      return v;
     },
     [areaRef],
   );

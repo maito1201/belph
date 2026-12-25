@@ -14,6 +14,7 @@ mod models;
 mod orchestrator;
 mod phases;
 mod prompts;
+mod runlog;
 mod runner;
 mod assistant;
 mod sessions;
@@ -79,6 +80,7 @@ pub fn run() {
             commands::get_task_events,
             commands::get_pr_check,
             commands::get_checks,
+            commands::get_automation_runs,
             commands::set_task_plan,
             commands::move_task,
             commands::stop_task,

@@ -10,6 +10,7 @@ export const tauriClient: BelphClient = {
   decideApproval: (id, allow, message) => invoke("decide_approval", { id, allow, message: message ?? null }),
   getTaskEvents: (taskId) => invoke("get_task_events", { taskId }),
   getChecks: () => invoke("get_checks"),
+  getAutomationRuns: () => invoke("get_automation_runs"),
   setTaskPlan: (taskId, plan) => invoke("set_task_plan", { taskId, plan }),
   moveTask: (taskId, beforeId) => invoke("move_task", { taskId, beforeId }),
   stopTask: (taskId) => invoke("stop_task", { taskId }),

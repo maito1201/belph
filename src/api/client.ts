@@ -2,7 +2,9 @@
 
 import type {
   Approval,
+  AutomationRun,
   PhaseRule,
+  RunEvent,
   ChatMessage,
   ClaudeSession,
   EngineState,
@@ -28,6 +30,7 @@ export interface BackendEvents {
   "engine-changed": EngineState;
   toast: Toast;
   "workflow-changed": Workflow;
+  "automation-run": RunEvent;
   /** アシスタントが、パーソナライズ設定の対話で見せたい画面 */
   "personalize-show": PersonalizeShow;
 }
@@ -43,6 +46,8 @@ export interface BelphClient {
   getTaskEvents(taskId: number): Promise<TaskEvent[]>;
   /** 受け入れ要件の結果（チケット・段階・項目ごと）と、PR のレビューとのつながり */
   getChecks(): Promise<ChecksView>;
+  /** オートメーションの実行の記録（新しい順。ファンクションごとに直近の分） */
+  getAutomationRuns(): Promise<AutomationRun[]>;
   /** 仕事が踏む段階の並びを決め直す（人が詳細パネルで編集）。今の段階が並びから消えれば最初の段階になる */
   setTaskPlan(taskId: number, plan: PhaseRule[]): Promise<void>;
   /** チケットの並べ替え。beforeId の直前へ（null なら列の末尾）。並び順が着手順になる */

@@ -389,6 +389,58 @@ export interface Workflow {
   edges: WorkflowEdge[];
 }
 
+/** 実行の記録の元: 図をたどった1回分 / AI エージェントの1回分 / 実行役がチケットの会話で作業した1回分 */
+export type RunSource = "flow" | "agent" | "work";
+/** quiet: 見回ったが何も起きなかった / stopped: 途中で止めた・アプリの終了で途切れた */
+export type RunState = "running" | "done" | "quiet" | "error" | "stopped";
+
+/** 実行の中で通ったノード1つ（働く部品だけ。ファンクションと入口・出口は入らない） */
+export interface RunStep {
+  node: string;
+  /** その時の名前（図から消えたノードも読めるように） */
+  name: string;
+  /** 前のノードと、その出口。きっかけは null */
+  from: string | null;
+  fromPort: string;
+  /** 入ってきた入口 */
+  port: string;
+  /** 流れてきた項目の数と、はじめの数件の名前 */
+  count: number;
+  items: string[];
+  /** どうなったか（「変化 2件」「はい 1・いいえ 2」） */
+  result: string;
+  /** 見ただけでなく、何かを動かした・何かが起きた */
+  acted: boolean;
+}
+
+/** オートメーションの実行の記録1件 */
+export interface AutomationRun {
+  id: number;
+  source: RunSource;
+  state: RunState;
+  /** まとめた記録では、最初の回の始まり */
+  startedAt: string;
+  /** 最後の回の始まり */
+  lastAt: string;
+  endedAt: string | null;
+  /** まとめた回数（1 はまとめていない） */
+  repeats: number;
+  taskId: number | null;
+  /** 通ったファンクションの id（外側も含む）。最上位は空文字 */
+  functions: string[];
+  steps: RunStep[];
+  /** AI の直近の動き（古い順） */
+  acts: { at: string; text: string }[];
+  /** AI の終わりの言葉・エラーの理由 */
+  result: string;
+}
+
+/** 記録が増えた・進んだ。removed は、まとめて消えた記録の id */
+export interface RunEvent {
+  run: AutomationRun;
+  removed: number | null;
+}
+
 /** 直近7日の推進の記録。人が手を入れた回数が減り、AI が自分で進めた回数が増えるほど推進力が高い */
 export interface DriveStats {
   /** 推進役が止まったチケットを AI で再開させた回数 */

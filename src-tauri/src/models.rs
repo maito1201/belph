@@ -788,6 +788,97 @@ pub struct AutomatonState {
     pub watched: std::collections::BTreeMap<String, WatchedState>,
 }
 
+/// オートメーションの実行の記録の元
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSource {
+    /// 図をたどった1回分
+    #[default]
+    Flow,
+    /// AI エージェントの1回分
+    Agent,
+    /// 実行役がチケットの会話で作業した1回分
+    Work,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    #[default]
+    Done,
+    /// 見回ったが、何も起きなかった
+    Quiet,
+    Error,
+    /// 途中で止めた・アプリの終了で途切れた
+    Stopped,
+}
+
+/// 実行の中で通ったノード1つ
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStep {
+    pub node: String,
+    /// その時の名前（図から消えたノードも読めるように）
+    pub name: String,
+    /// 前のノードと、その出口。きっかけは None
+    pub from: Option<String>,
+    pub from_port: String,
+    /// 入ってきた入口
+    pub port: String,
+    /// 流れてきた項目の数と、はじめの数件の名前
+    pub count: usize,
+    pub items: Vec<String>,
+    /// どうなったか（「変化 2件」「はい 1・いいえ 2」）
+    pub result: String,
+    /// 見ただけでなく、何かを動かした・何かが起きた
+    pub acted: bool,
+}
+
+/// AI の動き1つ
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunAct {
+    pub at: String,
+    pub text: String,
+}
+
+/// オートメーションの実行の記録1件（runlog.rs）
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRun {
+    pub id: i64,
+    pub source: RunSource,
+    pub state: RunState,
+    /// まとめた記録では、最初の回の始まり
+    pub started_at: String,
+    /// 最後の回の始まり
+    pub last_at: String,
+    pub ended_at: Option<String>,
+    /// まとめた回数（1 はまとめていない）
+    pub repeats: u32,
+    pub task_id: Option<i64>,
+    /// 通ったファンクションの id（外側も含む）。最上位は空文字
+    pub functions: Vec<String>,
+    pub steps: Vec<RunStep>,
+    /// AI の直近の動き（古い順）
+    pub acts: Vec<RunAct>,
+    /// AI の終わりの言葉・エラーの理由
+    pub result: String,
+}
+
+impl AutomationRun {
+    /// 始まりのノード
+    pub fn root(&self) -> &str {
+        self.steps.first().map_or("", |s| s.node.as_str())
+    }
+
+    /// 同じノードを同じ順に通ったか
+    pub fn same_path(&self, other: &AutomationRun) -> bool {
+        let path = |r: &AutomationRun| r.steps.iter().map(|s| (s.node.clone(), s.from.clone(), s.from_port.clone())).collect::<Vec<_>>();
+        path(self) == path(other)
+    }
+}
+
 /// ハートビートが1回の gh で見た GitHub の様子。キーはすべて URL
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

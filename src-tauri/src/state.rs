@@ -35,6 +35,8 @@ pub struct Core {
     pub agent_queue: Mutex<std::collections::BTreeMap<String, Vec<crate::automaton::Item>>>,
     /// 動いている AI エージェントに渡したチケット（ノードの id ごと）。終わったら、そのチケットをノードの出口「判断を終えたチケット」から流す
     pub agent_given: Mutex<std::collections::BTreeMap<String, Vec<i64>>>,
+    /// 今まさに着手させているチケットの、実行役のノード（id と名前）
+    pub worker_of: Mutex<std::collections::HashMap<i64, (String, String)>>,
     /// アプリのデータディレクトリ（DB と作業ディレクトリを置く）
     pub data_dir: PathBuf,
     /// 自分自身（&Core しか持たない所から秘書を起こすため）
@@ -56,6 +58,7 @@ impl Core {
             desktop: DesktopTracker::new(),
             agent_queue: Mutex::new(std::collections::BTreeMap::new()),
             agent_given: Mutex::new(std::collections::BTreeMap::new()),
+            worker_of: Mutex::new(std::collections::HashMap::new()),
             data_dir,
             this: this.clone(),
         })

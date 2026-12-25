@@ -4,6 +4,7 @@
 import type { BackendEvents, EventName, BelphClient } from "./client";
 import type {
   Approval,
+  AutomationRun,
   ChatMessage,
   CheckStatus,
   ChecklistItem,
@@ -586,6 +587,8 @@ export interface MockClient extends BelphClient {
   calls: { method: string; args: unknown[] }[];
   /** テスト用: getChecks が返す受け入れ要件の結果（書き換えると次の読み直しから変わる） */
   checks: ChecksView;
+  /** テスト用: getAutomationRuns が返す実行の記録 */
+  runs: AutomationRun[];
 }
 
 export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode): MockClient {
@@ -595,6 +598,7 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
   let nextChatId = 1000;
   // 受け入れ要件の結果。テストは返ってきた client.checks を書き換えて差し替える
   const checks: ChecksView = demoChecks();
+  const runs: AutomationRun[] = [];
 
   const emit = <E extends EventName>(event: E, payload: BackendEvents[E]) => {
     (handlers[event] as Set<(p: BackendEvents[E]) => void> | undefined)?.forEach((h) => h(payload));
@@ -808,6 +812,7 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
   return {
     calls,
     checks,
+    runs,
     emit,
     async getSnapshot() {
       return structuredClone(state);
@@ -882,6 +887,10 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
     async getChecks() {
       record("getChecks");
       return structuredClone(checks);
+    },
+    async getAutomationRuns() {
+      record("getAutomationRuns");
+      return structuredClone(runs);
     },
     async setTaskPlan(taskId, plan) {
       record("setTaskPlan", taskId, plan);
