@@ -4,6 +4,7 @@
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use crate::models::AgentProvider;
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
@@ -101,6 +102,19 @@ impl ClaudeEnv {
         Ok(self.with_env(tokio::process::Command::new(path)))
     }
 
+    pub fn agent_command(&self, provider: AgentProvider) -> anyhow::Result<tokio::process::Command> {
+        if provider == AgentProvider::ClaudeCode {
+            return self.claude_command();
+        }
+        let name = provider.command();
+        let path = self.path_var.split(PATH_SEP).filter(|d| !d.is_empty())
+            .map(Path::new).find_map(|dir| agent_executable(dir, provider))
+            .ok_or_else(|| anyhow::anyhow!("{name} コマンドが見つかりません。{} をインストールしてください", provider.label()))?;
+        let mut cmd = tokio::process::Command::new(std::path::absolute(path)?);
+        cmd.env("PATH", &self.path_var).kill_on_drop(true).quiet();
+        Ok(cmd)
+    }
+
     /// 端末から起動された時と同じように、疑似端末の上で claude を動かすコマンド。
     /// claude --desktop は出力が端末でないと「非対話」として拒否するため、script(1) で端末を割り当てる
     #[cfg(unix)]
@@ -193,7 +207,7 @@ pub fn parse_shell_path(output: &str) -> Option<String> {
 pub fn fallback_path(current: &str, home: &Path) -> String {
     let mut dirs: Vec<String> = current.split(PATH_SEP).filter(|d| !d.is_empty()).map(String::from).collect();
     #[cfg(unix)]
-    let extra = [home.join(".local/bin").to_string_lossy().into_owned(), "/opt/homebrew/bin".into(), "/usr/local/bin".into()];
+    let extra = [home.join(".local/bin").to_string_lossy().into_owned(), home.join(".opencode/bin").to_string_lossy().into_owned(), "/opt/homebrew/bin".into(), "/usr/local/bin".into()];
     #[cfg(windows)]
     let extra = [home.join(".local").join("bin").to_string_lossy().into_owned()];
     for d in extra {
@@ -202,6 +216,41 @@ pub fn fallback_path(current: &str, home: &Path) -> String {
         }
     }
     dirs.join(&PATH_SEP.to_string())
+}
+
+#[cfg(unix)]
+fn agent_executable(dir: &Path, provider: AgentProvider) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(provider.command());
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(path)
+}
+
+#[cfg(windows)]
+fn agent_executable(dir: &Path, provider: AgentProvider) -> Option<PathBuf> {
+    let native = dir.join(format!("{}.exe", provider.command()));
+    if native.is_file() {
+        return Some(native);
+    }
+    // npm の .cmd を経由せず、同梱の実行ファイルに標準入出力を直接つなぐ。
+    let modules = dir.join("node_modules");
+    match provider {
+        AgentProvider::ClaudeCode => None,
+        AgentProvider::OpenCode => {
+            let path = modules.join("opencode-ai/bin/opencode.exe");
+            path.is_file().then_some(path)
+        }
+        AgentProvider::Codex => {
+            let (arch, target) = if cfg!(target_arch = "aarch64") {
+                ("arm64", "aarch64-pc-windows-msvc")
+            } else {
+                ("x64", "x86_64-pc-windows-msvc")
+            };
+            let package = modules.join("@openai/codex");
+            let vendor = format!("@openai/codex-win32-{arch}/vendor");
+            [package.join("node_modules").join(&vendor), modules.join(vendor), package.join("vendor")]
+                .into_iter().map(|dir| dir.join(target).join("bin/codex.exe")).find(|path| path.is_file())
+        }
+    }
 }
 
 pub const PSTACK_NOT_FOUND: &str =
@@ -264,7 +313,7 @@ mod tests {
     #[test]
     fn fallback_path_appends_common_dirs_without_duplicates() {
         let p = fallback_path("/usr/bin:/opt/homebrew/bin", Path::new("/Users/me"));
-        assert_eq!(p, "/usr/bin:/opt/homebrew/bin:/Users/me/.local/bin:/usr/local/bin");
+        assert_eq!(p, "/usr/bin:/opt/homebrew/bin:/Users/me/.local/bin:/Users/me/.opencode/bin:/usr/local/bin");
     }
 
     #[cfg(windows)]

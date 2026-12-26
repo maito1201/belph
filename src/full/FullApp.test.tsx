@@ -84,7 +84,7 @@ describe("スイッチと設定", () => {
   it("設定に業務の説明と自走方針の欄は無く、オートメーションの説明と「設定する」ボタンがある。Esc で閉じる", async () => {
     const { user } = await setup();
     const gear = screen.getByRole("button", { name: "設定" });
-    expect(gear).toHaveAttribute("title", "設定（pstack・Claude Desktop・オートメーション）");
+    expect(gear).toHaveAttribute("title", "設定（AI エージェント・オートメーション）");
     await user.click(gear);
     const dialog = screen.getByRole("dialog", { name: "設定" });
     expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
@@ -854,13 +854,57 @@ describe("初期設定とパーソナライズ設定の対話", () => {
     return { client, user: userEvent.setup() };
   }
 
+  it("応答確認中は確認先を表示し、確認が終わってから初期設定を始める", async () => {
+    const s = demoFirstRun(demoSnapshot());
+    const client = createMockClient(s, "full");
+    vi.spyOn(client, "getSnapshot").mockResolvedValueOnce({ ...s, engine: { ...s.engine, startupAgent: "claude_code" } });
+    render(<FullApp client={client} />);
+    expect(await screen.findByText("Claude Code の応答を確認しています。")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "章" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "設定" })).toBeEnabled();
+    act(() => client.emit("engine-changed", { ...s.engine, startupAgent: "codex" }));
+    expect(screen.getByText("Codex の応答を確認しています。")).toBeInTheDocument();
+    act(() => client.emit("engine-changed", { ...s.engine, startupAgent: null }));
+    expect(await screen.findByRole("navigation", { name: "章" })).toBeInTheDocument();
+  });
+
+  it("初期設定中でも起動する AI エージェントを切り替えられる", async () => {
+    const { client, user } = await firstRun();
+    await user.click(screen.getByRole("button", { name: "設定" }));
+    const dialog = screen.getByRole("dialog", { name: "設定" });
+    const provider = within(dialog).getByRole("combobox", { name: "AI エージェント" });
+    expect(provider).toHaveValue("claude_code");
+    await within(dialog).findByRole("option", { name: "Sonnet" });
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Claude Code のモデル" }), "sonnet");
+    await user.selectOptions(provider, "codex");
+    expect(provider).toHaveValue("codex");
+    expect(within(dialog).queryByRole("switch", { name: "pstack を使う" })).not.toBeInTheDocument();
+    await within(dialog).findByRole("option", { name: "Codex モデル" });
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "Codex のモデル" }), "sample-codex");
+    await user.selectOptions(provider, "open_code");
+    expect(provider).toHaveValue("open_code");
+    await within(dialog).findByRole("option", { name: "sample-provider/sample-model" });
+    await user.selectOptions(within(dialog).getByRole("combobox", { name: "OpenCode のモデル" }), "sample-provider/sample-model");
+    const { settings } = await client.getSnapshot();
+    expect(settings.claudeCodeModel).toBe("sonnet");
+    expect(settings.codexModel).toBe("sample-codex");
+    expect(settings.openCodeModel).toBe("sample-provider/sample-model");
+    await user.click(within(dialog).getByRole("button", { name: "応答を確認" }));
+    expect(await within(dialog).findByText("sample-provider/sample-model の応答を確認しました。")).toBeInTheDocument();
+    expect(callsOf(client, "checkAgentModel")).toEqual([["open_code"]]);
+    expect(callsOf(client, "updateSettings")).toEqual([
+      [{ claudeCodeModel: "sonnet" }], [{ agentProvider: "codex" }], [{ codexModel: "sample-codex" }],
+      [{ agentProvider: "open_code" }], [{ openCodeModel: "sample-provider/sample-model" }],
+    ]);
+  });
+
   it("初回はボードの代わりに初期設定の対話を出す。アシスタントが途中で完了にしても、対話の画面のまま", async () => {
     const { client } = await firstRun();
     expect(screen.getByRole("img", { name: "Belph" })).toBeInTheDocument();
     expect(board()).not.toBeInTheDocument();
     expect(viewSwitch()).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "ボードに戻る" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "設定" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "設定" })).toBeEnabled();
     // ボードの見出し（承認待ちの件数など）は、対話の間は出さない
     expect(document.querySelector(".topbar .headline")).not.toBeInTheDocument();
 

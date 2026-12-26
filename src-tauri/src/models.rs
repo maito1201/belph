@@ -368,9 +368,62 @@ pub struct ClaudeSession {
     pub task_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProvider {
+    #[default]
+    ClaudeCode,
+    Codex,
+    OpenCode,
+}
+
+impl AgentProvider {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn session_id(self, id: &str) -> String {
+        match self {
+            Self::ClaudeCode => id.into(),
+            _ => format!("{}:{id}", self.command()),
+        }
+    }
+
+    pub fn native_session_id(self, saved: &str) -> Option<&str> {
+        let native = match saved.split_once(':') {
+            Some((provider, id)) if provider == self.command() && self != Self::ClaudeCode => id,
+            None if self == Self::ClaudeCode => saved,
+            _ => return None,
+        };
+        (!native.is_empty()).then_some(native)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default)]
+    pub agent_provider: AgentProvider,
+    #[serde(default)]
+    pub(crate) agent_provider_selected: bool,
+    #[serde(default)]
+    pub claude_code_model: Option<String>,
+    #[serde(default)]
+    pub codex_model: Option<String>,
+    #[serde(default)]
+    pub open_code_model: Option<String>,
     /// 初期設定の対話が終わったか
     pub onboarding_done: bool,
     /// 初期設定の対話で、どの章まで進んだか（0〜4）。途中でやめた時に、その章の頭から再開する
@@ -571,6 +624,11 @@ pub struct PrCheck {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            agent_provider: AgentProvider::default(),
+            agent_provider_selected: false,
+            claude_code_model: None,
+            codex_model: None,
+            open_code_model: None,
             onboarding_done: false,
             onboarding_chapter: 0,
             work_profile: String::new(),
@@ -589,10 +647,32 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub(crate) fn agent_model(&self, provider: AgentProvider, secretary: bool) -> Option<String> {
+        match provider {
+            AgentProvider::ClaudeCode => self.claude_code_model.as_ref().or(if secretary { self.secretary_model.as_ref() } else { self.worker_model.as_ref() }),
+            AgentProvider::Codex => self.codex_model.as_ref(),
+            AgentProvider::OpenCode => self.open_code_model.as_ref(),
+        }.cloned()
+    }
+
+    pub(crate) fn needs_startup_agent_check(&self) -> bool {
+        !self.agent_provider_selected
+            && !self.onboarding_done
+            && self.onboarding_chapter == 0
+            && self.secretary_session_id.is_none()
+            && self.agent_provider == AgentProvider::default()
+    }
+}
+
 /// 設定更新の入力。None は変更しない。Option<String> の項目は Some("") で NULL に戻す。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
+    pub agent_provider: Option<AgentProvider>,
+    pub claude_code_model: Option<String>,
+    pub codex_model: Option<String>,
+    pub open_code_model: Option<String>,
     pub onboarding_done: Option<bool>,
     pub onboarding_chapter: Option<u8>,
     pub work_profile: Option<String>,
@@ -645,6 +725,9 @@ pub struct OnboardingTurn {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineState {
+    /// 初回起動で応答を確認しているエージェント
+    #[serde(default)]
+    pub startup_agent: Option<AgentProvider>,
     /// 秘書が応答を生成中
     pub secretary_busy: bool,
     /// 設定の対話の手のうち、最後に秘書に渡した（または渡せずに捨てた）物

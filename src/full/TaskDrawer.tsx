@@ -170,7 +170,7 @@ export default function TaskDrawer({ task, client, onClose, onConsult, awaitingA
             <MessageSquare />
             アシスタントに相談
           </button>
-          {task.sessionId && (
+          {task.sessionId && !task.sessionId.includes(":") && (
             <button
               type="button"
               className="btn"

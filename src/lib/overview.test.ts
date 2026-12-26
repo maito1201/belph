@@ -20,6 +20,7 @@ function snap(
     sessions: over.sessions ?? [],
     settings: { ...base.settings, onboardingDone: true, ...over.settings },
     engine: {
+      startupAgent: null,
       secretaryBusy: false,
       agents: {},
       rateLimitUtilization: null,

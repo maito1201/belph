@@ -1134,6 +1134,10 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<Settings> {
         let conn = self.conn.lock().unwrap();
+        Self::read_settings(&conn)
+    }
+
+    fn read_settings(conn: &Connection) -> Result<Settings> {
         let json: Option<String> =
             conn.query_row("SELECT json FROM settings WHERE id = 1", [], |r| r.get(0)).optional()?;
         let mut s: Settings = match json {
@@ -1146,7 +1150,22 @@ impl Store {
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<Settings> {
-        let mut s = self.get_settings()?;
+        let conn = self.conn.lock().unwrap();
+        let mut s = Self::read_settings(&conn)?;
+        if let Some(provider) = patch.agent_provider {
+            s.agent_provider = provider;
+            s.agent_provider_selected = true;
+        }
+        for (current, model) in [
+            (&mut s.claude_code_model, patch.claude_code_model),
+            (&mut s.codex_model, patch.codex_model),
+            (&mut s.open_code_model, patch.open_code_model),
+        ] {
+            if let Some(model) = model {
+                let model = model.trim();
+                *current = (!model.is_empty()).then(|| model.to_string());
+            }
+        }
         if let Some(v) = patch.onboarding_done {
             s.onboarding_done = v;
         }
@@ -1186,12 +1205,29 @@ impl Store {
         if let Some(v) = patch.auto_prompts {
             s.auto_prompts = v.normalized();
         }
+        Self::save_settings(&conn, &s)?;
+        Ok(s)
+    }
+
+    /// 確認中に利用者がエージェントを選んだ場合は、その設定を優先する。
+    pub fn select_startup_agent(&self, provider: AgentProvider) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        let mut settings = Self::read_settings(&conn)?;
+        if !settings.needs_startup_agent_check() {
+            return Ok(false);
+        }
+        settings.agent_provider = provider;
+        settings.agent_provider_selected = true;
+        Self::save_settings(&conn, &settings)?;
+        Ok(true)
+    }
+
+    fn save_settings(conn: &Connection, settings: &Settings) -> Result<()> {
         conn.execute(
             "INSERT INTO settings (id, json) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
-            [serde_json::to_string(&s)?],
+            [serde_json::to_string(settings)?],
         )?;
-        Ok(s)
+        Ok(())
     }
 }
 
@@ -1489,6 +1525,23 @@ mod tests {
         let got = s.get_settings().unwrap();
         assert!(got.onboarding_done);
         assert_eq!(got.onboarding_chapter, 0, "無ければ最初の章");
+    }
+
+    #[test]
+    fn agent_provider_is_persisted_without_reassigning_existing_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let original = "11111111-1111-4111-8111-111111111111";
+        store.update_settings(SettingsPatch { secretary_session_id: Some(original.into()), ..Default::default() }).unwrap();
+        for provider in [AgentProvider::Codex, AgentProvider::OpenCode] {
+            store.update_settings(SettingsPatch { agent_provider: Some(provider), ..Default::default() }).unwrap();
+            let saved = store.get_settings().unwrap();
+            assert_eq!(saved.agent_provider, provider);
+            assert_eq!(saved.secretary_session_id.as_deref(), Some(original));
+            assert_eq!(provider.native_session_id(original), None);
+            let id = provider.session_id("new-id");
+            assert_eq!(provider.native_session_id(&id), Some("new-id"));
+            assert_eq!(AgentProvider::ClaudeCode.native_session_id(&id), None);
+        }
     }
 
     #[test]

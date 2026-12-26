@@ -3,17 +3,16 @@
 
 use crate::events;
 use crate::mcp::McpScope;
-use crate::models::{ChatRole, OnboardingTurn, Settings, SettingsPatch};
+use crate::models::{AgentProvider, ChatRole, OnboardingTurn, Settings, SettingsPatch};
 use crate::orchestrator::clip;
 use crate::prompts;
 use crate::runner::{self, RunControl, RunKind, RunMsg, RunSpec, SessionMode};
 use crate::state::{Core, SharedCore};
 use crate::stream::{self, StreamEvent};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 const SECRETARY_NAME: &str = "Belph アシスタント";
@@ -51,10 +50,19 @@ struct Outgoing {
 struct SecProc {
     /// 何番目に起動したプロセスか（古いプロセスの終了通知を無視するため）
     generation: u64,
-    /// stdin への書き込み（1要素 = 1行）
+    provider: AgentProvider,
+    model: Option<String>,
+    /// エージェントへのチャット入力
     tx: mpsc::UnboundedSender<String>,
     /// --resume で起動したか
     resumed: bool,
+}
+
+impl SecProc {
+    fn matches(&self, settings: &Settings) -> bool {
+        self.provider == settings.agent_provider
+            && self.model == settings.agent_model(self.provider, true)
+    }
 }
 
 impl Secretary {
@@ -246,13 +254,17 @@ fn ensure_reachable(core: &SharedCore) -> Result<()> {
     if st.busy {
         return Ok(());
     }
+    let settings = core.store.get_settings()?;
+    if st.proc.as_ref().is_some_and(|p| !p.matches(&settings)) {
+        st.proc = None;
+    }
     if st.proc.as_ref().is_some_and(|p| p.tx.is_closed()) {
         // 書き込み役が終わっている = プロセスが終わりかけ。終了通知で片付くので、次の送信で起動し直す
         st.proc = None;
         return Err(anyhow!("アシスタントへの送信に失敗しました"));
     }
     if st.proc.is_none() {
-        match start_process(core, &mut st) {
+        match start_process(core, &mut st, &settings) {
             Ok(p) => st.proc = Some(p),
             Err(e) => {
                 drop(st);
@@ -271,11 +283,15 @@ fn pump(core: &SharedCore) -> Result<()> {
         return Ok(());
     }
     let since = last_chat_id(core)?;
+    let settings = core.store.get_settings()?;
     let Some(out) = st.queue.pop_front() else {
         return Ok(());
     };
+    if st.proc.as_ref().is_some_and(|p| !p.matches(&settings)) {
+        st.proc = None;
+    }
     if st.proc.is_none() {
-        match start_process(core, &mut st) {
+        match start_process(core, &mut st, &settings) {
             Ok(p) => st.proc = Some(p),
             Err(e) => {
                 // 起動できない間に溜まった分も届けられないので捨てる（チャットには残っている）
@@ -287,7 +303,7 @@ fn pump(core: &SharedCore) -> Result<()> {
             }
         }
     }
-    let sent = st.proc.as_ref().is_some_and(|p| p.tx.send(runner::user_message_line(&out.text)).is_ok());
+    let sent = st.proc.as_ref().is_some_and(|p| p.tx.send(out.text.clone()).is_ok());
     if !sent {
         // 書き込み役が終わっている = プロセスが終わりかけ。終了通知で片付くので、次の送信で起動し直す
         st.proc = None;
@@ -323,10 +339,9 @@ fn session_mode(saved: Option<&str>) -> (SessionMode, bool) {
     }
 }
 
-fn start_process(core: &SharedCore, st: &mut SecState) -> Result<SecProc> {
-    runner::ensure_ready(core)?;
-    let settings = core.store.get_settings()?;
-    let (session, resumed) = session_mode(settings.secretary_session_id.as_deref());
+fn start_process(core: &SharedCore, st: &mut SecState, settings: &Settings) -> Result<SecProc> {
+    let provider = settings.agent_provider;
+    let (session, resumed) = session_mode(settings.secretary_session_id.as_deref().and_then(|id| provider.native_session_id(id)));
     let cwd = core.workspace_dir();
     std::fs::create_dir_all(&cwd)?;
     let spec = RunSpec {
@@ -337,46 +352,42 @@ fn start_process(core: &SharedCore, st: &mut SecState) -> Result<SecProc> {
         name: Some(SECRETARY_NAME.into()),
         append_system_prompt: Some(prompts::secretary_system_prompt()),
         scope: McpScope::Secretary,
-        model: settings.secretary_model.clone(),
+        model: settings.agent_model(provider, true),
         stream_input: true,
         include_partial: true,
         can_ask: true,
     };
-    let running = runner::spawn_with_core(core, &spec, RunControl::new())?;
-    if let SessionMode::New(id) = &session {
+    let running = runner::spawn_with_core(core, provider, &spec, RunControl::new())?;
+    if provider == AgentProvider::ClaudeCode && let SessionMode::New(id) = &session {
         core.store.update_settings(SettingsPatch { secretary_session_id: Some(id.clone()), ..Default::default() })?;
         core.emit_settings();
     }
 
     let generation = st.next_generation;
     st.next_generation += 1;
-    let (tx, mut lines) = mpsc::unbounded_channel::<String>();
-    let mut stdin = running.stdin.ok_or_else(|| anyhow!("秘書の stdin を取得できません"))?;
-    tokio::spawn(async move {
-        while let Some(line) = lines.recv().await {
-            if let Err(e) = async {
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await
-            }
-            .await
-            {
-                log::warn!("秘書への書き込みに失敗: {e}");
-                break;
-            }
-        }
-    });
+    let tx = running.input.context("秘書の入力を取得できません")?;
     let core2 = core.clone();
     let rx = running.rx;
-    tokio::spawn(async move { monitor(core2, generation, rx).await });
-    Ok(SecProc { generation, tx, resumed })
+    tokio::spawn(async move { monitor(core2, generation, provider, rx).await });
+    Ok(SecProc { generation, provider, model: spec.model, tx, resumed })
 }
 
-async fn monitor(core: SharedCore, generation: u64, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
+async fn monitor(core: SharedCore, generation: u64, provider: AgentProvider, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
     let mut partial = String::new();
     let mut missing_conversation = false;
     while let Some(msg) = rx.recv().await {
+        if !core.secretary.state.lock().unwrap().proc.as_ref().is_some_and(|p| p.generation == generation) {
+            break;
+        }
         match msg {
             RunMsg::Event(ev) => match ev {
+                StreamEvent::Init { session_id, .. } if provider != AgentProvider::ClaudeCode => {
+                    let patch = SettingsPatch { secretary_session_id: Some(provider.session_id(&session_id)), ..Default::default() };
+                    match core.store.update_settings(patch) {
+                        Ok(_) => core.emit_settings(),
+                        Err(e) => log::error!("秘書の会話 ID を保存できません: {e:#}"),
+                    }
+                }
                 StreamEvent::MessageStart => partial.clear(),
                 StreamEvent::TextDelta { text } => {
                     partial.push_str(&text);
@@ -394,7 +405,7 @@ async fn monitor(core: SharedCore, generation: u64, mut rx: mpsc::UnboundedRecei
                         add_activity(&core, &line);
                     }
                 }
-                StreamEvent::RateLimit { utilization: Some(u) } => core.update_engine(|s| s.rate_limit_utilization = Some(u)),
+                StreamEvent::RateLimit { utilization: Some(u) } => runner::update_rate_limit(&core, provider, u),
                 StreamEvent::Result { ok, text, .. } => {
                     if !partial.is_empty() {
                         partial.clear();

@@ -1,4 +1,4 @@
-//! claude プロセスの起動と実行中プロセスの管理。担当: Agent B（claude engine）
+//! エージェントの起動と実行中プロセスの管理。
 //! 起動形: claude -p --output-format stream-json --verbose [--input-format stream-json]
 //!   [--include-partial-messages] [--session-id <uuid> | --resume <uuid>] [-n <name>]
 //!   [--append-system-prompt <text>] --mcp-config <json> --allowedTools mcp__belph
@@ -6,8 +6,8 @@
 //! --permission-mode は渡さない（ユーザーの Claude Code 設定に従う）。
 //! env: PATH=ClaudeEnv.path_var, MCP_TOOL_TIMEOUT=86400000（承認待ちが長くなりうるため）
 
-use crate::env::ClaudeEnv;
 use crate::mcp::{self, McpScope};
+use crate::models::AgentProvider;
 use crate::state::Core;
 use crate::stream::{self, StreamEvent};
 use anyhow::{Context, Result};
@@ -17,8 +17,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::ChildStdin;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, Notify};
 
 /// stderr はこの長さの末尾だけ保持する（終了時のエラー文に使う）
@@ -45,7 +45,7 @@ fn kill_group(pid: u32) {
         // ジョブを作れなかった時は claude 本体だけでも止める
         None => {
             if let Err(e) = crate::winproc::terminate(pid) {
-                log::warn!("claude（pid {pid}）を止められませんでした: {e}");
+                log::warn!("エージェント（pid {pid}）を止められませんでした: {e}");
             }
         }
     }
@@ -66,7 +66,7 @@ fn track_group(child: &tokio::process::Child) -> Option<u32> {
         Some(Ok(job)) => {
             LIVE_GROUPS.lock().unwrap().insert(pid, job);
         }
-        Some(Err(e)) => log::warn!("claude（pid {pid}）をジョブに入れられませんでした。止める時は本体だけを止めます: {e}"),
+        Some(Err(e)) => log::warn!("エージェント（pid {pid}）をジョブに入れられませんでした。止める時は本体だけを止めます: {e}"),
         None => {}
     }
     Some(pid)
@@ -221,6 +221,10 @@ impl RunControl {
 
     pub fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
+        self.shutdown();
+    }
+
+    pub(crate) fn shutdown(&self) {
         self.kill.notify_one();
     }
 
@@ -254,22 +258,65 @@ impl RunControl {
 pub struct Running {
     pub rx: mpsc::UnboundedReceiver<RunMsg>,
     /// stream_input の時だけ Some
+    pub input: Option<mpsc::UnboundedSender<String>>,
+}
+
+fn spawn_claude(mut cmd: Command, spec: &RunSpec, mcp_config: &str, control: Arc<RunControl>) -> Result<Running> {
+    cmd.args(build_args(spec, mcp_config));
+    let Process { mut rx, stdin } = spawn_process(cmd, AgentProvider::ClaudeCode, spec, spec.stream_input, control)?;
+    let input = stdin.map(|mut stdin| {
+        let (tx, mut messages) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(text) = messages.recv().await {
+                if stdin.write_all(user_message_line(&text).as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    });
+    let (tx, events) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                ProcessMsg::Line(line) => {
+                    for ev in stream::parse_line(&line) {
+                        let _ = tx.send(RunMsg::Event(ev));
+                    }
+                }
+                ProcessMsg::Exited(exit) => {
+                    let _ = tx.send(exit);
+                    break;
+                }
+                ProcessMsg::Stderr(_) => {}
+            }
+        }
+    });
+    Ok(Running { rx: events, input })
+}
+
+pub(crate) enum ProcessMsg {
+    Line(String),
+    Stderr(String),
+    Exited(RunMsg),
+}
+
+pub(crate) struct Process {
+    pub rx: mpsc::UnboundedReceiver<ProcessMsg>,
     pub stdin: Option<ChildStdin>,
 }
 
-/// claude を起動する。stdout を1行ずつ解釈して rx に流し、最後に Exited を流す
-pub fn spawn(env: &ClaudeEnv, spec: &RunSpec, mcp_config: &str, control: Arc<RunControl>) -> Result<Running> {
-    let mut cmd = env.claude_command()?;
-    cmd.args(build_args(spec, mcp_config))
-        .current_dir(&spec.cwd)
-        .stdin(if spec.stream_input { Stdio::piped() } else { Stdio::null() })
+pub(crate) fn spawn_process(mut cmd: Command, provider: AgentProvider, spec: &RunSpec, stdin: bool, control: Arc<RunControl>) -> Result<Process> {
+    let label = provider.label();
+    cmd.current_dir(&spec.cwd)
+        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // 停止時にツールの子孫プロセスごと止められるよう、claude を新しいプロセスグループの長にする
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd.spawn().with_context(|| format!("claude を起動できません（{}）", spec.cwd.display()))?;
-    log::info!("claude started: {:?} pid={:?}", spec.kind, child.id());
+    let mut child = cmd.spawn().with_context(|| format!("{label} を起動できません（{}）", spec.cwd.display()))?;
+    log::info!("{label} started: {:?} pid={:?}", spec.kind, child.id());
     let pgid = track_group(&child);
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -286,29 +333,34 @@ pub fn spawn(env: &ClaudeEnv, spec: &RunSpec, mcp_config: &str, control: Arc<Run
             match r.read_until(b'\n', &mut buf).await {
                 Ok(0) => break,
                 Ok(_) => {
-                    for ev in stream::parse_line(&String::from_utf8_lossy(&buf)) {
-                        let _ = out_tx.send(RunMsg::Event(ev));
+                    if out_tx.send(ProcessMsg::Line(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                        break;
                     }
                 }
                 Err(e) => {
-                    log::warn!("claude stdout: {e}");
+                    log::warn!("{label} stdout: {e}");
                     break;
                 }
             }
         }
     });
+    let err_tx = tx.clone();
     let err_reader = tokio::spawn(async move {
         let mut tail: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut r = stderr;
-        while let Ok(n) = r.read(&mut chunk).await {
+        let mut line = Vec::new();
+        let mut r = BufReader::new(stderr);
+        while let Ok(n) = r.read_until(b'\n', &mut line).await {
             if n == 0 {
                 break;
             }
-            tail.extend_from_slice(&chunk[..n]);
+            if provider == AgentProvider::OpenCode {
+                let _ = err_tx.send(ProcessMsg::Stderr(String::from_utf8_lossy(&line).into_owned()));
+            }
+            tail.extend_from_slice(&line);
             if tail.len() > STDERR_TAIL_BYTES {
                 tail.drain(..tail.len() - STDERR_TAIL_BYTES);
             }
+            line.clear();
         }
         String::from_utf8_lossy(&tail).trim().to_string()
     });
@@ -352,27 +404,41 @@ pub fn spawn(env: &ClaudeEnv, spec: &RunSpec, mcp_config: &str, control: Arc<Run
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
-        log::info!("claude exited: {kind:?} code={code:?}");
+        log::info!("{label} exited: {kind:?} code={code:?}");
         control.exited.store(true, Ordering::SeqCst);
-        let _ = tx.send(RunMsg::Exited { code, stderr_tail, killed: control.is_killed() });
+        let _ = tx.send(ProcessMsg::Exited(RunMsg::Exited { code, stderr_tail, killed: control.is_killed() }));
     });
 
-    Ok(Running { rx, stdin })
+    Ok(Process { rx, stdin })
 }
 
-/// 起動の前提（claude と内部 MCP サーバー）が揃っているか。プロンプトを組み立てる前に確かめる
-pub fn ensure_ready(core: &Core) -> Result<&mcp::McpEndpoint> {
-    if core.env.claude_path.is_none() {
-        anyhow::bail!(crate::env::CLAUDE_NOT_FOUND);
+/// 起動の前提が揃っているか。プロンプトを組み立てる前に確かめる
+pub fn ensure_ready(core: &Core) -> Result<AgentProvider> {
+    let provider = core.store.get_settings()?.agent_provider;
+    core.env.agent_command(provider)?;
+    endpoint(core)?;
+    Ok(provider)
+}
+
+pub fn update_rate_limit(core: &Core, provider: AgentProvider, utilization: f64) {
+    if core.store.get_settings().is_ok_and(|s| s.agent_provider == provider) {
+        core.update_engine(|s| s.rate_limit_utilization = Some(utilization));
     }
-    core.mcp.get().ok_or_else(|| anyhow::anyhow!("内部サーバーが起動していません"))
+}
+
+fn endpoint(core: &Core) -> Result<&mcp::McpEndpoint> {
+    core.mcp.get().context("内部サーバーが起動していません")
 }
 
 /// core の MCP 接続先（spec.scope）を使って起動する
-pub fn spawn_with_core(core: &Core, spec: &RunSpec, control: Arc<RunControl>) -> Result<Running> {
-    let endpoint = ensure_ready(core)?;
+pub fn spawn_with_core(core: &crate::state::SharedCore, provider: AgentProvider, spec: &RunSpec, control: Arc<RunControl>) -> Result<Running> {
+    let cmd = core.env.agent_command(provider)?;
+    let endpoint = endpoint(core)?;
+    if provider != AgentProvider::ClaudeCode {
+        return crate::agent_rpc::spawn(core, cmd, provider, spec, &endpoint.url(&spec.scope), control);
+    }
     let config = write_mcp_config(&core.data_dir.join("mcp"), &spec.scope, &endpoint.config_json(&spec.scope))?;
-    spawn(&core.env, spec, &config.to_string_lossy(), control)
+    spawn_claude(cmd, spec, &config.to_string_lossy(), control)
 }
 
 /// MCP 設定（Bearer トークンを含む）を本人だけが読めるファイルに書き、そのパスを返す。
@@ -390,6 +456,7 @@ pub fn write_mcp_config(dir: &std::path::Path, scope: &McpScope, json: &str) -> 
     std::fs::create_dir_all(dir)?;
     let name = match scope {
         McpScope::Secretary => "hisho".to_string(),
+        McpScope::StartupCheck => "startup-check".to_string(),
         McpScope::Agent(node) => format!("agent-{node}"),
         McpScope::Task(id) => format!("task-{id}"),
         McpScope::Desktop => "desktop".to_string(),

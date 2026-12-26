@@ -12,7 +12,7 @@
 //!    応答は text content に JSON: {"behavior":"allow","updatedInput":{...}} か {"behavior":"deny","message":"..."}
 
 use crate::history;
-use crate::models::{AutoPrompts, DevPhase, Executor, NewTask, PhaseRule, SettingsPatch, Task, TaskPatch, TaskStatus, Verifier};
+use crate::models::{AgentProvider, AutoPrompts, DevPhase, Executor, NewTask, PhaseRule, SettingsPatch, Task, TaskPatch, TaskStatus, Verifier};
 use crate::phases::StageSpec;
 use crate::orchestrator::{self, WorkerReport};
 use crate::state::{Core, SharedCore};
@@ -47,6 +47,8 @@ pub struct McpEndpoint {
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpScope {
     Secretary,
+    /// 初回起動の応答確認。チケットや設定を操作する道具は渡さない。
+    StartupCheck,
     /// オートメーションの AI エージェント（ノードの id）。使える道具はノードの設定で決まる
     Agent(String),
     Task(i64),
@@ -58,6 +60,7 @@ impl McpScope {
     fn path(&self) -> String {
         match self {
             McpScope::Secretary => "secretary".into(),
+            McpScope::StartupCheck => "startup-check".into(),
             McpScope::Agent(node) => format!("agent/{node}"),
             McpScope::Task(id) => format!("task/{id}"),
             McpScope::Desktop => "desktop".into(),
@@ -68,6 +71,7 @@ impl McpScope {
     fn requester(&self) -> &'static str {
         match self {
             McpScope::Secretary => "secretary",
+            McpScope::StartupCheck => "startup-check",
             McpScope::Agent(_) => "agent",
             McpScope::Task(_) | McpScope::Desktop => "worker",
         }
@@ -105,6 +109,7 @@ impl McpScope {
                 "analyze_claude_history",
                 "approve",
             ],
+            McpScope::StartupCheck => &[],
             McpScope::Task(_) => &["report", "submit_pr_check", "create_task", "get_task", "approve"],
             McpScope::Desktop => &["report", "get_task"],
         };
@@ -141,6 +146,7 @@ pub async fn serve(core: SharedCore) -> Result<McpEndpoint> {
     let state = HttpState { core: core.clone() };
     let app = Router::new()
         .route("/mcp/secretary", any(secretary_route))
+        .route("/mcp/startup-check", any(startup_check_route))
         .route("/mcp/agent/{node}", any(agent_route))
         .route("/mcp/task/{id}", any(task_route))
         .route("/mcp/desktop", any(desktop_route))
@@ -181,6 +187,10 @@ async fn bind_saved_port(data_dir: &std::path::Path) -> Result<tokio::net::TcpLi
 
 async fn secretary_route(State(s): State<HttpState>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
     dispatch(s, McpScope::Secretary, method, headers, body).await
+}
+
+async fn startup_check_route(State(s): State<HttpState>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    dispatch(s, McpScope::StartupCheck, method, headers, body).await
 }
 
 async fn agent_route(
@@ -963,8 +973,9 @@ fn get_profile(core: &SharedCore) -> Result<Value> {
         "maxParallel": s.max_parallel,
         "onboardingDone": s.onboarding_done,
         "lastWakeAt": core.store.get_automaton()?.last_wake_at,
-        "pstack": s.pstack,
-        "desktopSessions": s.desktop_sessions,
+        "agentProvider": s.agent_provider,
+        "pstack": s.pstack && s.agent_provider == AgentProvider::ClaudeCode,
+        "desktopSessions": s.desktop_sessions && s.agent_provider == AgentProvider::ClaudeCode,
         "now": crate::store::now_rfc3339(),
     }))
 }
@@ -1465,6 +1476,7 @@ fn create_def(scope: &McpScope, types: &[PhaseRule]) -> Value {
         McpScope::Task(_) | McpScope::Desktop => {
             "今の作業から派生した、別に進めるべき後続タスクを作る。作業ディレクトリは引き継がれる。title は20字以内が目安"
         }
+        McpScope::StartupCheck => unreachable!("応答確認のスコープに create_task はない"),
     };
     tool("create_task", desc, Value::Object(p), &["title"])
 }

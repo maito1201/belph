@@ -2,6 +2,7 @@
 import { TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BelphClient } from "../api/client";
+import { AGENT_PROVIDER_LABELS } from "../api/types";
 import BelphMark from "../components/BelphMark";
 import { computeOverview } from "../lib/overview";
 import { useBelph } from "../state/useBelph";
@@ -60,6 +61,7 @@ export default function FullApp({ client }: { client: BelphClient }) {
 
   const overview = computeOverview(snapshot);
   const dialogue = firstRun ? "setup" : personalizing ? "edit" : null;
+  const startupAgent = snapshot.engine.startupAgent;
   const selected = selectedId != null ? snapshot.tasks.find((t) => t.id === selectedId) : undefined;
   const stages = snapshot.settings.phaseRules;
   // 開いたチケットが載っている開発ビュー・PR ビューの行（開発のチケット・その PR のレビュー・修正のどれを開いても同じ行）
@@ -113,7 +115,9 @@ export default function FullApp({ client }: { client: BelphClient }) {
           <span>{snapshot.engine.lastError}</span>
         </div>
       )}
-      {dialogue ? (
+      {dialogue === "setup" && startupAgent ? (
+        <p className="startup-agent-check" role="status">{AGENT_PROVIDER_LABELS[startupAgent]} の応答を確認しています。</p>
+      ) : dialogue ? (
         <Onboarding key={dialogue} snapshot={snapshot} client={client} mode={dialogue} streaming={streaming} onPreview={setPreview} onFinish={leaveDialogue} />
       ) : (
         <main className="full-main">
@@ -161,6 +165,7 @@ export default function FullApp({ client }: { client: BelphClient }) {
       <StatusBar
         snapshot={snapshot}
         client={client}
+        settingsDisabled={dialogue === "edit"}
         onPersonalize={dialogue ? null : () => setPersonalizing({ settings: snapshot.settings, workflow: snapshot.workflow })}
       />
     </div>

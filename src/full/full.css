@@ -25,6 +25,11 @@
   margin: 0;
 }
 
+.startup-agent-check {
+  margin: auto;
+  color: var(--fg-muted);
+}
+
 /* ---------- ヘッダー ---------- */
 
 .topbar {
@@ -373,6 +378,40 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.settings-provider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-provider select {
+  font: inherit;
+  color: var(--fg-strong);
+  padding: 4px 8px;
+}
+
+.settings-model {
+  display: grid;
+  gap: 6px 8px;
+}
+
+.settings-model label {
+  display: grid;
+  gap: 4px;
+}
+
+.settings-model input,
+.settings-model select {
+  min-width: 0;
+  font: inherit;
+  color: var(--fg-strong);
+  padding: 4px 8px;
+}
+
+.settings-model button {
+  justify-self: start;
 }
 
 .settings-switch .switch {

@@ -8,6 +8,7 @@ import { formatTime } from "./board";
 import type { ObMode } from "./onboarding/types";
 import { swapView } from "./onboarding/viewTransition";
 import SettingsDialog from "./SettingsDialog";
+import { AGENT_PROVIDER_LABELS } from "../api/types";
 import { useAction } from "./useAction";
 
 export type FullView = "board" | "pr" | "dev" | "automation";
@@ -121,15 +122,18 @@ function DriveSummary({ drive }: { drive: Snapshot["engine"]["drive"] }) {
 export interface StatusBarProps {
   snapshot: Snapshot;
   client: BelphClient;
-  /** パーソナライズ設定の対話を始める。対話の間は null（設定は、ふだんの画面からだけ開ける） */
+  settingsDisabled: boolean;
+  /** パーソナライズ設定の対話を始める。対話の間は null */
   onPersonalize: (() => void) | null;
 }
 
-export function StatusBar({ snapshot, client, onPersonalize }: StatusBarProps) {
+export function StatusBar({ snapshot, client, settingsDisabled, onPersonalize }: StatusBarProps) {
   const { run, pending, error } = useAction();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const { engine, settings } = snapshot;
   const usage = engine.rateLimitUtilization;
+  const usageProvider = settings.agentProvider === "claude_code" ? "Claude" : AGENT_PROVIDER_LABELS[settings.agentProvider];
+  const usageLabel = `${usageProvider} の5時間枠の使用率`;
   const usagePct = usage != null ? Math.round(Math.min(Math.max(usage, 0), 1) * 100) : null;
 
   return (
@@ -149,12 +153,12 @@ export function StatusBar({ snapshot, client, onPersonalize }: StatusBarProps) {
           )
         )}
         {usagePct != null && (
-          <span className="statusbar-item" title="Claude の5時間枠の使用率">
+          <span className="statusbar-item" title={usageLabel}>
             5時間枠
             <span
               className="usage-bar"
               role="meter"
-              aria-label="Claude の5時間枠の使用率"
+              aria-label={usageLabel}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={usagePct}
@@ -196,27 +200,27 @@ export function StatusBar({ snapshot, client, onPersonalize }: StatusBarProps) {
           type="button"
           className="icon-btn statusbar-settings"
           aria-label="設定"
-          title="設定（pstack・Claude Desktop・オートメーション）"
+          title="設定（AI エージェント・オートメーション）"
           aria-haspopup="dialog"
           aria-expanded={settingsOpen}
-          disabled={!onPersonalize}
+          disabled={settingsDisabled}
           onClick={() => setSettingsOpen(true)}
         >
           <Settings2 aria-hidden="true" />
         </button>
       </div>
-      {settingsOpen && onPersonalize && (
+      {settingsOpen && (
         <SettingsDialog
           settings={settings}
           client={client}
           onClose={() => setSettingsOpen(false)}
           // 設定の箱が対話のステージに形を変えるように、閉じるのと対話を始めるのを1度に入れ替える
-          onPersonalize={() =>
+          onPersonalize={onPersonalize ? () =>
             swapView(() => {
               setSettingsOpen(false);
               onPersonalize();
             })
-          }
+          : undefined}
         />
       )}
     </footer>

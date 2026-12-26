@@ -93,7 +93,24 @@ export interface ClaudeSession {
   taskId: number | null;
 }
 
+export type AgentProvider = "claude_code" | "codex" | "open_code";
+
+export interface AgentModel {
+  id: string;
+  label: string;
+}
+
+export const AGENT_PROVIDER_LABELS: Record<AgentProvider, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  open_code: "OpenCode",
+};
+
 export interface Settings {
+  agentProvider: AgentProvider;
+  claudeCodeModel: string | null;
+  codexModel: string | null;
+  openCodeModel: string | null;
   onboardingDone: boolean;
   /** 初期設定で到達した章（0〜4）。途中でやめた時は、この章の頭から再開する */
   onboardingChapter: number;
@@ -253,6 +270,8 @@ export interface OnboardingTurn {
 }
 
 export interface EngineState {
+  /** 初回起動で応答を確認しているエージェント */
+  startupAgent: AgentProvider | null;
   secretaryBusy: boolean;
   /** 設定の対話の手のうち、最後にアシスタントに渡した（または渡せずに捨てた）物。まだ1つも送っていなければ無い */
   onboardingTurn?: OnboardingTurn | null;

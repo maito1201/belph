@@ -1,6 +1,8 @@
 // 画面から見たバックエンド。Tauri 上では tauriClient、ブラウザ・テストでは mockClient を使う。
 
 import type {
+  AgentModel,
+  AgentProvider,
   Approval,
   AutomationRun,
   PhaseRule,
@@ -40,6 +42,8 @@ export type Unlisten = () => void;
 
 export interface BelphClient {
   getSnapshot(): Promise<Snapshot>;
+  getAgentModels(provider: AgentProvider): Promise<AgentModel[]>;
+  checkAgentModel(provider: AgentProvider): Promise<string>;
   /** 秘書に話しかける。全ての操作は基本これで行う */
   sendChat(text: string): Promise<void>;
   decideApproval(id: string, allow: boolean, message?: string): Promise<void>;

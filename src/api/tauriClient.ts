@@ -6,6 +6,8 @@ import type { BelphClient } from "./client";
 
 export const tauriClient: BelphClient = {
   getSnapshot: () => invoke("get_snapshot"),
+  getAgentModels: (provider) => invoke("get_agent_models", { provider }),
+  checkAgentModel: (provider) => invoke("check_agent_model", { provider }),
   sendChat: (text) => invoke("send_chat", { text }),
   decideApproval: (id, allow, message) => invoke("decide_approval", { id, allow, message: message ?? null }),
   getTaskEvents: (taskId) => invoke("get_task_events", { taskId }),

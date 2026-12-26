@@ -3,7 +3,7 @@
 use crate::desktop::{self, Brief};
 use crate::gate;
 use crate::mcp::McpScope;
-use crate::models::{DevPhase, Executor, RunSource, RunState, Task, TaskPatch, TaskStatus};
+use crate::models::{AgentProvider, DevPhase, Executor, RunSource, RunState, Task, TaskPatch, TaskStatus};
 use crate::prompts;
 use crate::runlog;
 use crate::runner::{self, RunControl, RunKind, RunMsg, RunSpec, SessionMode};
@@ -106,7 +106,7 @@ pub async fn start_task(core: &SharedCore, task_id: i64, instructions: Option<St
     if core.runs.is_task_running(task_id) {
         bail!("#{task_id} はすでに実行中です");
     }
-    runner::ensure_ready(core)?;
+    let provider = runner::ensure_ready(core)?;
     let cwd = task_cwd(core, &task)?;
     let instructions = non_empty(instructions);
     // 検品は着手のたびに新しい会話で確かめる。中断・人が新着に戻した後も、前の会話と結論を引き継がない
@@ -114,31 +114,36 @@ pub async fn start_task(core: &SharedCore, task_id: i64, instructions: Option<St
         gate::begin_fresh_check(core, &task)?;
         None
     } else {
-        task.session_id.clone()
+        task.session_id.as_deref().and_then(|id| provider.native_session_id(id))
     };
-    let (session, prompt, system) = match &session_id {
+    let (session, prompt, system) = match session_id {
         Some(sid) => {
             let prompt = instructions.unwrap_or_else(prompts::worker_resume_prompt);
-            (SessionMode::Resume(sid.clone()), prompt, None)
+            (SessionMode::Resume(sid.to_string()), prompt, None)
         }
         None => {
             let settings = core.store.get_settings()?;
             let resolved = Task { cwd: Some(cwd.to_string_lossy().into_owned()), ..task.clone() };
             let mut prompt = prompts::worker_initial_prompt(&resolved, instructions.as_deref(), resolved.stages());
-            if poteto_mode_for(core, &task)?.is_some() {
+            if provider == AgentProvider::ClaudeCode && poteto_mode_for(core, &task)?.is_some() {
                 prompt = prompts::with_poteto_mode(&prompt);
             }
             let system = prompts::worker_system_prompt(&task, &settings.auto_prompts.effective().autonomy, &settings.work_profile);
             (SessionMode::New(uuid::Uuid::new_v4().to_string()), prompt, Some(system))
         }
     };
-    launch(core, task, cwd, session, prompt, system, "着手")
+    let started = launch(core, task, cwd, session, prompt, system, provider)?;
+    log_err(core.store.add_event(task_id, "status", "着手").map(drop));
+    Ok(started)
 }
 
 /// AI に任せる仕事の実行役。設定 desktop_sessions が OFF なら desktop を background に読み替える
 pub(crate) fn executor_for(core: &Core, requested: Executor) -> Result<Executor> {
-    if requested == Executor::Desktop && !core.store.get_settings()?.desktop_sessions {
-        return Ok(Executor::Background);
+    if requested == Executor::Desktop {
+        let settings = core.store.get_settings()?;
+        if settings.agent_provider != AgentProvider::ClaudeCode || !settings.desktop_sessions {
+            return Ok(Executor::Background);
+        }
     }
     Ok(requested)
 }
@@ -172,10 +177,17 @@ pub async fn reply_to_task(core: &SharedCore, task_id: i64, message: String) -> 
         bail!("#{task_id} は実行中です。止まってから返事を渡してください");
     }
     let message = non_empty(Some(message)).ok_or_else(|| anyhow!("返事が空です"))?;
-    runner::ensure_ready(core)?;
-    let cwd = task_cwd(core, &task)?;
+    let provider = runner::ensure_ready(core)?;
     let prompt = prompts::worker_reply_prompt(&message);
-    let updated = launch(core, task, cwd, SessionMode::Resume(sid), prompt, None, "返事を受けて再開")?;
+    let updated = match provider.native_session_id(&sid) {
+        Some(id) => {
+            let cwd = task_cwd(core, &task)?;
+            let started = launch(core, task, cwd, SessionMode::Resume(id.to_string()), prompt, None, provider)?;
+            log_err(core.store.add_event(task_id, "status", "返事を受けて再開").map(drop));
+            started
+        }
+        None => start_task(core, task_id, Some(prompt)).await?,
+    };
     log_err(core.store.add_event(task_id, "note", &format!("自分: {message}")).map(drop));
     Ok(updated)
 }
@@ -206,7 +218,7 @@ fn launch(
     session: SessionMode,
     prompt: String,
     system: Option<String>,
-    event_text: &str,
+    provider: AgentProvider,
 ) -> Result<Task> {
     let id = task.id;
     let settings = core.store.get_settings()?;
@@ -220,12 +232,12 @@ fn launch(
         name: Some(format!("Belph #{id} {}", task.title)),
         append_system_prompt: system,
         scope: McpScope::Task(id),
-        model: settings.worker_model,
+        model: settings.agent_model(provider, false),
         stream_input: false,
         include_partial: false,
         can_ask: true,
     };
-    let running = match runner::spawn_with_core(core, &spec, control.clone()) {
+    let running = match runner::spawn_with_core(core, provider, &spec, control.clone()) {
         Ok(r) => r,
         Err(e) => {
             core.runs.unregister_task(id, run_id);
@@ -243,7 +255,9 @@ fn launch(
         patch.status_line = Some("着手しました".into());
     }
     if let SessionMode::New(sid) = &session {
-        patch.session_id = Some(sid.clone());
+        if provider == AgentProvider::ClaudeCode {
+            patch.session_id = Some(sid.clone());
+        }
         // 後から --resume / Desktop で開く時に同じ場所で開けるよう、決まった作業ディレクトリを残す
         if task.cwd.is_none() {
             patch.cwd = Some(cwd.to_string_lossy().into_owned());
@@ -260,9 +274,7 @@ fn launch(
     };
     let (node, name) = crate::automaton::worker_node(core, id);
     let log = runlog::begin_ai(core, RunSource::Work, &node, &name, Some(id), vec![format!("#{id} {}", task.title)]);
-    tokio::spawn(monitor_worker(core.clone(), id, run_id, log, control, running.rx));
-    // ここから先の失敗で Err を返すと、動いている worker が見えなくなるので記録だけにする
-    log_err(core.store.add_event(id, "status", event_text).map(drop));
+    tokio::spawn(monitor_worker(core.clone(), id, run_id, log, control, running.rx, provider));
     core.emit_tasks();
     Ok(updated)
 }
@@ -344,13 +356,18 @@ pub fn worker_activity(name: &str, input: &Value) -> Option<String> {
     })
 }
 
-async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, log: Option<i64>, control: Arc<RunControl>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
+async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, log: Option<i64>, control: Arc<RunControl>, mut rx: mpsc::UnboundedReceiver<RunMsg>, provider: AgentProvider) {
     let mut last_activity = String::new();
     let mut summary: Option<TurnSummary> = None;
     let mut result: Option<RunResult> = None;
     let mut exit: Option<(Option<i32>, String, bool)> = None;
     while let Some(msg) = rx.recv().await {
         match msg {
+            RunMsg::Event(StreamEvent::Init { session_id, .. }) if provider != AgentProvider::ClaudeCode && !control.is_killed() => {
+                let patch = TaskPatch { session_id: Some(provider.session_id(&session_id)), ..Default::default() };
+                log_err(core.store.update_task(id, patch).map(drop));
+                core.emit_tasks();
+            }
             RunMsg::Event(StreamEvent::ToolUse { name, input, .. }) => {
                 if control.is_killed() {
                     continue;
@@ -373,7 +390,7 @@ async fn monitor_worker(core: SharedCore, id: i64, run_id: u64, log: Option<i64>
                 }
                 summary = Some(TurnSummary { category, needs_action });
             }
-            RunMsg::Event(StreamEvent::RateLimit { utilization: Some(u) }) => core.update_engine(|e| e.rate_limit_utilization = Some(u)),
+            RunMsg::Event(StreamEvent::RateLimit { utilization: Some(u) }) => runner::update_rate_limit(&core, provider, u),
             RunMsg::Event(StreamEvent::Result { ok, text, cost_usd, permission_denials, .. }) => {
                 if cost_usd > 0.0 {
                     log_err(core.store.add_task_cost(id, cost_usd));
@@ -611,6 +628,9 @@ pub async fn open_in_desktop(core: &SharedCore, task_id: i64) -> anyhow::Result<
     let Some(sid) = task.session_id.clone() else {
         bail!("まだ会話がありません。アシスタントに「#{task_id} を着手して」と依頼すると、準備後に Desktop で開けます");
     };
+    if AgentProvider::ClaudeCode.native_session_id(&sid).is_none() {
+        bail!("Claude Code の会話を Claude Desktop で開けます");
+    }
     if core.runs.is_task_running(task_id) {
         bail!("#{task_id} は作業中なので Desktop で開けません。終わるのを待つか、止めてよければ止めてから開いてください");
     }
@@ -765,8 +785,8 @@ pub(crate) fn run_agent(core: &SharedCore, node: &str, name: &str, system: &str,
     if !core.runs.try_begin_agent(node) {
         return Ok(false);
     }
-    let started = (|| -> Result<runner::Running> {
-        runner::ensure_ready(core)?;
+    let started = (|| -> Result<(AgentProvider, runner::Running)> {
+        let provider = runner::ensure_ready(core)?;
         let settings = core.store.get_settings()?;
         let cwd = core.workspace_dir();
         std::fs::create_dir_all(&cwd)?;
@@ -780,19 +800,19 @@ pub(crate) fn run_agent(core: &SharedCore, node: &str, name: &str, system: &str,
             append_system_prompt: Some(prompts::agent_system_prompt(system)),
             can_ask: scope.tool_names(core).contains(&"approve"),
             scope,
-            model: settings.worker_model,
+            model: settings.agent_model(provider, false),
             stream_input: false,
             include_partial: false,
         };
-        runner::spawn_with_core(core, &spec, RunControl::new())
+        Ok((provider, runner::spawn_with_core(core, provider, &spec, RunControl::new())?))
     })();
     match started {
-        Ok(running) => {
+        Ok((provider, running)) => {
             core.update_engine(|e| {
                 e.agents.insert(node.to_string(), name.to_string());
             });
             let log = runlog::begin_ai(core, RunSource::Agent, node, name, None, given);
-            tokio::spawn(monitor_agent(core.clone(), node.to_string(), name.to_string(), tasks, log, running.rx));
+            tokio::spawn(monitor_agent(core.clone(), node.to_string(), name.to_string(), tasks, log, running.rx, provider));
             Ok(true)
         }
         Err(e) => {
@@ -808,12 +828,12 @@ pub(crate) fn agent_failure_prefix(name: &str) -> String {
     format!("{name}が失敗しました: ")
 }
 
-async fn monitor_agent(core: SharedCore, node: String, name: String, tasks: Vec<i64>, log: Option<i64>, mut rx: mpsc::UnboundedReceiver<RunMsg>) {
+async fn monitor_agent(core: SharedCore, node: String, name: String, tasks: Vec<i64>, log: Option<i64>, mut rx: mpsc::UnboundedReceiver<RunMsg>, provider: AgentProvider) {
     let mut result: Option<(bool, String)> = None;
     let mut stderr = String::new();
     while let Some(msg) = rx.recv().await {
         match msg {
-            RunMsg::Event(StreamEvent::RateLimit { utilization: Some(u) }) => core.update_engine(|e| e.rate_limit_utilization = Some(u)),
+            RunMsg::Event(StreamEvent::RateLimit { utilization: Some(u) }) => runner::update_rate_limit(&core, provider, u),
             RunMsg::Event(StreamEvent::Result { ok, text, .. }) => result = Some((ok, text)),
             RunMsg::Event(StreamEvent::ToolUse { name, input, .. }) => {
                 if let Some(text) = runlog::agent_activity(&name, &input) {

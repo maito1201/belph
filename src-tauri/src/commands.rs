@@ -4,7 +4,7 @@
 
 use crate::models::*;
 use crate::state::{Core, SharedCore};
-use crate::{assistant, orchestrator, windows};
+use crate::{assistant, orchestrator, startup_agent, windows};
 use tauri::State;
 
 type CmdResult<T> = Result<T, String>;
@@ -38,8 +38,23 @@ pub fn build_snapshot(core: &Core) -> anyhow::Result<Snapshot> {
 /// UI からの設定変更を反映して通知する。秘書の会話セッションは UI から変えさせない
 pub fn apply_settings_patch(core: &Core, mut patch: SettingsPatch) -> anyhow::Result<Settings> {
     patch.secretary_session_id = None;
+    let provider_selected = patch.agent_provider.is_some();
+    let previous = core.store.get_settings()?;
     let settings = core.store.update_settings(patch)?;
+    if provider_selected || previous.agent_model(previous.agent_provider, true) != settings.agent_model(settings.agent_provider, true) {
+        let error = core.env.agent_command(settings.agent_provider).err().map(|e| format!("{e:#}"));
+        let old_error = core.env.agent_command(previous.agent_provider).err().map(|e| format!("{e:#}"));
+        core.update_engine(|engine| {
+            engine.rate_limit_utilization = None;
+            if error.is_some() || engine.last_error == old_error || engine.last_error.as_deref().is_some_and(|e| e.starts_with("アシスタント") || e.starts_with(startup_agent::ERROR_PREFIX)) {
+                engine.last_error = error;
+            }
+        });
+    }
     core.emit_settings();
+    if provider_selected {
+        core.startup_agent_check.send_replace(false);
+    }
     Ok(settings)
 }
 
@@ -75,10 +90,21 @@ pub async fn get_snapshot(core: State<'_, SharedCore>) -> CmdResult<Snapshot> {
     build_snapshot(core.inner()).map_err(to_msg)
 }
 
+#[tauri::command]
+pub async fn get_agent_models(core: State<'_, SharedCore>, provider: AgentProvider) -> CmdResult<Vec<crate::agent_models::AgentModel>> {
+    crate::agent_models::list(core.inner(), provider).await.map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn check_agent_model(core: State<'_, SharedCore>, provider: AgentProvider) -> CmdResult<String> {
+    startup_agent::check_model(core.inner(), provider).await.map_err(to_msg)
+}
+
 /// 秘書に話しかける
 #[tauri::command]
 pub async fn send_chat(core: State<'_, SharedCore>, text: String) -> CmdResult<()> {
     ensure_not_blank(&text)?;
+    startup_agent::wait(core.inner()).await;
     assistant::send(core.inner(), text).await.map_err(to_msg)
 }
 
@@ -86,12 +112,14 @@ pub async fn send_chat(core: State<'_, SharedCore>, text: String) -> CmdResult<(
 /// 返すのは、この手の番号。応答の進みは EngineState.onboarding_turn で知らせる
 #[tauri::command]
 pub async fn onboarding_say(core: State<'_, SharedCore>, step: String, asked: Option<String>, text: Option<String>) -> CmdResult<i64> {
+    startup_agent::wait(core.inner()).await;
     assistant::onboarding_say(core.inner(), &step, asked, text).map_err(to_msg)
 }
 
 /// 初期設定を終える
 #[tauri::command]
 pub async fn finish_onboarding(core: State<'_, SharedCore>) -> CmdResult<Settings> {
+    startup_agent::wait(core.inner()).await;
     assistant::finish_onboarding(core.inner()).await.map_err(to_msg)
 }
 

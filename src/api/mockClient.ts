@@ -496,6 +496,10 @@ export function demoSnapshot(): Snapshot {
     },
   ];
   const settings: Settings = {
+    agentProvider: "claude_code",
+    claudeCodeModel: null,
+    codexModel: null,
+    openCodeModel: null,
     onboardingDone: true,
     onboardingChapter: 4,
     workProfile: "",
@@ -517,6 +521,7 @@ export function demoSnapshot(): Snapshot {
     sessions,
     settings,
     engine: {
+      startupAgent: null,
       secretaryBusy: false,
       agents: {},
       rateLimitUtilization: 0.18,
@@ -816,6 +821,22 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
     emit,
     async getSnapshot() {
       return structuredClone(state);
+    },
+    async getAgentModels(provider) {
+      record("getAgentModels", provider);
+      return {
+        claude_code: [{ id: "sonnet", label: "Sonnet" }],
+        codex: [{ id: "sample-codex", label: "Codex モデル" }],
+        open_code: [{ id: "sample-provider/sample-model", label: "sample-provider/sample-model" }],
+      }[provider];
+    },
+    async checkAgentModel(provider) {
+      record("checkAgentModel", provider);
+      return {
+        claude_code: state.settings.claudeCodeModel,
+        codex: state.settings.codexModel,
+        open_code: state.settings.openCodeModel,
+      }[provider] ?? "";
     },
     async sendChat(text) {
       record("sendChat", text);

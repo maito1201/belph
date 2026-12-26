@@ -1,4 +1,6 @@
 mod approvals;
+mod agent_models;
+mod agent_rpc;
 mod automaton;
 mod checklist;
 mod commands;
@@ -19,6 +21,7 @@ mod runner;
 mod assistant;
 mod sessions;
 mod state;
+mod startup_agent;
 mod store;
 mod stream;
 mod windows;
@@ -44,11 +47,7 @@ pub fn run() {
             let sink = Arc::new(events::TauriSink(app.handle().clone()));
             let core = Core::new(store, sink, env, data_dir);
             std::fs::create_dir_all(core.workspace_dir())?;
-            if core.env.claude_path.is_none() {
-                core.update_engine(|e| {
-                    e.last_error = Some("claude コマンドが見つかりません。Claude Code をインストールしてください".into())
-                });
-            }
+            startup_agent::prepare(&core)?;
             orchestrator::recover_on_startup(&core)?;
             app.manage(core.clone());
             windows::setup(app)?;
@@ -56,13 +55,14 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = mcp::serve(core.clone()).await {
                     log::error!("mcp serve: {e:#}");
-                    core.update_engine(|s| s.last_error = Some(format!("内部サーバーを起動できません: {e}")));
+                    startup_agent::finish(&core, Some(format!("内部サーバーを起動できません: {e}")));
                     return;
                 }
+                startup_agent::run(&core).await;
                 // Desktop の会話からチケットに報告できるようにする（失敗しても記録を読む判定で追える）
                 let c = core.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(e) = desktop::register_mcp_server(&c).await {
+                    if c.env.claude_path.is_some() && let Err(e) = desktop::register_mcp_server(&c).await {
                         log::error!("register desktop mcp: {e:#}");
                         c.update_engine(|s| s.last_error = Some(format!("{e:#}（Claude Desktop の会話からはチケットに報告できません）")));
                     }
@@ -73,6 +73,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::get_agent_models,
+            commands::check_agent_model,
             commands::send_chat,
             commands::onboarding_say,
             commands::finish_onboarding,

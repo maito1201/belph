@@ -24,6 +24,7 @@ pub struct Core {
     /// MCP サーバー起動後に設定される
     pub mcp: OnceLock<McpEndpoint>,
     pub engine: Mutex<EngineState>,
+    pub(crate) startup_agent_check: tokio::sync::watch::Sender<bool>,
     /// `claude agents --json` の最新結果
     pub sessions: Mutex<Vec<ClaudeSession>>,
     /// 実行中の worker / collector プロセス
@@ -52,6 +53,7 @@ impl Core {
             env,
             mcp: OnceLock::new(),
             engine: Mutex::new(EngineState::default()),
+            startup_agent_check: tokio::sync::watch::channel(false).0,
             sessions: Mutex::new(Vec::new()),
             runs: RunRegistry::new(),
             secretary: Secretary::new(),
