@@ -6,7 +6,93 @@ export type Executor = "background" | "desktop" | "human";
 /** 開発の段階の id。並びと名前は設定（Settings.phaseRules）が持つ */
 export type DevPhase = string;
 
+export interface DecisionChoice {
+  label: string;
+  consequence: string;
+  recommended: boolean;
+}
+
+export interface Verification {
+  checkId?: string;
+  guide?: string;
+  method: string;
+  observation: string;
+  outcome: "passed" | "failed" | "unverified";
+}
+
+export interface ReportBrief {
+  handoff?: boolean;
+  verification?: Verification[];
+  reply?: string | null;
+  reportedAt: string;
+  evidence: string | null;
+  nextStep: string | null;
+  choices: DecisionChoice[];
+}
+
+export interface WorkerStep {
+  text: string;
+  status: "pending" | "inProgress" | "completed" | "cancelled";
+}
+
+export interface ObservedCheck {
+  failureCount?: number;
+  diagnosisAt?: string;
+  checkId?: string;
+  carried?: boolean;
+  label: string;
+  at: string;
+  outdated?: boolean;
+  failed: boolean;
+  recovered: boolean;
+  exitCode: number | null;
+}
+
+export type ResolutionKind = "matched" | "reported" | "explained";
+
 export interface Task {
+  resolutionSummary?: { matched: number; reported: number; explained: number; latest: string; kind: ResolutionKind };
+  readGrants?: { id: string; path: string; uses: number }[];
+  checkDigest?: { through: number; failures: number; recoveries: number; at: string; label: string; recovered: boolean };
+  statusDigest?: { previous: TaskStatus; count: number; through: number };
+  statusChanges?: { at: string; previous: TaskStatus; current: TaskStatus; reason: string | null }[];
+  openFailures?: { id: number; checkId?: string; currentCheckId?: string; recheckExitedAt?: string; method: string; observation: string; at: string }[];
+  reviewedOperations?: string[];
+  reconciledOperations?: string[];
+  operationIssues?: { id: number; label: string; at: string; outcome: "tool_failed" | "tool_cancelled" }[];
+  quietSince?: string;
+  activeOperations?: { label: string; startedAt: string; longRunning: boolean }[];
+  previousAnswer?: string;
+  previousContext?: {
+    at: string;
+    report: Pick<ReportBrief, "evidence" | "nextStep" | "choices"> | null;
+  };
+  missedInstructions?: number[];
+  uncertainInstructions?: number[];
+  awaitingReplies?: number;
+  pendingProgress?: Record<number, number>;
+  stepMessages?: { index: number; id: number; kind: string; replyEventId: number | null }[];
+  instructionQueue?: { id: number; revision?: number; kind: "pending_instruction" | "steering_instruction" | "retry_instruction" | "launching_instruction" }[];
+  unreadReplies?: { firstId: number; lastId: number; count: number; preview: string };
+  observedChecks?: ObservedCheck[];
+  pstackActive?: boolean;
+  resumeReport?: {
+    at: string;
+    status: TaskStatus;
+    line: string | null;
+    evidence: string | null;
+    nextStep: string | null;
+    playbooks: string[];
+  };
+  previousSteps?: WorkerStep[];
+  workerSteps?: WorkerStep[];
+  brief?: ReportBrief | null;
+  /** ボード取得時のみ。実行役の待ち行列と再試行の最早時刻 */
+  activeRun?: number;
+  queued?: boolean;
+  retryAt?: string | null;
+  watchSample?: { at: string; state: string; checks: string; unavailableCount?: number; needsReview?: boolean } | null;
+  watch?: { url: string; until: "merged" | "closed" | "checks_passed" } | null;
   id: number;
   /** チケットに書く短い題（目安20字） */
   title: string;
@@ -45,6 +131,39 @@ export interface Task {
 }
 
 export interface TaskEvent {
+  resolutionKind?: ResolutionKind;
+  verificationRecord?: {
+    reportedAt: string;
+    phase: DevPhase | null;
+    label: string | null;
+    movedTo: string | null;
+    status: TaskStatus;
+    line: string;
+    checks: (Pick<Verification, "method" | "observation" | "outcome"> & {
+      guide: string | null;
+      matchedAtReport: boolean;
+    })[];
+  };
+  revision?: number;
+  reviewedAnswer?: {
+    id: number;
+    at: string;
+    question: string;
+    answer: string;
+    reason: string;
+    superseded: boolean;
+    report: NonNullable<Task["previousContext"]>["report"];
+  };
+  requestedGuide?: string;
+  guideEventId?: number;
+  guideAt?: string;
+  toolStartId?: number;
+  toolStartedAt?: string;
+  answeredQuestion?: string;
+  laterAnswerId?: number;
+  awaitingReply?: boolean;
+  replyProgress?: { id: number; text: string; at: string };
+  replyEventId?: number;
   id: number;
   taskId: number;
   at: string;
@@ -52,6 +171,65 @@ export interface TaskEvent {
    * | "push"（推進役が再開させた）| "handoff"（推進役が人に回した）| "retry"（一時的なエラーのやり直し）| "unblock"（見張りが解除した）| "drive"（推進役が見た） */
   kind: string;
   text: string;
+}
+
+/** チケットのコード差分の状態 */
+export type DiffState = "ready" | "empty" | "not_git" | "missing_dir" | "unavailable" | "error";
+
+export type DiffStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "type_changed" | "unknown";
+
+/** 差分の1行 */
+export interface DiffLine {
+  /** "add" | "del" | "context" | "meta" */
+  kind: string;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+/** 差分のひとかたまり */
+export interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+/** 変更されたファイル1つ分の差分 */
+export interface DiffFile {
+  /** 変更後のパス（削除されたファイルは元のパス） */
+  path: string;
+  /** 名前が変わった時だけ元のパス */
+  oldPath: string | null;
+  status: DiffStatus;
+  binary: boolean;
+  additions: number;
+  deletions: number;
+  /** 差分が大きい時は省く（TaskDiff.truncated を参照） */
+  hunks: DiffHunk[];
+}
+
+/** チケットの仕事で加わったコード差分 */
+export interface TaskDiff {
+  /** 同じ作業ツリーで他のチケットと作業時間が重なった */
+  sharedWorktree?: boolean;
+  taskId: number;
+  state: DiffState;
+  message: string | null;
+  repoRoot: string | null;
+  /** 実行中のチケットで、今の作業ツリーとの差を返したもの */
+  live: boolean;
+  /** 差分が大きいので、ファイル一覧と行数だけ */
+  truncated: boolean;
+  files: DiffFile[];
+  additions: number;
+  deletions: number;
+  /** 着手時の状態を記録した時刻 */
+  capturedAt: string | null;
+  /** この差分を計算・記録した時刻 */
+  updatedAt: string | null;
 }
 
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
@@ -140,6 +318,7 @@ export interface AutoPrompts {
 
 /** 開発の1工程の決まり。実行役への指示になり、受け入れ要件を全て満たすまで次の工程へ進めない */
 export interface PhaseRule {
+  pstackPlaybook?: string;
   phase: DevPhase;
   /** 画面に出す名前 */
   label: string;
@@ -197,6 +376,8 @@ export interface GateInfo {
   taskId: number;
   prUrl: string;
   head: string | null;
+  /** 今回の head に対して提出された最新の検品結果。再検品中は null */
+  checkId?: number | null;
   /** 差し戻して直しに回した回数 */
   rounds: number;
   fixTaskId: number | null;
@@ -277,8 +458,13 @@ export interface EngineState {
   onboardingTurn?: OnboardingTurn | null;
   /** 動いている AI エージェント（オートメーションのノードの id → 名前） */
   agents: Record<string, string>;
+  /** 推進役に渡した時点のチケット更新日時。発言・依頼内容は含めない。 */
+  assessing?: Record<string, Record<number, string>>;
   /** Claude の5時間枠の使用率 0-1 */
   rateLimitUtilization: number | null;
+  rateLimitExpiresAt?: number | null;
+  workerWaits?: Record<number, string>;
+  startupWaits?: Record<number, { cause: "agent" | "workspace" | "pstack"; updatedAt: string }>;
   lastError: string | null;
   /** Automaton Engine が最後に GitHub を見た時刻 */
   lastBeatAt: string | null;
@@ -461,6 +647,27 @@ export interface RunEvent {
 }
 
 /** 直近7日の推進の記録。人が手を入れた回数が減り、AI が自分で進めた回数が増えるほど推進力が高い */
+export interface TaskEffort {
+  taskId: number;
+  replies: number;
+  decisions: number;
+  repeatedPaths: number;
+  repeatedQuestions: number;
+  answerContinuations: number;
+  checkRecoveries: number;
+  operationIncidents: number;
+  operationReconciliations: number;
+  assistedSinceIssue: boolean;
+  repeatReads: number;
+  revokedReads: number;
+  manual: number;
+  unsent: number;
+  handoffs: number;
+  retries: number;
+  resumes: number;
+  resultAt: string | null;
+}
+
 export interface DriveStats {
   /** 推進役が止まったチケットを AI で再開させた回数 */
   pushed: number;

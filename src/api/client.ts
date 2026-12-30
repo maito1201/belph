@@ -17,7 +17,9 @@ import type {
   SettingsPatch,
   Snapshot,
   Task,
+  TaskDiff,
   TaskEvent,
+  TaskEffort,
   Toast,
   Workflow, PersonalizeShow } from "./types";
 
@@ -40,14 +42,34 @@ export interface BackendEvents {
 export type EventName = keyof BackendEvents;
 export type Unlisten = () => void;
 
+export interface PstackCatalog {
+  version: string | null;
+  worker: boolean;
+  guides: { name: string; when: string }[];
+  playbooks?: { name: string; when: string }[];
+}
+
+/** 画面で人が確認した時点の PR と検品結果とチケットの版。 */
+export interface ExpectedReview {
+  head: string;
+  checkId: number;
+  status: Task["status"];
+  updatedAt: string;
+}
+
 export interface BelphClient {
   getSnapshot(): Promise<Snapshot>;
+  checkPstack(): Promise<PstackCatalog>;
   getAgentModels(provider: AgentProvider): Promise<AgentModel[]>;
   checkAgentModel(provider: AgentProvider): Promise<string>;
   /** 秘書に話しかける。全ての操作は基本これで行う */
   sendChat(text: string): Promise<void>;
-  decideApproval(id: string, allow: boolean, message?: string): Promise<void>;
+  decideApproval(id: string, allow: boolean, message?: string, repeatRead?: boolean): Promise<void>;
+  revokeRead(taskId: number, grantId: string): Promise<void>;
+  getTaskEffort(): Promise<TaskEffort[]>;
   getTaskEvents(taskId: number): Promise<TaskEvent[]>;
+  /** チケットの仕事で加わったコード差分（実行中なら今の作業ツリーとの差） */
+  getTaskDiff(taskId: number): Promise<TaskDiff>;
   /** 受け入れ要件の結果（チケット・段階・項目ごと）と、PR のレビューとのつながり */
   getChecks(): Promise<ChecksView>;
   /** オートメーションの実行の記録（新しい順。ファンクションごとに直近の分） */
@@ -57,9 +79,15 @@ export interface BelphClient {
   /** チケットの並べ替え。beforeId の直前へ（null なら列の末尾）。並び順が着手順になる */
   moveTask(taskId: number, beforeId: number | null): Promise<Task>;
   /** 緊急停止 */
+  acknowledgeDeliveryIssue(taskId: number, eventId: number): Promise<void>;
+  acknowledgeChanges(changeIds: number[], checkIds?: number[]): Promise<void>;
+  readReplies(taskId: number, through: number): Promise<void>;
+  editInstruction(taskId: number, eventId: number, revision: number, kind: string, text: string): Promise<void>;
+  withdrawInstruction(taskId: number, eventId: number, revision?: number): Promise<void>;
+  messageTask(taskId: number, message: string, target: Pick<Task, "status" | "executor" | "sessionId" | "activeRun" | "blocker">, decision?: string | null, guide?: string): Promise<void>;
   stopTask(taskId: number): Promise<Task>;
-  /** 手で完了にする（秘書を介さない）。実行中なら止めてから閉じる */
-  completeTask(taskId: number): Promise<Task>;
+  /** 手動完了。PR 検品をマージ可にする場合のみ確認済みの版が必須。 */
+  completeTask(taskId: number, expectedReview?: ExpectedReview): Promise<Task>;
   /** タスクのセッションを Claude Desktop で開く */
   openInDesktop(taskId: number): Promise<Task>;
   updateSettings(patch: SettingsPatch): Promise<Settings>;

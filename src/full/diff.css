@@ -1,0 +1,411 @@
+/* 変更したコード（詳細パネルの要約と、アプリ内の差分レビュー） */
+
+/* ---------- 詳細パネルの要約 ---------- */
+
+.drawer-diff-summary {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  background: transparent;
+  color: var(--fg-muted);
+  border: none;
+  border-top: 1px solid var(--line);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.drawer-diff-summary:hover { color: var(--fg); }
+.drawer-diff-name { margin-left: auto; text-overflow: ellipsis; overflow: hidden; }
+.diff-add { color: var(--st-done); }
+.diff-del { color: var(--st-blocked); }
+
+/* ---------- 差分レビュー（アプリ内の広い画面） ---------- */
+
+.diff-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 34;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  background: rgb(0 0 0 / 0.55);
+  animation: diff-fade 0.15s var(--ease);
+}
+
+.diff-scrim::backdrop { background: transparent; }
+
+.diff-review {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  width: min(1180px, calc(100vw - 48px));
+  height: min(860px, calc(100vh - 48px));
+  max-height: calc(100vh - 32px);
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-m);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-pop);
+  color: var(--fg);
+  font-size: 13px;
+  overflow: hidden;
+  animation: diff-in 0.15s var(--ease);
+}
+
+@keyframes diff-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes diff-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%);
+  }
+}
+
+.diff-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 8px 10px 8px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.diff-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diff-head-title > svg {
+  flex: none;
+  color: var(--fg-muted);
+}
+
+.diff-head-title h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  outline: none;
+}
+
+.diff-head-title .num, .diff-live {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.diff-head-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.diff-warning {
+  margin: 0;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--st-needs);
+}
+
+.diff-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+  color: var(--fg-muted);
+}
+
+.diff-state > svg {
+  color: var(--fg-muted);
+}
+
+.diff-state p {
+  margin: 0;
+  max-width: 52ch;
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.diff-state .inline-error {
+  margin: 0;
+}
+
+.diff-state-error > svg {
+  color: var(--danger);
+}
+
+.diff-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(220px, 290px) minmax(0, 1fr);
+}
+
+.diff-files {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  background: var(--bg-sidebar);
+}
+
+.diff-file-btn {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.diff-file-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.diff-file-btn.is-active {
+  background: var(--bg-active);
+  color: var(--fg-strong);
+  box-shadow: inset 2px 0 0 var(--primary);
+}
+
+.diff-file-btn-path {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.diff-file-btn-path .mono {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.diff-file-old {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fg-faint);
+}
+
+.diff-file-btn-stats {
+  display: inline-flex;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--fg-faint);
+}
+
+.diff-main {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-app);
+}
+
+.diff-file-view {
+  display: flow-root;
+}
+
+.diff-body.is-single {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.diff-single {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.diff-single strong {
+  color: var(--fg-strong);
+  overflow-wrap: anywhere;
+}
+
+.diff-single .num {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.diff-file-body {
+  min-width: 0;
+}
+
+.diff-note {
+  margin: 0;
+  padding: 20px 16px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--fg-faint);
+}
+
+.diff-hunk {
+  margin: 10px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+
+.diff-hunk-head {
+  padding: 4px 12px;
+  background: color-mix(in srgb, var(--st-info) 10%, var(--bg-card));
+  color: var(--fg-muted);
+  font-size: 12px;
+  white-space: pre;
+}
+
+.diff-lines {
+  min-width: max-content;
+}
+
+.diff-line {
+  display: grid;
+  position: relative;
+  grid-template-columns: 48px 48px 16px minmax(0, 1fr);
+  align-items: baseline;
+  width: max-content;
+  min-width: 100%;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.diff-line-add {
+  background: color-mix(in srgb, var(--st-done) 11%, transparent);
+}
+
+.diff-line-del {
+  background: color-mix(in srgb, var(--st-blocked) 11%, transparent);
+}
+
+.diff-line-meta {
+  background: var(--bg-card);
+  color: var(--fg-faint);
+}
+
+/* 空いている側の行番号欄だけを使う。コードの選択やコピーを妨げない。 */
+.diff-ask {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 48px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: var(--fg-strong);
+  background: var(--bg-active);
+  opacity: 0;
+  cursor: pointer;
+}
+.diff-line-del .diff-ask { left: 48px; }
+.diff-line:hover .diff-ask, .diff-ask:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .diff-ask { opacity: 1; }
+}
+
+.diff-no {
+  padding: 0 8px 0 0;
+  color: var(--fg-muted);
+  text-align: right;
+  font-size: 12px;
+  user-select: none;
+}
+
+.diff-sign {
+  color: var(--fg-faint);
+  text-align: center;
+  user-select: none;
+}
+
+.diff-line-add .diff-sign {
+  color: var(--st-done);
+}
+
+.diff-line-del .diff-sign {
+  color: var(--st-blocked);
+}
+
+.diff-code {
+  padding-right: 16px;
+  white-space: pre;
+  color: var(--fg);
+}
+
+.diff-line-context .diff-code {
+  color: var(--fg-muted);
+}
+
+.diff-line-meta .diff-code {
+  font-style: italic;
+  color: var(--fg-faint);
+}
+
+@media (max-width: 760px) {
+  .diff-review { width: calc(100vw - 16px); height: calc(100vh - 16px); max-height: none; }
+  .diff-head-title { flex-wrap: wrap; gap: 4px 10px; }
+  .diff-head-title > svg { display: none; }
+  .diff-head-title h2 { flex-basis: 100%; }
+  .diff-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .diff-files {
+    max-height: min(30vh, 150px);
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .diff-scrim,
+  .diff-review {
+    animation: none;
+  }
+}

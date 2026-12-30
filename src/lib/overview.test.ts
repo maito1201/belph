@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { demoSnapshot } from "../api/mockClient";
 import type { Approval, ClaudeSession, Snapshot, Task, TaskStatus } from "../api/types";
-import { computeOverview } from "./overview";
+import { computeOverview, startupProblems, taskWaitReason } from "./overview";
 
 const NOW = new Date(2026, 9, 13, 10, 0); // ローカル時刻 2026-10-13 10:00
 
@@ -76,9 +76,86 @@ describe("computeOverview: 件数", () => {
     expect(o).toMatchObject({ running: 2, needsYou: 1, blocked: 3, todo: 4 });
   });
 
+  it("自動再開待ちと推進役の検討中だけを回答待ちから外し、承認待ちを保つ", () => {
+    const t = { ...task("needs_you"), executor: "background" as const, queued: true };
+    const s = snap({ tasks: [t], settings: { autopilot: true } });
+    expect(computeOverview(s)).toMatchObject({ needsYou: 0, handling: 1, mood: "working" });
+    s.settings.autopilot = false;
+    expect(computeOverview(s).needsYou).toBe(1);
+    t.queued = false;
+    s.engine.assessing = { pusher: { [t.id]: t.updatedAt } };
+    expect(computeOverview(s).needsYou).toBe(1);
+    s.engine.agents = { pusher: "推進役" };
+    expect(computeOverview(s).needsYou).toBe(0);
+    s.approvals = [{ ...approval(), taskId: t.id }];
+    expect(computeOverview(s)).toMatchObject({ pendingApprovals: 1, handling: 0, mood: "alert" });
+  });
+
+  it("実行予約をブロックから分け、実行できない仕事を対応中に含めない", () => {
+    const t = { ...task("blocked"), executor: "background" as const, queued: true };
+    const s = snap({ tasks: [t], settings: { autopilot: true } });
+    expect(computeOverview(s)).toMatchObject({ handling: 1, blocked: 0, mood: "working" });
+    for (const patch of [
+      { executor: "human" as const }, { blocker: "停止。再開するときはアシスタントに伝えてください" },
+      { blocker: "レビュー待ち: 注文" }, { queued: false },
+    ]) {
+      expect(computeOverview({ ...s, tasks: [{ ...t, ...patch }] })).toMatchObject({ handling: 0, blocked: 1 });
+    }
+    s.settings.autopilot = false;
+    expect(computeOverview(s)).toMatchObject({ handling: 0, blocked: 1 });
+    s.settings.autopilot = true;
+    s.engine.workerWaits = { [t.id]: "起動待ち · 実行役が見つかりません" };
+    expect(computeOverview(s)).toMatchObject({ handling: 0, blocked: 1 });
+    s.engine.workerWaits = {};
+    s.approvals = [{ ...approval(), taskId: t.id }];
+    expect(computeOverview(s)).toMatchObject({ handling: 0, pendingApprovals: 1 });
+  });
+
+  it("新しい版の仕事や取り消された予約に前回の起動エラーを出さない", () => {
+    const job = { ...task("blocked"), executor: "background" as const, queued: true };
+    const s = snap({ tasks: [job], settings: { autopilot: true }, engine: {
+      workerWaits: { [job.id]: "起動待ち · 作業場所が見つかりません" },
+      startupWaits: { [job.id]: { cause: "workspace", updatedAt: job.updatedAt } },
+    } });
+    expect(computeOverview(s)).toMatchObject({ startupWaiting: 1, headline: "起動待ち 1件", mood: "alert" });
+    expect(startupProblems(s)[0].reason).toBe("作業場所が見つかりません");
+    expect(startupProblems({ ...s, settings: { ...s.settings, autopilot: false } })).toHaveLength(0);
+    expect(startupProblems({ ...s, approvals: [{ ...approval(), taskId: job.id }] })).toHaveLength(0);
+    for (const patch of [{ queued: false }, { updatedAt: "2030-01-01T00:00:00Z" }]) {
+      const revised = { ...job, ...patch };
+      expect(startupProblems({ ...s, tasks: [revised] })).toHaveLength(0);
+      expect(taskWaitReason(s, revised)).toBeUndefined();
+    }
+  });
+
   it("承認待ちは pending だけ数える", () => {
     const o = computeOverview(snap({ approvals: [approval(), approval("allowed"), approval()] }), NOW);
     expect(o.pendingApprovals).toBe(2);
+  });
+
+  it("全ステータスで承認待ちのチケットを他の件数に含めない", () => {
+    const statuses: TaskStatus[] = ["needs_you", "running", "todo", "blocked", "done", "dropped"];
+    const jobs = statuses.map((status) => task(status));
+    const approvals = jobs.map(({ id }) => ({ ...approval(), taskId: id }));
+    const s = snap({ tasks: jobs, approvals });
+    expect(computeOverview(s, NOW)).toMatchObject({
+      pendingApprovals: 6, needsYou: 0, running: 0, todo: 0, blocked: 0, doneToday: 0, handling: 0,
+    });
+    for (const request of approvals) request.status = "allowed";
+    expect(computeOverview(s, NOW)).toMatchObject({
+      pendingApprovals: 0, needsYou: 1, running: 1, todo: 1, blocked: 1, doneToday: 1,
+    });
+  });
+
+  it("同じチケットの複数の依頼だけを1件とし、チケットが見つからない依頼はまとめない", () => {
+    const job = task("todo");
+    const approvals = [job.id, job.id, null, null, -1, -1].map((taskId) => ({ ...approval(), taskId }));
+    const s = snap({ tasks: [job], approvals });
+    expect(computeOverview(s, NOW)).toMatchObject({ headline: "承認待ち 5件", todo: 0 });
+    approvals[0].status = "allowed";
+    expect(computeOverview(s, NOW)).toMatchObject({ pendingApprovals: 5, todo: 0 });
+    approvals[1].status = "allowed";
+    expect(computeOverview(s, NOW)).toMatchObject({ pendingApprovals: 4, todo: 1 });
   });
 
   it("externalBusy はタスクに紐づかない busy のセッションだけ", () => {

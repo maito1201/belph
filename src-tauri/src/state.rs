@@ -46,6 +46,8 @@ pub struct Core {
 
 impl Core {
     pub fn new(store: Store, sink: Arc<dyn EventSink>, env: ClaudeEnv, data_dir: PathBuf) -> SharedCore {
+        store.set_git_config(crate::taskdiff::GitConfig::from_env(&env));
+        store.set_data_dir(data_dir.clone());
         Arc::new_cyclic(|this| Core {
             store,
             approvals: ApprovalBroker::new(),
@@ -71,8 +73,33 @@ impl Core {
         self.data_dir.join("workspace")
     }
 
+    pub fn board_cards(&self) -> anyhow::Result<Vec<crate::models::BoardTask>> {
+        let mut cards = self.store.board_cards()?;
+        for card in &mut cards {
+            if !card.task.status.is_closed() {
+                if card.task.status == crate::models::TaskStatus::Running {
+                    card.active_run = self.runs.run_id(card.task.id);
+                }
+                card.active_operations = self.runs.active_operations(&card.task);
+                card.quiet_since = self.runs.quiet_since(&card.task);
+                card.read_grants = self.runs.read_grants(card.task.id);
+            }
+        }
+        Ok(cards)
+    }
+
+    pub fn revoke_read(&self, task_id: i64, grant_id: &str) -> anyhow::Result<()> {
+        let path = self.runs.revoke_read(task_id, grant_id);
+        let result = match path {
+            Some(path) => self.store.add_event(task_id, "revoke_read", &format!("再読み込みの許可を解除 · {path}")).map(drop),
+            None => Err(anyhow::anyhow!("この許可はすでに解除されたか、実行が切り替わりました")),
+        };
+        self.emit_tasks();
+        result
+    }
+
     pub fn emit_tasks(&self) {
-        match self.store.list_board_tasks() {
+        match self.board_cards() {
             Ok(tasks) => self.sink.emit(events::TASKS_CHANGED, json!(tasks)),
             Err(e) => log::error!("list_board_tasks: {e:#}"),
         }

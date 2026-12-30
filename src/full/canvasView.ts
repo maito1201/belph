@@ -4,6 +4,7 @@ import type { Point } from "./workflowGraph";
 /** 図の見え方。図の点 p は、画面の枠の左上から (x + p.x * z, y + p.y * z) に出る */
 export interface View extends Point {
   z: number;
+  scrollable?: boolean;
 }
 export interface Size {
   w: number;
@@ -55,11 +56,13 @@ export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
     if (!el) return;
     const zoom = (e: { clientX: number; clientY: number }, factor: number) => {
       const r = el.getBoundingClientRect();
-      setView((v) => zoomAt(v, { x: e.clientX - r.left, y: e.clientY - r.top }, factor));
+      const left = el.scrollLeft, top = el.scrollTop;
+      setView((v) => zoomAt({ x: v.x-left, y: v.y-top, z: v.z }, { x: e.clientX - r.left, y: e.clientY - r.top }, factor));
     };
     /** ピンチの間だけ、直前の倍率を持つ */
     let pinch: number | null = null;
     const onWheel = (e: WheelEvent) => {
+      if (el.classList.contains("is-scrollable") && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       if (pinch === null) zoom(e, wheelFactor(e));
     };
@@ -81,10 +84,13 @@ export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
 
   /** box の全体を出す。出した見え方を返す（枠の大きさがまだ無ければ null） */
   const fit = useCallback(
-    (box: Rect): View | null => {
+    (box: Rect, readable = false): View | null => {
       const el = areaRef.current;
       if (!el?.clientWidth) return null;
-      const v = fitView(box, sizeOf(el));
+      const all = fitView(box, sizeOf(el));
+      // 階層内の長い工程名を縮小しない。図が大きい時は通常倍率でスクロールできるようにする。
+      const v = readable && all.z < 1 ? { x: PAD, y: PAD, z: 1, scrollable: true } : all;
+      if (!v.scrollable) el.scrollLeft = el.scrollTop = 0;
       setView(v);
       return v;
     },
@@ -93,20 +99,32 @@ export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
   const reveal = useCallback(
     (rect: Rect) => {
       const el = areaRef.current;
-      if (el?.clientWidth) setView((v) => revealView(v, rect, sizeOf(el)));
+      if (!el?.clientWidth) return;
+      if (view.scrollable) {
+        const offset = revealView({ x: view.x - el.scrollLeft, y: view.y - el.scrollTop, z: 1 }, rect, sizeOf(el));
+        el.scrollLeft = view.x - offset.x;
+        el.scrollTop = view.y - offset.y;
+      } else setView((v) => revealView(v, rect, sizeOf(el)));
     },
-    [areaRef],
+    [areaRef, view],
   );
 
   /** 背景をつかんで動かす。動かさずに離したら onClick */
   const startPan = (e: ReactPointerEvent, onClick: () => void) => {
     const { clientX, clientY } = e;
+    const el = areaRef.current;
+    const left = el?.scrollLeft ?? 0, top = el?.scrollTop ?? 0;
     let moved = false;
     const move = (ev: PointerEvent) => {
       const dx = ev.clientX - clientX;
       const dy = ev.clientY - clientY;
       if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return;
       moved = true;
+      if (el && view.scrollable) {
+        el.scrollLeft = left - dx;
+        el.scrollTop = top - dy;
+        return;
+      }
       setView((v) => ({ ...v, x: view.x + dx, y: view.y + dy }));
     };
     const end = (ev: PointerEvent) => {

@@ -20,7 +20,7 @@ fn item(id: &str, title: &str, how: &str) -> ChecklistItem {
 
 fn rule(phase: DevPhase, workflow: &str, cautions: &str, acceptance: Vec<ChecklistItem>) -> PhaseRule {
     let label = builtin_label(phase.as_str()).unwrap_or(phase.as_str()).to_string();
-    PhaseRule { phase, label, verifier: Verifier::Worker, workflow: workflow.into(), cautions: cautions.into(), acceptance }
+    PhaseRule { pstack_playbook:None, phase, label, verifier: Verifier::Worker, workflow: workflow.into(), cautions: cautions.into(), acceptance }
 }
 
 /// 初期の段階の名前。名前を持たない古い保存を読む時にも使う
@@ -158,7 +158,11 @@ fn validate_stages(rules: Vec<PhaseRule>) -> Result<Vec<PhaseRule>> {
             bail!("段階の ID {} が重複しています", r.phase.as_str());
         }
         let acceptance = checklist::validate_items(r.acceptance, &format!("{label}の受け入れ要件"))?;
-        out.push(PhaseRule { phase: r.phase, label, verifier: r.verifier, workflow: r.workflow.trim().into(), cautions: r.cautions.trim().into(), acceptance });
+        let pstack_playbook = r.pstack_playbook.filter(|_| r.verifier == Verifier::Worker);
+        if let Some(name) = &pstack_playbook && !crate::prompts::known_playbook(name) {
+            bail!("{label} の pstack 手順名が不明です。作業別手順を選び直してください");
+        }
+        out.push(PhaseRule { pstack_playbook, phase: r.phase, label, verifier: r.verifier, workflow: r.workflow.trim().into(), cautions: r.cautions.trim().into(), acceptance });
     }
     Ok(out)
 }
@@ -224,7 +228,7 @@ pub fn edit_type(types: &[PhaseRule], edit: TypeEdit) -> Result<(Vec<PhaseRule>,
                 .find(|id| rules.iter().all(|r| r.phase.as_str() != id))
                 .and_then(|id| DevPhase::parse(&id))
                 .expect("stage_<n> は段階の id に使える");
-            rules.push(PhaseRule { phase, label: String::new(), verifier: Verifier::Worker, workflow: String::new(), cautions: String::new(), acceptance: vec![] });
+            rules.push(PhaseRule { pstack_playbook:None, phase, label: String::new(), verifier: Verifier::Worker, workflow: String::new(), cautions: String::new(), acceptance: vec![] });
             rules.len() - 1
         }
     };
@@ -353,7 +357,7 @@ pub fn resolve_plan(types: &[PhaseRule], current: &[PhaseRule], specs: Vec<Stage
                     .enumerate()
                     .map(|(i, a)| ChecklistItem { id: format!("a{}", i + 1), title: a.title.clone(), how: a.how.clone(), repos: vec![], enabled: true })
                     .collect();
-                PhaseRule { phase, label: c.label.clone(), verifier: c.verifier, workflow: c.workflow.clone(), cautions: c.cautions.clone(), acceptance }
+                PhaseRule { pstack_playbook:None, phase, label: c.label.clone(), verifier: c.verifier, workflow: c.workflow.clone(), cautions: c.cautions.clone(), acceptance }
             }
         });
     }
@@ -584,6 +588,16 @@ mod tests {
 
     fn accept(rules: &[PhaseRule], passing: &[DevPhase], repo: Option<(&str, &str)>, submitted: Vec<Submitted>) -> Result<Vec<(DevPhase, Vec<CheckResult>)>> {
         examine(rules, passing, repo, submitted).accepted()
+    }
+
+    #[test]
+    fn configured_playbooks_follow_the_ticket_copy_and_reject_paths() {
+        let mut template = stage("study","調査",&[]);
+        template.pstack_playbook = Some("playbook-investigation".into());
+        let plan = resolve_plan(&[template.clone()],&[],vec![StageSpec::Id("study".into())]).unwrap();
+        template.pstack_playbook = Some("playbook-../worker".into());
+        assert!(validate_plan(vec![template]).is_err());
+        assert_eq!(plan[0].pstack_playbook.as_deref(),Some("playbook-investigation"));
     }
 
     fn stage(id: &str, label: &str, items: &[&str]) -> PhaseRule {
@@ -933,6 +947,8 @@ mod tests {
     #[test]
     fn gate_and_fix_tasks_are_not_governed_by_phase_rules() {
         let mut t = crate::models::Task {
+            pstack_active: false,
+            brief: None,
             id: 1, title: "t".into(), detail: String::new(), status: crate::models::TaskStatus::Todo, executor: crate::models::Executor::Background,
             status_line: String::new(), activity: String::new(), blocker: None, needs: None, result: None, source: "github".into(), source_url: None,
             cwd: None, session_id: None, priority: 1, due: None, cost_usd: 0.0, created_at: String::new(), updated_at: String::new(), rank: 1.0,

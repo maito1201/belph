@@ -1,0 +1,44 @@
+.settings-pstack {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 6px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.settings-pstack > .switch {
+  font-size: 13px;
+  color: var(--fg-strong);
+}
+
+.settings-pstack > .settings-note { color: var(--fg-muted); }
+
+.pstack-details,
+.pstack-problem {
+  margin: 3px 0 0 40px;
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+
+.settings-pstack summary { cursor: pointer; }
+.settings-pstack summary:hover { color: var(--fg-strong); }
+.settings-pstack :is(details, .pstack-problem) p { margin: 4px 0; }
+.pstack-details h4 { margin: 14px 0 4px; color: var(--fg); }
+.pstack-details dl { margin: 0; }
+.pstack-details dl > div {
+  display: grid;
+  grid-template-columns: 3fr 2fr;
+  gap: 6px 14px;
+  padding-block: 5px;
+  border-top: 1px solid var(--line);
+}
+.pstack-details dt { color: var(--fg); }
+.pstack-details dd { margin: 0; font-family: var(--font-mono); }
+.pstack-problem {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0 12px;
+}
+.pstack-problem details { grid-column: 1 / -1; }
+.pstack-problem [role="alert"] { color: var(--st-blocked); }

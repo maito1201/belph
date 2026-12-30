@@ -1,12 +1,12 @@
-import { ArrowLeft, GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
+import { ArrowLeft, MessageSquare, GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import type { BelphClient } from "../api/client";
 import type { Settings, Snapshot } from "../api/types";
 import belphMark from "../assets/belph-mark.png";
-import type { Overview } from "../lib/overview";
 import { formatTime } from "./board";
 import type { ObMode } from "./onboarding/types";
 import { swapView } from "./onboarding/viewTransition";
+import EffortDialog from "./EffortDialog";
 import SettingsDialog from "./SettingsDialog";
 import { AGENT_PROVIDER_LABELS } from "../api/types";
 import { useAction } from "./useAction";
@@ -15,10 +15,11 @@ export type FullView = "board" | "pr" | "dev" | "automation";
 
 export interface HeaderProps {
   snapshot: Snapshot;
-  overview: Overview;
   client: BelphClient;
   view: FullView;
   onViewChange(view: FullView): void;
+  chatOpen: boolean;
+  toggleChat?: () => void;
   /** 本体に出ている対話（初期設定・パーソナライズ設定）。ふだんの画面では null */
   dialogue: ObMode | null;
   /** 対話の最後に、これから使うふだんの画面を見せている */
@@ -34,7 +35,7 @@ const VIEWS: { key: FullView; label: string; icon: LucideIcon }[] = [
   { key: "automation", label: "オートメーション", icon: Workflow },
 ];
 
-export default function Header({ overview, client, view, onViewChange, dialogue, preview, onLeave }: HeaderProps) {
+export default function Header({ client, view, onViewChange, chatOpen, toggleChat, dialogue, preview, onLeave }: HeaderProps) {
   const { run, error } = useAction();
 
   return (
@@ -71,9 +72,13 @@ export default function Header({ overview, client, view, onViewChange, dialogue,
           })}
         </div>
       )}
-      {/* 対話の間は、帯の問いだけに目が行くよう、ボードの見出しを出さない */}
-      {!dialogue && overview.headline && <span className="headline">{overview.headline}</span>}
       <div className="topbar-right">
+        {!dialogue && toggleChat && (
+          <button type="button" className="view-btn" aria-expanded={chatOpen} onClick={toggleChat}>
+            <MessageSquare width={14} height={14} aria-hidden="true" />
+            アシスタント
+          </button>
+        )}
         {error && (
           <span className="inline-error" role="alert">
             ミニ表示への切り替えに失敗しました: {error}
@@ -105,21 +110,22 @@ const TOGGLES: { key: ToggleKey; label: string; title: string }[] = [
 ];
 
 /** 直近7日の推進力。AI が自分で再開させた回数と、人に回した回数 */
-function DriveSummary({ drive }: { drive: Snapshot["engine"]["drive"] }) {
-  const byAi = drive.pushed + drive.unblocked + drive.retried;
+function DriveSummary({ drive, onOpen }: { drive: Snapshot["engine"]["drive"]; onOpen?: () => void }) {
   const title =
     `直近7日: 推進役が再開 ${drive.pushed}・見張りで再開 ${drive.unblocked}・エラーのやり直し ${drive.retried} / ` +
     `推進役が人に回した ${drive.handedOff}・人の返事 ${drive.humanReplies}`;
   return (
-    <span className="statusbar-item" title={title} aria-label={title}>
-      7日の推進
-      <span className="num">AI {byAi}</span>
-      <span className="num">人へ {drive.handedOff}</span>
-    </span>
+    <button type="button" className="statusbar-item effort-open" disabled={!onOpen} onClick={onOpen}
+      title={title} aria-label={`仕事の実績を開く · ${title}`} aria-haspopup="dialog">
+      仕事の実績
+    </button>
   );
 }
 
 export interface StatusBarProps {
+  settingsOpen: boolean;
+  setSettingsOpen(open: boolean): void;
+  onOpenTask?: (id: number) => void;
   snapshot: Snapshot;
   client: BelphClient;
   settingsDisabled: boolean;
@@ -127,9 +133,9 @@ export interface StatusBarProps {
   onPersonalize: (() => void) | null;
 }
 
-export function StatusBar({ snapshot, client, settingsDisabled, onPersonalize }: StatusBarProps) {
+export function StatusBar({ snapshot, client, settingsOpen, setSettingsOpen, settingsDisabled, onPersonalize, onOpenTask }: StatusBarProps) {
+  const [reportOpen, setReportOpen] = useState(false);
   const { run, pending, error } = useAction();
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const { engine, settings } = snapshot;
   const usage = engine.rateLimitUtilization;
   const usageProvider = settings.agentProvider === "claude_code" ? "Claude" : AGENT_PROVIDER_LABELS[settings.agentProvider];
@@ -139,7 +145,9 @@ export function StatusBar({ snapshot, client, settingsDisabled, onPersonalize }:
   return (
     <footer className="statusbar">
       <div className="statusbar-left">
-        <DriveSummary drive={engine.drive} />
+        <DriveSummary drive={engine.drive} onOpen={onOpenTask ? () => setReportOpen(true) : undefined} />
+        {reportOpen && onOpenTask && <EffortDialog snapshot={snapshot} client={client}
+          onClose={() => setReportOpen(false)} onOpenTask={onOpenTask} />}
         {Object.keys(engine.agents).length > 0 ? (
           <span className="statusbar-item" role="status">
             <LoaderCircle className="spin" width={12} height={12} aria-hidden="true" />
@@ -153,7 +161,7 @@ export function StatusBar({ snapshot, client, settingsDisabled, onPersonalize }:
           )
         )}
         {usagePct != null && (
-          <span className="statusbar-item" title={usageLabel}>
+          <span className="statusbar-item" title={engine.rateLimitExpiresAt ? `${usageLabel} · ${formatTime(new Date(engine.rateLimitExpiresAt * 1000).toISOString())} に再判定` : usageLabel}>
             5時間枠
             <span
               className="usage-bar"

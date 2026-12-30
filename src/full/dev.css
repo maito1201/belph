@@ -34,7 +34,7 @@
 .dev-head-work {
   align-self: end;
   padding: 8px 12px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg-faint);
 }
@@ -62,12 +62,12 @@
   align-items: center;
   gap: 4px;
   max-width: 100%;
-  overflow: hidden;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg-muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.5;
 }
 
 .dev-head-label svg {
@@ -112,7 +112,24 @@
   box-shadow: inset 2px 0 0 var(--st-needs);
 }
 
+.dev-row-info {
+  min-width: 0;
+}
+
+.dev-row-info .dev-action {
+  color: var(--st-needs);
+  margin: 0 12px 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dev-attention {
+  flex: none;
+  color: var(--st-needs);
+}
+
 .dev-row-main {
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -138,19 +155,20 @@
 }
 
 .dev-row-top {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-faint);
 }
 
 .dev-row-top .pill {
   flex: none;
-  height: 16px;
   padding: 0 4px;
-  font-size: 10.5px;
+  font-size: 12px;
+  min-height: 19px;
 }
 
 .dev-row-top .pill svg {
@@ -164,24 +182,26 @@
 }
 
 .dev-row-title {
-  overflow: hidden;
   font-size: 13px;
   font-weight: 500;
   color: var(--fg-strong);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.5;
 }
 
 .dev-row-line {
-  overflow: hidden;
   font-size: 12px;
   color: var(--fg-muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.5;
 }
 
-.dev-row-needs_you .dev-row-line {
-  color: var(--st-needs);
+.dev-row.is-attention .dev-row-line {
+  color: var(--fg);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* 段階の印。前の段階と線でつなぐ */
@@ -234,11 +254,10 @@
 .dev-cell-text {
   max-width: 100%;
   min-height: 14px;
-  overflow: hidden;
-  font-size: 10.5px;
-  line-height: 14px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.5;
+  font-size: 12px;
 }
 
 .dev-cell-next .dev-cell-text,
@@ -260,12 +279,13 @@
 }
 
 .dev-sub {
+  cursor: pointer;
   margin: 0;
   padding: 8px 12px;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   background: var(--bg-raised);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg-faint);
 }
@@ -275,17 +295,10 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .dev-steps > li {
-    flex-basis: 64px;
+  .dev-row-grid .dev-steps > li {
+    flex-basis: 66px;
   }
 
-  .dev-head-label {
-    font-size: 10px;
-  }
-
-  .dev-cell-text {
-    font-size: 9.5px;
-  }
 }
 
 /* ---------- 印 ---------- */
@@ -407,7 +420,7 @@
 .pill.ck-review {
   flex: none;
   height: 18px;
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .ck-review-needsYou {
@@ -582,7 +595,7 @@ details[open] > summary > .ckp-chevron {
 
 .ckp-stage-step {
   color: var(--fg-ghost);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .ckp-stage-label {
@@ -600,16 +613,15 @@ details[open] > summary > .ckp-chevron {
 .ckp-stage-note {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-faint);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .ckp-stage-count {
   flex: none;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -621,7 +633,7 @@ details[open] > summary > .ckp-chevron {
   margin: 0;
   padding: 6px 12px 6px 32px;
   border-top: 1px solid var(--line);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-muted);
 }
 
@@ -669,10 +681,11 @@ details[open] > summary > .ckp-chevron {
 .ck-item-title {
   flex: none;
   max-width: 60%;
-  overflow: hidden;
   color: var(--fg);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  word-break: auto-phrase;
 }
 
 .ck-item-pending .ck-item-title {
@@ -682,20 +695,19 @@ details[open] > summary > .ckp-chevron {
 .ck-item-line {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--fg-faint);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .ck-item details[open] .ck-item-line {
-  visibility: hidden;
+  display: none;
 }
 
 .ck-item-at {
   flex: none;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-ghost);
 }
 
@@ -825,12 +837,11 @@ details[open] > summary > .ckp-chevron {
   align-items: center;
   gap: 3px;
   max-width: 100%;
-  overflow: hidden;
   color: var(--fg);
-  font-size: 11px;
-  line-height: 14px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  line-height: 1.5;
+  font-size: 12px;
 }
 
 .dev-cell-next .dev-cell-label {
@@ -838,35 +849,39 @@ details[open] > summary > .ckp-chevron {
 }
 
 /* 段階がまだ決まっていない仕事 */
-.dev-unplanned {
-  margin: 0;
-  padding: 0;
-  border-bottom: 1px solid var(--line);
-  list-style: none;
-}
-
 .dev-unplanned-btn {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(188px, 36%) minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-  width: 100%;
-  padding: 8px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
 }
 
-.dev-unplanned-btn:hover {
-  background: var(--bg-hover);
+.dev-unplanned-btn .dev-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .dev-unplanned-note {
-  margin-left: auto;
-  color: var(--fg-faint);
-  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dev-unplanned-note .dev-action {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+@container dev (max-width: 620px) {
+  .dev-unplanned-btn {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
 }
 
 .phr-from-library {
@@ -895,4 +910,18 @@ details[open] > summary > .ckp-chevron {
 .drawer-body .prc-repos {
   min-width: 0;
   flex-basis: 100%;
+}
+
+.ckp summary::before {
+  display: none;
+}
+
+.ck-item details[open] .ck-item-title {
+  max-width: none;
+  flex: 1;
+  min-width: 0;
+}
+
+.ck-item details[open] .ckp-chevron {
+  margin-left: auto;
 }

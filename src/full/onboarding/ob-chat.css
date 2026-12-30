@@ -4,10 +4,10 @@
 .ob-chat {
   position: relative;
   flex: none;
-  min-height: 264px;
   max-height: 56vh;
   border-left: 0;
   border-top: 1px solid var(--line);
+  min-height: min(210px, 30vh);
 }
 
 .ob-chat > * {
@@ -52,7 +52,7 @@
 
 .ob-chapters .is-later,
 .ob-chapters .is-later + svg {
-  opacity: 0.45;
+  color: var(--fg-faint);
 }
 
 /* 飛び先の無い章は、押せる見た目にしない */
@@ -117,7 +117,7 @@
 }
 
 .ob-chat .chat-log.has-earlier {
-  mask-image: linear-gradient(to bottom, transparent, var(--bg-app) 28px);
+  border-top: 1px solid var(--line);
 }
 
 .ob-chat .chat-log > * {
@@ -137,7 +137,7 @@
 }
 
 .ob-line.is-old {
-  opacity: 0.7;
+  color: var(--fg-muted);
 }
 
 @keyframes ob-in {
@@ -192,7 +192,7 @@
 .ob-row kbd {
   color: inherit;
   border-color: currentColor;
-  opacity: 0.55;
+  opacity: 0.8;
 }
 
 .ob-foot-l {
@@ -210,4 +210,42 @@
   .ob-chat .chat-log > * {
     transition: none;
   }
+}
+
+.ob-chat .ob-line {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+
+.ob-chat.is-intro .ob-line {
+  max-width: 38em;
+  font-size: 15px;
+}
+
+.ob-main:has(.ob-hand) .ob-chat .chat-log {
+  min-height: 0;
+  max-height: 12vh;
+}
+
+.ob-main:has(.ob-hand) .ob-chat .ob-actions {
+  padding: 5px 0 10px;
+}
+
+.ob-main > .ob-chat.is-intro {
+  min-height: 40vh;
+  height: 40vh;
+}
+
+.ob-chat.is-intro .chat-log {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.ob-chat.is-intro .ob-rail {
+  display: none;
+}
+
+.ob-chat.is-intro .ob-line {
+  word-break: auto-phrase;
 }

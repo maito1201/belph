@@ -4,7 +4,7 @@ use crate::models::*;
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct Store {
@@ -13,6 +13,24 @@ pub struct Store {
     arrivals: Mutex<BTreeSet<i64>>,
     /// arrivals に足した合図
     pub arrived: tokio::sync::Notify,
+    /// git の実行ファイルと子に渡す PATH。Core が環境から決める
+    git: Mutex<crate::taskdiff::GitConfig>,
+    /// アプリのデータディレクトリ（作業ディレクトリの既定を作るのに使う）
+    data_dir: Mutex<Option<PathBuf>>,
+}
+
+/// チケットごとのコード差分の記録（DB の task_diffs 1行）
+#[derive(Debug, Clone)]
+pub struct TaskDiffRow {
+    pub task_id: i64,
+    pub repo_root: Option<String>,
+    pub base_tree: Option<String>,
+    pub head_tree: Option<String>,
+    pub state: DiffState,
+    pub message: Option<String>,
+    pub diff_json: Option<String>,
+    pub captured_at: Option<String>,
+    pub updated_at: String,
 }
 
 /// 現在時刻（RFC3339, ローカルタイムゾーン）
@@ -182,6 +200,242 @@ CREATE TABLE automation_run_functions (
     PRIMARY KEY (function, run_id)
 );
 CREATE INDEX idx_automation_run_functions_run ON automation_run_functions(run_id);
+"#, r#"
+-- チケットごとのコード差分。着手時の作業ツリー（git のツリー）と、実行終了時または直近のツリー・差分を覚える
+CREATE TABLE task_diffs (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    repo_root TEXT,
+    base_tree TEXT,
+    head_tree TEXT,
+    state TEXT NOT NULL,
+    message TEXT,
+    diff_json TEXT,
+    captured_at TEXT,
+    updated_at TEXT NOT NULL
+);
+"#, r#"
+ALTER TABLE tasks ADD COLUMN report_brief TEXT;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN source_approval TEXT;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN worker_steps TEXT;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN pstack_active INTEGER NOT NULL DEFAULT 0;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN observed_checks TEXT;
+ALTER TABLE tasks ADD COLUMN check_reminded INTEGER NOT NULL DEFAULT 0;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN reply_due INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_events ADD COLUMN reply_event_id INTEGER;
+CREATE INDEX pending_replies ON task_events(task_id, id) WHERE kind='instruction' AND reply_due=1;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN approval_wait_id TEXT;
+UPDATE tasks SET approval_wait_id=(
+    SELECT a.id FROM approvals a WHERE a.task_id=tasks.id AND tasks.needs='承認待ち: ' || a.summary
+    AND (a.status='pending' OR EXISTS (
+        SELECT 1 FROM task_events e WHERE e.task_id=tasks.id AND e.kind='approval' AND e.text=tasks.needs
+        AND e.at>=a.created_at AND e.at<=tasks.updated_at
+        AND NOT EXISTS (SELECT 1 FROM task_events later WHERE later.task_id=tasks.id AND later.id>e.id
+                        AND later.kind IN ('status','progress','result','handoff','note','phase'))
+    ))
+    ORDER BY a.rowid DESC LIMIT 1
+) WHERE executor='background' AND status='needs_you' AND needs LIKE '承認待ち: %';
+"#, r#"
+ALTER TABLE tasks ADD COLUMN previous_steps TEXT;
+ALTER TABLE tasks ADD COLUMN steps_reminded INTEGER NOT NULL DEFAULT 0;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN unread_reply INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX unread_replies ON task_events(task_id,id) WHERE unread_reply=1;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN answered_question TEXT;
+CREATE INDEX answered_questions ON task_events(task_id,id) WHERE answered_question IS NOT NULL;
+"#, r#"
+CREATE TABLE status_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    at TEXT NOT NULL,
+    previous TEXT NOT NULL,
+    current TEXT NOT NULL,
+    reason TEXT
+);
+CREATE INDEX changes_by_task ON status_changes(task_id,id);
+-- 承認待ちや起動時の復旧など、通常の update_task 以外の遷移も同じトランザクションで記録する。
+CREATE TRIGGER record_status_change AFTER UPDATE OF status ON tasks
+WHEN OLD.status IS NOT NEW.status BEGIN
+    INSERT INTO status_changes(task_id,at,previous,current,reason)
+    VALUES(NEW.id,strftime('%Y-%m-%dT%H:%M:%fZ','now'),OLD.status,NEW.status,
+        COALESCE(NULLIF(trim(CASE
+            WHEN NEW.status='needs_you' AND NEW.needs IS NOT OLD.needs THEN NEW.needs
+            WHEN NEW.status='blocked' AND NEW.blocker IS NOT OLD.blocker THEN NEW.blocker
+            WHEN NEW.status IN ('done','dropped') AND NEW.result IS NOT OLD.result THEN NEW.result
+            WHEN NEW.status='running' AND OLD.approval_wait_id IS NOT NULL THEN
+                CASE (SELECT status FROM approvals WHERE id=OLD.approval_wait_id)
+                    WHEN 'allowed' THEN '操作の許可後に再開'
+                    WHEN 'denied' THEN '操作の却下後に再開'
+                    ELSE '承認待ちを解除' END
+        END),''),
+        CASE WHEN NEW.status_line IS NOT OLD.status_line THEN NULLIF(trim(NEW.status_line),'') END));
+    DELETE FROM status_changes WHERE task_id=NEW.id AND id <=
+        (SELECT id FROM status_changes WHERE task_id=NEW.id ORDER BY id DESC LIMIT 1 OFFSET 6);
+END;
+"#, r#"
+CREATE INDEX delivery_issues ON task_events(task_id,kind,id)
+    WHERE reply_due=1 AND (kind='missed_instruction' OR kind='uncertain_instruction');
+"#, r#"
+ALTER TABLE task_events ADD COLUMN steer_session TEXT;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN answer_context TEXT;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN pending_answer_id INTEGER;
+CREATE TRIGGER clear_answer_review AFTER UPDATE OF status,executor ON tasks
+WHEN NEW.pending_answer_id IS NOT NULL AND (NEW.status<>'running' OR NEW.executor<>'background')
+BEGIN
+    UPDATE tasks SET pending_answer_id=NULL WHERE id=NEW.id;
+END;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN tool_start_id INTEGER;
+CREATE UNIQUE INDEX tool_completion ON task_events(tool_start_id) WHERE tool_start_id IS NOT NULL;
+CREATE INDEX tool_issues ON task_events(task_id,id) WHERE kind IN ('tool_failed','tool_cancelled');
+"#, r#"
+ALTER TABLE task_events ADD COLUMN failure_series TEXT;
+CREATE UNIQUE INDEX check_diagnosis ON task_events(task_id,failure_series) WHERE failure_series IS NOT NULL;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN requested_guide TEXT;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN guide_event_id INTEGER;
+CREATE INDEX guide_history ON task_events(task_id,text,id) WHERE kind='pstack_guide';
+"#, r#"
+-- 旧履歴は未確認扱いにしない。直近6件の保持上限を超えても確認前の状態は残す。
+CREATE TABLE status_digest (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    initial_status TEXT NOT NULL,
+    change_count INTEGER NOT NULL,
+    last_change INTEGER NOT NULL UNIQUE
+);
+CREATE TRIGGER summarize_status_change AFTER INSERT ON status_changes BEGIN
+    INSERT INTO status_digest(task_id,initial_status,change_count,last_change)
+    VALUES(NEW.task_id,NEW.previous,1,NEW.id)
+    ON CONFLICT(task_id) DO UPDATE SET change_count=change_count+1,last_change=NEW.id;
+END;
+"#, r#"
+CREATE INDEX answers_by_question ON task_events(task_id,answered_question,id)
+    WHERE answered_question IS NOT NULL;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN reviewed_answer_id INTEGER;
+CREATE INDEX continued_answers ON task_events(task_id,id) WHERE reviewed_answer_id IS NOT NULL;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN instruction_revision INTEGER NOT NULL DEFAULT 0;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN last_worker_report TEXT;
+ALTER TABLE tasks ADD COLUMN resume_report TEXT;
+"#, r#"
+-- 0 は対象外・終了済、1 は終了未確認、2 は終了通知の代わりに実行役が結果を報告。
+ALTER TABLE task_events ADD COLUMN operation_review INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX open_operations ON task_events(task_id,operation_review,id) WHERE operation_review>0;
+CREATE TRIGGER close_operation AFTER INSERT ON task_events WHEN NEW.tool_start_id IS NOT NULL
+BEGIN
+  UPDATE task_events SET operation_review=0 WHERE id=NEW.tool_start_id AND task_id=NEW.task_id AND operation_review=1;
+END;
+"#, r#"
+-- 5 は照合対象として実行役に提示済み。完了の保存前に失敗・取消が届いたら新しい照合を求める。
+CREATE TRIGGER resolve_presented_operation AFTER INSERT ON task_events WHEN NEW.tool_start_id IS NOT NULL
+BEGIN
+  UPDATE task_events SET operation_review=CASE WHEN NEW.kind IN ('tool_failed','tool_cancelled') THEN 3 ELSE 0 END
+  WHERE id=NEW.tool_start_id AND task_id=NEW.task_id AND operation_review=5;
+END;
+"#, r#"
+-- 判定用の印が再開時に消えても、実績と判断の経緯を残す。
+CREATE TRIGGER operation_review_history AFTER UPDATE OF operation_review ON task_events
+WHEN (NEW.operation_review=3 AND OLD.operation_review IN (2,5))
+  OR (NEW.operation_review=4 AND OLD.operation_review=3) BEGIN
+  INSERT INTO task_events(task_id,at,kind,text)
+    SELECT NEW.task_id,
+      CASE WHEN NEW.operation_review=3 THEN f.at ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END,
+      CASE WHEN NEW.operation_review=3 THEN 'operation_issue' ELSE 'operation_reconciled' END,
+      CASE f.kind WHEN 'tool_failed' THEN '失敗' ELSE '取消' END || ' · ' || NEW.text
+    FROM task_events f WHERE f.task_id=NEW.task_id AND f.tool_start_id=NEW.id;
+END;
+CREATE INDEX operation_review_events ON task_events(task_id,id) WHERE kind IN ('operation_issue','operation_reconciled');
+"#, r#"
+ALTER TABLE task_events ADD COLUMN verification_record TEXT;
+CREATE INDEX verification_history ON task_events(task_id,id) WHERE verification_record IS NOT NULL;
+"#, r#"
+CREATE TABLE reported_failures(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    method TEXT NOT NULL, observation TEXT NOT NULL, at TEXT NOT NULL,
+    UNIQUE(task_id, method)
+);
+"#, r#"
+ALTER TABLE task_events ADD COLUMN resolution_kind TEXT;
+ALTER TABLE task_events ADD COLUMN resolution_preview TEXT;
+ALTER TABLE task_events ADD COLUMN resolved_method TEXT;
+CREATE UNIQUE INDEX active_resolution ON task_events(task_id,resolved_method) WHERE resolved_method IS NOT NULL;
+CREATE TRIGGER clear_failed_resolution AFTER INSERT ON reported_failures BEGIN
+    UPDATE task_events SET resolved_method=NULL WHERE task_id=NEW.task_id AND resolved_method=NEW.method;
+END;
+CREATE TRIGGER clear_reopened_resolutions AFTER UPDATE OF status ON tasks
+WHEN OLD.status IN ('done','dropped') AND NEW.status NOT IN ('done','dropped') BEGIN
+    UPDATE task_events SET resolved_method=NULL WHERE task_id=NEW.id AND resolved_method IS NOT NULL;
+END;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN step_index INTEGER;
+CREATE INDEX active_step_messages ON task_events(task_id,id) WHERE step_index IS NOT NULL;
+-- 計画の進捗更新では維持。差し替え・削除・再起動後に同じ名前が戻っても復活させない。
+CREATE TRIGGER detach_step_messages AFTER UPDATE OF worker_steps ON tasks
+WHEN OLD.worker_steps IS NOT NEW.worker_steps BEGIN
+    UPDATE task_events SET step_index=NULL WHERE task_id=NEW.id AND step_index IS NOT NULL AND (
+        NEW.worker_steps IS NULL OR
+        json_extract(NEW.worker_steps,'$['||step_index||'].text') IS NOT
+        json_extract(OLD.worker_steps,'$['||step_index||'].text')
+    );
+END;
+"#, r#"
+ALTER TABLE task_events ADD COLUMN reply_progress_id INTEGER;
+"#, r#"
+ALTER TABLE task_drive ADD COLUMN watch_resume TEXT;
+CREATE INDEX watch_reservations ON task_drive(task_id) WHERE watch_resume IS NOT NULL;
+CREATE TRIGGER detach_watch_reservation AFTER UPDATE OF watch_url,watch_until ON task_drive
+WHEN NEW.watch_resume IS NOT NULL AND (OLD.watch_url IS NOT NEW.watch_url OR OLD.watch_until IS NOT NEW.watch_until)
+BEGIN
+    UPDATE task_drive SET worker=NULL,next_instructions=NULL,not_before=NULL,watch_resume=NULL WHERE task_id=NEW.task_id;
+END;
+CREATE TRIGGER discard_watch_reservation AFTER UPDATE OF status ON tasks
+WHEN OLD.status='blocked' AND NEW.status<>'blocked' BEGIN
+    UPDATE task_drive SET worker=NULL,next_instructions=NULL,not_before=NULL,watch_resume=NULL
+      WHERE task_id=NEW.id AND watch_resume IS NOT NULL;
+END;
+CREATE INDEX watch_decisions ON task_events(task_id,id) WHERE kind IN ('watch_ready','watch_recheck');
+"#, r#"
+DROP TRIGGER clear_failed_resolution;
+ALTER TABLE reported_failures RENAME TO previous_failures;
+CREATE TABLE reported_failures(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    method TEXT NOT NULL, observation TEXT NOT NULL, at TEXT NOT NULL,
+    check_id TEXT, fingerprint TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id, method, fingerprint)
+);
+INSERT INTO reported_failures(id,task_id,method,observation,at)
+    SELECT id,task_id,method,observation,at FROM previous_failures;
+-- 古い確認番号が、移行後の別の失敗を指さないようにする。
+UPDATE sqlite_sequence SET seq=MAX(seq,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='previous_failures'),0))
+    WHERE name='reported_failures';
+DROP TABLE previous_failures;
+ALTER TABLE task_events ADD COLUMN resolved_fingerprint TEXT NOT NULL DEFAULT '';
+DROP INDEX active_resolution;
+CREATE UNIQUE INDEX active_resolution ON task_events(task_id,resolved_method,resolved_fingerprint) WHERE resolved_method IS NOT NULL;
+CREATE TRIGGER clear_failed_resolution AFTER INSERT ON reported_failures BEGIN
+    UPDATE task_events SET resolved_method=NULL WHERE task_id=NEW.task_id AND resolved_method=NEW.method
+      AND resolved_fingerprint=NEW.fingerprint;
+END;
+"#, r#"
+CREATE TABLE check_digest(
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    last_event INTEGER NOT NULL UNIQUE,
+    failures INTEGER NOT NULL, recoveries INTEGER NOT NULL,
+    check_at TEXT NOT NULL, check_label TEXT NOT NULL, recovered INTEGER NOT NULL
+);
 "#];
 
 /// チケットごとの段階の並び（plan 列）を足したマイグレーションの番号（1始まり）。これを通った時に1度だけ、既存のチケットの plan を埋める
@@ -244,7 +498,7 @@ const RANK_EPSILON: f64 = 1e-6;
 const OPEN_STATUSES: &str = "'todo','running','needs_you','blocked'";
 
 const TASK_COLUMNS: &str = "id, title, detail, status, executor, status_line, activity, blocker, needs, result, \
-     source, source_url, cwd, session_id, priority, due, cost_usd, created_at, updated_at, rank, phase, plan";
+     source, source_url, cwd, session_id, priority, due, cost_usd, created_at, updated_at, rank, phase, plan, report_brief, pstack_active";
 
 fn read_automaton(conn: &Connection) -> Result<AutomatonState> {
     let json: Option<String> = conn.query_row("SELECT json FROM automaton WHERE id = 1", [], |r| r.get(0)).optional()?;
@@ -301,6 +555,8 @@ fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
     let executor: String = r.get(4)?;
     Ok(Task {
         id: r.get(0)?,
+        pstack_active: r.get("pstack_active")?,
+        brief: r.get::<_, Option<String>>("report_brief")?.and_then(|j| serde_json::from_str(&j).ok()),
         title: r.get(1)?,
         detail: r.get(2)?,
         status: TaskStatus::parse(&status).unwrap_or(TaskStatus::Todo),
@@ -415,25 +671,49 @@ impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        Self::init(conn)
+        Self::init(conn, path.parent().map(Path::to_path_buf))
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(conn: Connection, data_dir: Option<PathBuf>) -> Result<Store> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            let migration = conn.unchecked_transaction()?;
             conn.execute_batch(sql).with_context(|| format!("migration {}", i + 1))?;
             if i + 1 == PLAN_MIGRATION {
                 backfill_plans(&conn).context("既存のチケットの段階の並び")?;
             }
             conn.pragma_update(None, "user_version", (i + 1) as i64)?;
+            migration.commit()?;
         }
-        Ok(Store { conn: Mutex::new(conn), arrivals: Mutex::default(), arrived: tokio::sync::Notify::new() })
+        Ok(Store {
+            conn: Mutex::new(conn),
+            arrivals: Mutex::default(),
+            arrived: tokio::sync::Notify::new(),
+            git: Mutex::new(crate::taskdiff::GitConfig::default()),
+            data_dir: Mutex::new(data_dir),
+        })
+    }
+
+    pub fn set_git_config(&self, config: crate::taskdiff::GitConfig) {
+        *self.git.lock().unwrap() = config;
+    }
+
+    pub fn git_config(&self) -> crate::taskdiff::GitConfig {
+        self.git.lock().unwrap().clone()
+    }
+
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        *self.data_dir.lock().unwrap() = Some(dir);
     }
 
     // ---- tasks ----
@@ -569,6 +849,336 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 状態変更番号は全チケットで一意。画面を開いてから状態が変わった仕事は残す。
+    pub fn acknowledge_changes(&self, change_ids: &[i64], check_ids: &[i64]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM status_digest WHERE last_change=?1")?;
+            for change in change_ids { stmt.execute([change])?; }
+            let mut checks = tx.prepare("DELETE FROM check_digest WHERE last_event=?1")?;
+            for event in check_ids { checks.execute([event])?; }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn board_cards(&self) -> Result<Vec<BoardTask>> {
+        let since = (chrono::Local::now() - chrono::Duration::days(7)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS}, previous_steps, worker_steps, observed_checks, resume_report,
+             (SELECT json_object('matched',COUNT(*) FILTER (WHERE resolution_kind='matched'),
+                     'reported',COUNT(*) FILTER (WHERE resolution_kind='reported'),
+                     'explained',COUNT(*) FILTER (WHERE resolution_kind='explained'),
+                     'kind',resolution_kind,'latest',resolution_preview)
+              FROM task_events WHERE task_id=tasks.id AND resolved_method IS NOT NULL
+              HAVING MAX(id) IS NOT NULL) AS resolution_summary,
+             EXISTS(SELECT 1 FROM reported_failures WHERE task_id=tasks.id) AS has_open_failures,
+             (SELECT json_group_array(text) FROM task_events WHERE task_id=tasks.id AND operation_review>0 AND operation_review=2) AS reviewed_ops,
+             (SELECT json_group_array(e.text) FROM task_events e WHERE e.task_id=tasks.id AND e.operation_review>0 AND e.operation_review=4) AS reconciled_ops,
+             (SELECT json_group_array(json_object('id',f.id,'label',e.text,'at',f.at,'outcome',f.kind))
+              FROM task_events e JOIN task_events f ON f.task_id=e.task_id AND f.tool_start_id=e.id
+              WHERE e.task_id=tasks.id AND e.operation_review>0 AND e.operation_review=3) AS operation_issues,
+             (SELECT COUNT(*) FROM task_events WHERE task_id=tasks.id AND kind='instruction' AND reply_due=1) AS awaiting_replies,
+             (SELECT json_group_object(id,reply_progress_id) FROM task_events WHERE task_id=tasks.id
+              AND kind='instruction' AND reply_due=1 AND reply_progress_id IS NOT NULL) AS pending_progress,
+             (SELECT json_group_array(json_object('index',e.step_index,'id',e.id,'kind',e.kind,'replyEventId',e.reply_event_id))
+              FROM task_events e LEFT JOIN task_events a ON a.id=e.reply_event_id AND a.task_id=e.task_id
+              WHERE e.task_id=tasks.id AND e.step_index IS NOT NULL AND
+                ((e.kind IN ('pending_instruction','steering_instruction','retry_instruction','launching_instruction','instruction')
+                    AND e.reply_due=1) OR (e.kind='instruction' AND a.unread_reply=1))) AS step_messages,
+             (SELECT json_group_array(json_object('id',id,'kind',kind,'revision',instruction_revision)) FROM
+               (SELECT id,kind,instruction_revision FROM task_events WHERE task_id=tasks.id
+                AND kind IN ('pending_instruction','steering_instruction','retry_instruction','launching_instruction') ORDER BY id)) AS instruction_queue,
+             (SELECT json_group_array(id) FROM task_events WHERE task_id=tasks.id AND kind='missed_instruction' AND reply_due=1) AS missed_ids,
+             (SELECT json_group_array(id) FROM task_events WHERE task_id=tasks.id AND kind='uncertain_instruction' AND reply_due=1) AS uncertain_ids,
+             CASE WHEN tasks.status='needs_you' AND tasks.executor='background' AND tasks.approval_wait_id IS NULL
+                AND tasks.source<>?2 AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.task_id=tasks.id AND a.status='pending')
+                THEN (SELECT json_object('answer',substr(e.text,5),'at',e.at,'context',e.answer_context)
+                     FROM task_events e WHERE e.task_id=tasks.id
+                     AND e.answered_question IS NOT NULL AND e.answered_question=trim(tasks.needs)
+                     ORDER BY e.id DESC LIMIT 1) END AS previous_answer,
+             (SELECT json_group_array(json_object('previous',previous,'current',current,'at',at,
+                     'reason',CASE WHEN length(reason)>240 THEN substr(reason,1,240)||'…' ELSE reason END))
+              FROM (SELECT previous,current,at,reason FROM status_changes WHERE task_id=tasks.id ORDER BY id DESC)) AS changes_json,
+             sd.initial_status, sd.change_count, sd.last_change,
+             cd.last_event, cd.failures, cd.recoveries, cd.check_at, cd.check_label, cd.recovered,
+             u.first_reply, u.last_reply, u.reply_count,
+             (SELECT substr(text,1,101) FROM task_events WHERE id=u.last_reply) AS preview,
+             d.worker IS NOT NULL AS queued, d.not_before, d.watch_url, d.watch_until
+             FROM tasks LEFT JOIN task_drive d ON d.task_id = tasks.id
+             LEFT JOIN status_digest sd ON sd.task_id=tasks.id
+             LEFT JOIN check_digest cd ON cd.task_id=tasks.id
+             LEFT JOIN (SELECT task_id, MIN(id) AS first_reply, MAX(id) AS last_reply, COUNT(*) AS reply_count
+                        FROM task_events WHERE unread_reply=1 GROUP BY task_id) u ON u.task_id=tasks.id
+             WHERE status NOT IN ('done','dropped') OR updated_at >= ?1 ORDER BY rank, id"
+        ))?;
+        let mut diagnosis = conn.prepare_cached(
+            "SELECT at FROM task_events WHERE task_id=?1 AND failure_series=?2 AND kind='check_diagnosis'"
+        )?;
+        let rows = stmt.query_map(params![since, crate::gate::SOURCE_GATE], |r| {
+            let task = task_from_row(r)?;
+            let previous = r.get::<_, Option<String>>("previous_answer")?
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let previous_answer = previous.as_ref().and_then(|p| p["answer"].as_str()).map(str::to_owned);
+            let previous_context = previous.map(|p| serde_json::json!({
+                "at":p["at"], "report":p["context"].as_str().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            }));
+            let waiting = matches!(task.status, TaskStatus::Todo | TaskStatus::Blocked | TaskStatus::NeedsYou)
+                && task.executor != Executor::Human
+                && !task.blocker.as_deref().is_some_and(|s| s.ends_with(crate::orchestrator::STOPPED_BLOCKER_SUFFIX));
+            let queued = waiting && r.get::<_, bool>("queued")?;
+            let retry_at = if queued { r.get("not_before")? } else { None };
+            let watch = if waiting && !queued && task.status == TaskStatus::Blocked {
+                let url: Option<String> = r.get("watch_url")?;
+                let until: Option<String> = r.get("watch_until")?;
+                url.zip(until.as_deref().and_then(WatchUntil::parse)).map(|(url, until)| Watch { url, until })
+            } else { None };
+            let previous_steps = r.get::<_, Option<String>>("previous_steps")?
+                .and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+            let worker_steps = r.get::<_, Option<String>>("worker_steps")?
+                .and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+            let slots: Vec<crate::observed::StoredCheck> = r.get::<_, Option<String>>("observed_checks")?
+                .and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+            let mut observed_checks = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let mut check = slot.check;
+                if check.failed && check.failure_count >= 2 && let Some(series) = slot.failure_series {
+                    check.diagnosis_at = diagnosis.query_row(params![task.id, series], |row| row.get(0)).optional()?;
+                }
+                observed_checks.push(check);
+            }
+            let unread_replies = if let Some(last_id) = r.get::<_,Option<i64>>("last_reply")? {
+                Some(UnreadReplies {
+                    first_id: r.get("first_reply")?, last_id, count: r.get("reply_count")?,
+                    preview: r.get("preview")?,
+                })
+            } else { None };
+            let status_changes = serde_json::from_str(&r.get::<_,String>("changes_json")?).unwrap_or_default();
+            let missed_instructions = serde_json::from_str(&r.get::<_, String>("missed_ids")?).unwrap_or_default();
+            let uncertain_instructions = serde_json::from_str(&r.get::<_, String>("uncertain_ids")?).unwrap_or_default();
+            let check_digest = r.get::<_,Option<i64>>("last_event")?.map(|through| -> rusqlite::Result<_> {
+                Ok(CheckDigest { through, failures:r.get("failures")?, recoveries:r.get("recoveries")?,
+                    at:r.get("check_at")?, label:r.get("check_label")?, recovered:r.get("recovered")? })
+            }).transpose()?;
+            let status_digest = if let Some(previous) = r.get::<_,Option<String>>("initial_status")?
+                .as_deref().and_then(TaskStatus::parse) {
+                Some(StatusDigest { previous, count:r.get("change_count")?, through:r.get("last_change")? })
+            } else { None };
+            let instruction_queue = serde_json::from_str(&r.get::<_, String>("instruction_queue")?).unwrap_or_default();
+            let resume_report = r.get::<_, Option<String>>("resume_report")?
+                .and_then(|raw|serde_json::from_str(&raw).ok());
+            let reviewed_operations = serde_json::from_str(&r.get::<_,String>("reviewed_ops")?).unwrap_or_default();
+            let reconciled_operations = serde_json::from_str(&r.get::<_,String>("reconciled_ops")?).unwrap_or_default();
+            let operation_issues = serde_json::from_str(&r.get::<_,String>("operation_issues")?).unwrap_or_default();
+            let open_failures = if r.get::<_,bool>("has_open_failures")? {
+                Self::open_failures_in(&conn, task.id)?
+            } else { Vec::new() };
+            let resolution_summary = r.get::<_,Option<String>>("resolution_summary")?.and_then(|v|serde_json::from_str(&v).ok());
+            let step_messages = serde_json::from_str(&r.get::<_,String>("step_messages")?).unwrap_or_default();
+            let pending_progress = serde_json::from_str(&r.get::<_,String>("pending_progress")?).unwrap_or_default();
+            Ok(BoardTask { pending_progress, step_messages, resolution_summary, open_failures, operation_issues, reconciled_operations, reviewed_operations, resume_report, instruction_queue, status_digest, check_digest, quiet_since: None, active_run: None, active_operations: vec![], missed_instructions, uncertain_instructions, status_changes, read_grants: vec![], previous_answer, previous_context, unread_replies, awaiting_replies: r.get("awaiting_replies")?, observed_checks, previous_steps, worker_steps, task, queued, retry_at, watch, watch_sample: None })
+        })?;
+        let mut cards = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if cards.iter().any(|c| c.watch.is_some()) {
+            let history = read_automaton(&conn)?.watch_history;
+            for card in &mut cards {
+                card.watch_sample = card.watch.as_ref().and_then(|w| history.get(&w.url)).cloned();
+            }
+        }
+        Ok(cards)
+    }
+
+    /// 検証結果には標準出力や引数を保存しない。前回の未解決分は次の実行でも照合する。
+    pub fn stored_checks(&self, id: i64) -> Result<Vec<crate::observed::StoredCheck>> {
+        Self::checks_in(&self.conn.lock().unwrap(), id)
+    }
+
+    fn checks_in(conn: &Connection, id: i64) -> Result<Vec<crate::observed::StoredCheck>> {
+        let json: Option<String> = conn.query_row("SELECT observed_checks FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
+        Ok(json.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+    }
+
+    pub fn record_checks(&self, id: i64, checks: &[crate::observed::StoredCheck]) -> Result<bool> {
+        let Some(latest) = checks.last() else { return Ok(false) };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let previous = Self::checks_in(&tx, id)?;
+        let new_concern = checks.iter().any(|check| check.new_concern(&previous));
+        if tx.execute(
+            "UPDATE tasks SET observed_checks=?2,updated_at=?3,
+             check_reminded=CASE WHEN ?4 THEN 0 ELSE check_reminded END WHERE id=?1 AND executor='background'
+             AND (status='running' OR (status='needs_you' AND approval_wait_id IS NOT NULL))",
+            params![id, serde_json::to_string(checks)?, now_rfc3339(), new_concern])? == 0 {
+            return Ok(false);
+        }
+        let recovered = latest.just_recovered(&previous);
+        let kind = if recovered { "check_recovered" } else { "check_result" };
+        tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,?3,?4)",
+            params![id,now_rfc3339(),kind,latest.check.summary()])?;
+        // 連続失敗に入った時と、同じ条件で抜けた時だけ。再保存や編集通知では再掲しない。
+        let check = &latest.check;
+        let repeated = check.failed && check.failure_count == 2 && !check.carried
+            && latest.failure_series.is_some() && !previous.iter().any(|p|
+                p.failure_series == latest.failure_series && p.check.failure_count >= 2);
+        if repeated || (recovered && check.failure_count >= 2) {
+            tx.execute("INSERT INTO check_digest(task_id,last_event,failures,recoveries,check_at,check_label,recovered)
+                VALUES(?1,?2,?3,?4,?5,?6,?4)
+                ON CONFLICT(task_id) DO UPDATE SET last_event=excluded.last_event,
+                failures=failures+excluded.failures,recoveries=recoveries+excluded.recoveries,
+                check_at=excluded.check_at,check_label=excluded.check_label,recovered=excluded.recovered",
+                params![id,tx.last_insert_rowid(),repeated,recovered,check.at,check.label])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn needs_check_review(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Self::needs_check_review_in(&conn, id)
+    }
+
+    fn needs_check_review_in(conn: &Connection, id: i64) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t, json_each(t.observed_checks) c
+             WHERE t.id=?1 AND t.executor='background' AND (json_extract(c.value,'$.failed')=1 OR json_extract(c.value,'$.outdated')=1))",
+            [id], |r| r.get(0))?)
+    }
+
+    /// 同条件で繰り返した失敗は正常終了まで一度だけ進捗の応答で知らせる。
+    pub fn take_repeated_failures(&self, id: i64) -> Result<Vec<crate::observed::Check>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let json: Option<String> = tx.query_row(
+            "SELECT observed_checks FROM tasks WHERE id=?1 AND status='running' AND executor='background'
+             AND observed_checks IS NOT NULL", [id], |r| r.get(0)).optional()?;
+        let Some(json) = json else { return Ok(vec![]) };
+        let slots: Vec<crate::observed::StoredCheck> = serde_json::from_str(&json)?;
+        let mut failures = Vec::new();
+        for slot in slots {
+            if slot.check.failed && slot.check.failure_count >= 2 && !slot.check.carried
+                && let Some(series) = slot.failure_series
+                && tx.execute("INSERT OR IGNORE INTO task_events(task_id,at,kind,text,failure_series)
+                    VALUES(?1,?2,'check_diagnosis',?3,?4)",
+                    params![id,now_rfc3339(),slot.check.summary(),series])? == 1 {
+                failures.push(slot.check);
+            }
+        }
+        if !failures.is_empty() {
+            tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1",params![id,now_rfc3339()])?;
+        }
+        tx.commit()?;
+        Ok(failures)
+    }
+
+    /// 新しい要確認項目が生じるたびに、一度だけまとめて促す。失敗が意図した再現テスト等の場合は説明して先へ進める。
+    pub fn check_reminder(&self, id: i64) -> Result<Option<(String, Vec<crate::observed::Check>)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let json: Option<String> = tx.query_row(
+            "SELECT observed_checks FROM tasks WHERE id=?1 AND status='running' AND check_reminded=0
+             AND observed_checks IS NOT NULL AND executor='background'", [id], |r| r.get(0)).optional()?;
+        let Some(json) = json else { return Ok(None) };
+        let checks: Vec<crate::observed::Check> = serde_json::from_str(&json)?;
+        // 前回からの未解決項目は起動時に手渡した。新たな要確認項目がなければ同じ確認を求めない。
+        if !checks.iter().any(|c| (c.failed || c.outdated) && !c.carried) { return Ok(None); }
+        let review: Vec<_> = checks.into_iter().filter(|c| c.failed || c.outdated).collect();
+        let failures: Vec<_> = review.iter().map(|c| c.summary()).collect();
+        let text = format!("完了前に実行役へ再確認を依頼 · {}", failures.join("、"));
+        let at = now_rfc3339();
+        tx.execute("UPDATE tasks SET check_reminded=1,updated_at=?2 WHERE id=?1", params![id,at])?;
+        tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'progress',?3)", params![id,at,text])?;
+        tx.commit()?;
+        let next = format!("{text}。変更の影響や失敗の原因を調べ、必要な修正と安全な再検証を行ってください。変更の影響がない場合、意図した失敗や別手段で確認できた場合は各項目の根拠を evidence に書いて再報告し、解決できない場合は blocked で報告してください。");
+        Ok(Some((next,review)))
+    }
+
+    pub fn resume_report(&self, id: i64) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn.query_row(
+            "SELECT resume_report FROM tasks WHERE id=?1 AND executor='background' AND status='running'",
+            [id], |r|r.get(0)).optional()?.flatten();
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub fn worker_plan(&self, id: i64) -> Result<(Vec<WorkerStep>, bool)> {
+        let conn = self.conn.lock().unwrap();
+        let (json, previous): (Option<String>, bool) = conn.query_row(
+            "SELECT COALESCE(worker_steps,previous_steps), previous_steps IS NOT NULL
+             FROM tasks WHERE id=?1 AND executor='background'", [id],
+            |r| Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or_default();
+        Ok((json.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default(), previous))
+    }
+
+    pub fn open_steps(&self, id: i64) -> Result<Vec<WorkerStep>> {
+        let (mut steps, _) = self.worker_plan(id)?;
+        steps.retain(|s| matches!(s.status, StepStatus::Pending | StepStatus::InProgress));
+        Ok(steps)
+    }
+
+    pub fn remind_steps(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("UPDATE tasks SET steps_reminded=1 WHERE id=?1 AND status='running'
+            AND executor='background' AND steps_reminded=0 AND EXISTS(
+                SELECT 1 FROM json_each(COALESCE(worker_steps,previous_steps))
+                WHERE json_extract(value,'$.status') IN ('pending','inProgress'))", [id])? == 1)
+    }
+
+    pub fn set_running_activity(&self, id: i64, activity: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE tasks SET activity=?2, updated_at=?3 WHERE id=?1 AND status='running'
+             AND executor='background' AND activity<>?2", params![id, activity, now_rfc3339()])? > 0)
+    }
+
+    /// 計画更新は全件置換。終了後の遅延通知や同じ計画の再送ではチケットを更新しない。
+    pub fn set_worker_steps(&self, id: i64, steps: &[WorkerStep]) -> Result<bool> {
+        let json = if steps.is_empty() { None } else { Some(serde_json::to_string(steps)?) };
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE tasks SET worker_steps=?2, previous_steps=NULL, steps_reminded=0, updated_at=?3
+             WHERE id=?1 AND worker_steps IS NOT ?2
+             AND executor='background' AND (status='running' OR (status='needs_you' AND approval_wait_id IS NOT NULL))",
+            params![id, json, now_rfc3339()])? == 1)
+    }
+
+    /// 呼び出し元の確認後に停止された場合も、実行役からの書き込みは確定させない。
+    fn ensure_not_stopped(conn: &Connection, id: i64) -> Result<()> {
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='blocked'
+             AND substr(blocker,-length(?2))=?2)",
+            params![id, crate::orchestrator::STOPPED_BLOCKER_SUFFIX], |row| row.get::<_, bool>(0))? {
+            return Err(anyhow!("#{id} は手動停止中です"));
+        }
+        Ok(())
+    }
+
+    /// 画面にあった検品そのものかを完了の書き込みと同じ取引で確認する。
+    /// 同じ head への再提出や承認の挿入だけでは、チケットの updated_at は変わらない。
+    fn review_matches(conn: &Connection, id: i64, expected: &ExpectedReview) -> Result<bool> {
+        let gate = conn.query_row(
+            &format!("SELECT {PR_GATE_COLUMNS} FROM pr_gates WHERE task_id=?1"), [id], pr_gate_from_row,
+        ).optional()?;
+        let Some(gate) = gate else { return Ok(false) };
+        if expected.head.is_empty() || gate.checked_sha.as_deref() != Some(expected.head.as_str()) {
+            return Ok(false);
+        }
+        let current: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND source=?2 AND source_url=?3
+             AND status=?4 AND updated_at=?5 AND approval_wait_id IS NULL
+             AND (status='needs_you' OR (status='blocked' AND ?6 IS NOT NULL AND instr(blocker,?7)=1))
+             AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'))",
+            params![id, crate::gate::SOURCE_GATE, gate.pr_url, expected.status.as_str(), expected.updated_at,
+                gate.fix_task_id, crate::gate::FIX_WAIT_PREFIX], |r| r.get(0))?;
+        if !current { return Ok(false); }
+        let latest = Self::latest_pr_check_in(conn, id)?;
+        if !latest.is_some_and(|c| c.id == expected.check_id && c.pr_url == gate.pr_url && crate::gate::is_current(&gate, &c)) {
+            return Ok(false);
+        }
+        Ok(crate::gate::matches_observed_head(&gate, &read_automaton(conn)?))
+    }
+
     /// 存在しない id はエラー。updated_at を更新する
     pub fn update_task(&self, id: i64, patch: TaskPatch) -> Result<Task> {
         // 着手できるかを決める項目に触る時だけ、前の中身と比べる
@@ -583,6 +1193,27 @@ impl Store {
         let text = |s: String| V::Text(s);
         let opt_text = |o: Option<String>| o.map(V::Text).unwrap_or(V::Null);
 
+        if patch.status.is_some() || patch.needs.is_some() || patch.executor.is_some() {
+            push("approval_wait_id", V::Null);
+        }
+        if let Some(active) = patch.pstack_active {
+            push("pstack_active", V::Integer(i64::from(active)));
+        }
+        if patch.worker_report || patch.reset_worker_steps {
+            push("pending_answer_id", V::Null);
+        }
+        if patch.reset_worker_steps {
+            push("worker_steps", V::Null);
+            push("steps_reminded", V::Integer(0));
+            push("check_reminded", V::Integer(0));
+        }
+        // 操作ログ・課金の更新では報告を保持し、状態や質問を差し替えたら前の回答候補を外す。
+        if let Some(brief) = &patch.brief {
+            push("report_brief", text(serde_json::to_string(brief)?));
+        } else if patch.status.is_some() || patch.phase.is_some() || patch.plan.is_some() || patch.executor.is_some()
+            || patch.needs.is_some() || patch.blocker.is_some() || patch.result.is_some() {
+            push("report_brief", V::Null);
+        }
         if let Some(v) = patch.title {
             let v = v.trim().to_string();
             if v.is_empty() {
@@ -638,19 +1269,312 @@ impl Store {
         push("updated_at", text(now_rfc3339()));
         values.push(V::Integer(id));
         let sql = format!("UPDATE tasks SET {} WHERE id = ?{}", sets.join(", "), values.len());
-        let changed = {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?
+        let (changed, ending_wait) = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            if patch.worker_report {
+                Self::ensure_not_stopped(&tx, id)?;
+            }
+            if let Some(expected) = &patch.expected_review && !Self::review_matches(&tx, id, expected)? {
+                return Err(anyhow!("PR または検品の状態が変わりました。最新の状況を確認してください"));
+            }
+            let ending_wait = patch.status.is_some() && before.as_ref().is_some_and(|b| b.status == TaskStatus::NeedsYou)
+                && Self::waiting_in(&tx, id)?;
+            if let Some(version) = &patch.handoff_from {
+                let current: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?2
+                     AND NOT EXISTS(SELECT 1 FROM task_drive WHERE task_id=?1 AND worker IS NOT NULL)
+                     AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'))",
+                    params![id, version], |row| row.get(0))?;
+                if !current {
+                    return Err(anyhow!("チケットが更新されたか、実行予約・承認待ちがあります。人に回さず最新の状況を確認してください"));
+                }
+            }
+            if patch.worker_report && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind IN ('pending_instruction','steering_instruction','launching_instruction'))",
+                [id], |r| r.get::<_, bool>(0))? {
+                return Err(anyhow!("追加指示を受信中です。指示を確認してから再報告してください"));
+            }
+            // 照合後に終了通知が来た操作は除外し、新しい開始があれば完了を止める。
+            if patch.worker_report && patch.status == Some(TaskStatus::Done) {
+                let evidence = patch.brief.as_ref().and_then(|b| b.evidence.as_deref()).is_some_and(|s| !s.trim().is_empty());
+                // 遅れて失敗が判明したら、失敗前の報告の再送では解消できないよう終了イベント番号に切り替える。
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM task_events e
+                    LEFT JOIN task_events f ON f.task_id=e.task_id AND f.tool_start_id=e.id
+                    WHERE e.task_id=?1 AND e.operation_review>0 AND e.operation_review IN (1,3,5)
+                    AND (NOT ?2 OR COALESCE(f.id,e.id) NOT IN (SELECT value FROM json_each(?3))))",
+                    params![id,evidence,serde_json::to_string(&patch.reviewed_operation_ids)?], |r|r.get::<_,bool>(0))? {
+                    return Err(anyhow!("結果の再確認が必要な操作があります。get_task の openOperations を確認して再報告してください"));
+                }
+                // 3 は照合中または完了後の失敗・取消、4 はその結果を照合し直して完了。
+                tx.execute("UPDATE task_events SET operation_review=CASE operation_review WHEN 3 THEN 4 ELSE 2 END
+                    WHERE task_id=?1 AND operation_review>0 AND operation_review IN (1,3,5)",[id])?;
+            } else if patch.status.is_some_and(|s| s.is_closed()) || patch.executor.is_some_and(|e| e != Executor::Background) {
+                tx.execute("UPDATE task_events SET operation_review=0 WHERE task_id=?1 AND operation_review>0",[id])?;
+            }
+            if patch.reset_worker_steps {
+                tx.execute("UPDATE task_events SET operation_review=0 WHERE task_id=?1 AND operation_review>0 AND operation_review IN (2,4)",[id])?;
+            }
+            // MCP の事前確認後に新しい失敗・編集が届いたら、旧状況の説明だけで完了させない。
+            if patch.worker_report && patch.status == Some(TaskStatus::Done)
+                && Self::needs_check_review_in(&tx, id)?
+                && (patch.brief.as_ref().and_then(|b| b.evidence.as_ref()).is_none() || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks t, json_each(t.observed_checks) c
+                     WHERE t.id=?1 AND t.check_reminded=0 AND t.status='running'
+                       AND COALESCE(json_extract(c.value,'$.carried'),0)=0
+                       AND (json_extract(c.value,'$.failed')=1 OR json_extract(c.value,'$.outdated')=1))",
+                    [id], |r| r.get::<_,bool>(0))?) {
+                return Err(anyhow!("検証記録が更新されました。再検証するか、確認の根拠を evidence に書いてください"));
+            }
+            if patch.worker_report && patch.status == Some(TaskStatus::Done) && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks t, json_each(COALESCE(t.worker_steps,t.previous_steps)) s
+                 WHERE t.id=?1 AND t.executor='background' AND (t.steps_reminded=0 OR ?2)
+                 AND json_extract(s.value,'$.status') IN ('pending','inProgress'))",
+                params![id, patch.brief.as_ref().and_then(|b| b.evidence.as_ref()).is_none()], |r| r.get::<_,bool>(0))? {
+                return Err(anyhow!("計画に未完了の項目があります。get_task で計画を確認して再報告してください"));
+            }
+            if patch.worker_report && let Some(b) = &patch.brief && !b.verification.is_empty() {
+                // 報告の解析後に再実行の通知が届いた場合、古い記録を新しい結果として確定しない。
+                let checks = Self::checks_in(&tx, id)?;
+                let mut items = b.verification.clone();
+                crate::observed::link_checks(&mut items, &checks)?;
+                if items != b.verification {
+                    return Err(anyhow!("検証記録が更新されました。get_task で確認して再報告してください"));
+                }
+            }
+            if patch.worker_report {
+                // 直前の差し戻しと同じ回答を明示した続行報告だけを集計する。
+                // 記録後の検査で報告が通らなければ、照合履歴もロールバックする。
+                if let Some(answer) = patch.continued_answer_id
+                    && matches!(patch.status, Some(TaskStatus::Running | TaskStatus::Done))
+                    && let Some(reason) = patch.brief.as_ref().and_then(|b| b.evidence.as_deref()).filter(|s| !s.trim().is_empty()) {
+                    tx.execute(
+                        "INSERT INTO task_events(task_id,at,kind,text,reviewed_answer_id)
+                         SELECT t.id,?3,'answer_continued',e.answered_question||' — '||?4,e.id
+                         FROM tasks t JOIN task_events e ON e.task_id=t.id AND e.id=t.pending_answer_id
+                         WHERE t.id=?1 AND e.id=?2 AND t.status='running' AND t.executor='background'
+                         AND t.approval_wait_id IS NULL AND e.answered_question IS NOT NULL
+                         AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=t.id AND status='pending')
+                         AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.id AND id>e.id AND answered_question=e.answered_question)",
+                        params![id, answer, now_rfc3339(), reason])?;
+                }
+                // 途中経過を質問に紐づける。最終回答の未読・返信済み判定・取得手順の確定には使わない。
+                if let Some(progress) = &patch.reply_progress {
+                    let ids = patch.reply_to_ids.as_deref().unwrap_or_default();
+                    if ids.is_empty() || patch.status != Some(TaskStatus::Running)
+                        || patch.brief.as_ref().is_some_and(|b| b.reply.is_some()) {
+                        return Err(anyhow!("途中経過は未回答の指示に running で報告してください"));
+                    }
+                    tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'reply_progress',?3)",
+                        params![id,now_rfc3339(),progress])?;
+                    let linked = tx.execute("UPDATE task_events SET reply_progress_id=?2
+                        WHERE task_id=?1 AND kind='instruction' AND reply_due=1
+                        AND id IN (SELECT value FROM json_each(?3))",params![id,tx.last_insert_rowid(),serde_json::to_string(ids)?])?;
+                    if linked != ids.len() {
+                        return Err(anyhow!("返答先が更新されました。get_task で未回答の指示を確認してください"));
+                    }
+                }
+                // 報告が受理されて初めて返答を記録する。同じ処理中に届く後続の指示とは結び付けない。
+                if let Some(reply) = patch.brief.as_ref().and_then(|b| b.reply.as_deref()).filter(|v| !v.trim().is_empty()) {
+                    let ids = match &patch.reply_to_ids {
+                        Some(ids) => ids.clone(),
+                        None => {
+                            let ids = Self::reply_ids_in(&tx,id)?;
+                            if ids.len() > 1 { return Err(anyhow!("返答先を reply_to_ids で指定してください")); }
+                            ids
+                        }
+                    };
+                    tx.execute("INSERT INTO task_events(task_id,at,kind,text,unread_reply) VALUES(?1,?2,'worker_reply',?3,1)",
+                        params![id, now_rfc3339(), reply])?;
+                    // 返信時点の実行だけに限定する。前の実行や返信後の取得で過去の表示を変えない。
+                    let linked = tx.execute("UPDATE task_events SET reply_due=0, reply_event_id=?2,
+                        guide_event_id=CASE WHEN requested_guide IS NOT NULL
+                          AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND pstack_active=1 AND executor='background')
+                          THEN (SELECT MAX(g.id) FROM task_events g
+                            WHERE g.task_id=?1 AND g.kind='pstack_guide' AND g.text=task_events.requested_guide
+                              AND g.id<?2 AND g.id>(SELECT MAX(id) FROM task_events WHERE task_id=?1
+                                AND kind IN ('pstack_start','pstack_mcp_start'))) END
+                        WHERE task_id=?1 AND kind='instruction' AND reply_due=1
+                          AND id IN (SELECT value FROM json_each(?3))", params![id, tx.last_insert_rowid(),serde_json::to_string(&ids)?])?;
+                    if linked != ids.len() {
+                        return Err(anyhow!("返答先が更新されました。get_task で未回答の指示を確認してください"));
+                    }
+                }
+                if patch.status == Some(TaskStatus::Done) && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='instruction' AND reply_due=1)",
+                    [id], |r| r.get::<_, bool>(0))? {
+                    return Err(anyhow!("追加指示への返答がありません。reply に回答や対応結果を書いて再報告してください"));
+                }
+            }
+            if patch.reset_worker_steps {
+                tx.execute(
+                    "UPDATE tasks SET resume_report=CASE WHEN status NOT IN ('done','dropped')
+                      AND executor='background' AND source<>?2 THEN last_worker_report END,
+                     previous_steps=CASE WHEN status NOT IN ('done','dropped')
+                     AND EXISTS(SELECT 1 FROM json_each(COALESCE(worker_steps,previous_steps))
+                     WHERE json_extract(value,'$.status') IN ('pending','inProgress'))
+                     THEN COALESCE(worker_steps,previous_steps) END WHERE id=?1", params![id,crate::gate::SOURCE_GATE])?;
+                tx.execute(
+                    "UPDATE tasks SET observed_checks=(
+                       SELECT json_group_array(json_set(value,'$.carried',json('true')))
+                       FROM json_each(tasks.observed_checks) WHERE json_extract(value,'$.failed')=1 OR json_extract(value,'$.outdated')=1
+                     ) WHERE id=?1 AND observed_checks IS NOT NULL", [id])?;
+            }
+            let changed = tx.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+            if changed == 1 && patch.worker_report {
+                // 完了報告の事前確認後にも再照合する。同じ方法で再度失敗したら古い照合IDは無効。
+                for failure in Self::open_failures_in(&tx, id)? {
+                    if let Some((kind, reason)) = failure.resolution(patch.brief.as_ref(), &patch.reviewed_failure_ids) {
+                        use crate::orchestrator::clip;
+                        let preview = format!("{} · {} → {}",clip(&failure.method,32),clip(&failure.observation,36),clip(reason,64));
+                        tx.execute("INSERT INTO task_events(task_id,at,kind,text,resolution_kind,resolved_method,resolution_preview,resolved_fingerprint)
+                                    SELECT ?1,?2,'failure_resolved',?3,json_extract(?4,'$'),method,?6,fingerprint
+                                    FROM reported_failures WHERE task_id=?1 AND id=?5",
+                            params![id,now_rfc3339(),format!("{} · {} → {}",failure.method,failure.observation,reason),
+                                serde_json::to_string(&kind)?,failure.id,preview])?;
+                        tx.execute("DELETE FROM reported_failures WHERE task_id=?1 AND id=?2", params![id,failure.id])?;
+                    } else if patch.status == Some(TaskStatus::Done) {
+                        return Err(anyhow!("未解決の検証があります。get_task の openFailures を確認してください"));
+                    }
+                }
+                if let Some(b) = &patch.brief {
+                    for v in b.verification.iter().filter(|v| v.outcome == VerificationOutcome::Failed) {
+                        if patch.status == Some(TaskStatus::Done) {
+                            return Err(anyhow!("検証失敗を含む完了報告です。結果を確認してください"));
+                        }
+                        Self::record_failure(&tx, id, v, &b.reported_at)?;
+                    }
+                }
+            }
+            if changed == 1 && patch.worker_report && let Some((text,record)) = &patch.brief_history {
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text,verification_record) VALUES(?1,?2,'brief',?3,?4)",
+                    params![id,now_rfc3339(),text,record.as_ref().map(serde_json::Value::to_string)])?;
+            }
+            // 実行役の報告だけを引き継ぐ。検証結果、返信、回答候補は今回のものと混ぜない。
+            if patch.status.is_some_and(|s| s.is_closed()) || patch.executor.is_some_and(|e| e != Executor::Background) {
+                tx.execute("UPDATE tasks SET last_worker_report=NULL,resume_report=NULL WHERE id=?1",[id])?;
+            } else if patch.worker_report && patch.status.is_some() {
+                tx.execute(
+                    "UPDATE tasks SET last_worker_report=json_object(
+                       'at',updated_at,'status',status,'line',status_line,
+                       'evidence',json_extract(report_brief,'$.evidence'),
+                       'nextStep',json_extract(report_brief,'$.nextStep'),
+                       'playbooks',json((SELECT json_group_array(text) FROM task_events
+                          WHERE task_id=tasks.id AND tasks.pstack_active=1 AND kind='pstack_guide' AND text LIKE 'playbook-%'
+                          AND id>(SELECT MAX(id) FROM task_events WHERE task_id=tasks.id
+                                  AND kind IN ('pstack_start','pstack_mcp_start')))))
+                     WHERE id=?1 AND executor='background' AND source<>?2",
+                    params![id,crate::gate::SOURCE_GATE])?;
+            }
+            if patch.pstack_active == Some(true) {
+                let kind = if patch.pstack_via_mcp { "pstack_mcp_start" } else { "pstack_start" };
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,?3,'pstack 指定で着手')",
+                    params![id, now_rfc3339(), kind])?;
+            }
+            if patch.handoff_from.is_some() {
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) SELECT id,?2,'handoff','推進役が人に回す: ' || needs FROM tasks WHERE id=?1",
+                    params![id, now_rfc3339()])?;
+            }
+            if patch.interrupted || patch.status.is_some_and(|s| s != TaskStatus::Running) {
+                tx.execute("UPDATE task_events SET kind='uncertain_instruction' WHERE task_id=?1 AND kind IN ('steering_instruction','launching_instruction')", [id])?;
+            }
+            if let Some(at) = &patch.retry_at {
+                tx.execute("INSERT INTO task_drive(task_id, not_before) VALUES (?1, ?2)
+                    ON CONFLICT(task_id) DO UPDATE SET not_before = excluded.not_before", params![id, at])?;
+            }
+            if patch.retry_at.is_some() || patch.interrupted {
+                tx.execute("UPDATE task_events SET kind='retry_instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])?;
+            } else if patch.status.is_some_and(|s| s != TaskStatus::Running)
+                || patch.executor.is_some_and(|e| e != Executor::Background) {
+                tx.execute("UPDATE task_events SET kind='missed_instruction' WHERE task_id=?1 AND kind IN ('pending_instruction','retry_instruction')", [id])?;
+            }
+            tx.commit()?;
+            (changed, ending_wait)
         };
         if changed == 0 {
             return Err(anyhow!("タスク #{id} が見つかりません"));
         }
         let task = self.get_task(id)?.ok_or_else(|| anyhow!("タスク #{id} が見つかりません"))?;
-        let changed = before.is_some_and(|b| (b.status, b.executor, &b.plan) != (task.status, task.executor, &task.plan));
+        let changed = before.as_ref().is_some_and(|b| (b.status, b.executor, &b.plan) != (task.status, task.executor, &task.plan));
         if changed && task.status == TaskStatus::Todo {
             self.note_arrivals([id]);
         }
+        if let Some(b) = &before
+            && (b.status != task.status || ending_wait)
+        {
+            // 着手時と終了時の作業ツリーを記録する（DB の錠は外してから git を動かす）
+            crate::taskdiff::on_status_change(self, if ending_wait { TaskStatus::Running } else { b.status }, &task);
+        }
         Ok(task)
+    }
+
+    pub fn get_task_diff_row(&self, task_id: i64) -> Result<Option<TaskDiffRow>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT task_id, repo_root, base_tree, head_tree, state, message, diff_json, captured_at, updated_at \
+                 FROM task_diffs WHERE task_id = ?1",
+                [task_id],
+                |r| {
+                    let state: String = r.get(4)?;
+                    Ok(TaskDiffRow {
+                        task_id: r.get(0)?,
+                        repo_root: r.get(1)?,
+                        base_tree: r.get(2)?,
+                        head_tree: r.get(3)?,
+                        state: DiffState::parse(&state).unwrap_or(DiffState::Unavailable),
+                        message: r.get(5)?,
+                        diff_json: r.get(6)?,
+                        captured_at: r.get(7)?,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// 着手から撮影までの区間が同じ作業ツリーで重なるか。実行中・承認待ちの
+    /// updated_at は直近の撮影時刻であり、そこで記録が終わったわけではない。
+    pub(crate) fn has_worktree_overlap(&self, diff: &TaskDiff) -> Result<bool> {
+        let (Some(root), Some(start), Some(end)) = (&diff.repo_root, &diff.captured_at, &diff.updated_at) else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_diffs d JOIN tasks t ON t.id=d.task_id
+                WHERE d.task_id<>?1 AND d.base_tree IS NOT NULL
+                  AND (d.repo_root=?2 OR (?5 AND d.repo_root=?2 COLLATE NOCASE))
+                  AND julianday(d.captured_at)<julianday(?4)
+                  AND (t.status='running' OR (t.status='needs_you' AND t.approval_wait_id IS NOT NULL)
+                       OR julianday(d.updated_at)>julianday(?3))
+            )",
+            params![diff.task_id, root, start, end, cfg!(windows)],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn save_task_diff_row(&self, row: &TaskDiffRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO task_diffs (task_id, repo_root, base_tree, head_tree, state, message, diff_json, captured_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(task_id) DO UPDATE SET repo_root = excluded.repo_root, base_tree = excluded.base_tree, \
+             head_tree = excluded.head_tree, state = excluded.state, message = excluded.message, \
+             diff_json = excluded.diff_json, captured_at = excluded.captured_at, updated_at = excluded.updated_at",
+            params![
+                row.task_id,
+                row.repo_root,
+                row.base_tree,
+                row.head_tree,
+                row.state.as_str(),
+                row.message,
+                row.diff_json,
+                row.captured_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
     }
 
     /// 並べ替え。id を before_id の直前に置く。before_id が None なら一番下。
@@ -725,7 +1649,10 @@ impl Store {
 
     /// 確認のチケットの最新の結果
     pub fn latest_pr_check(&self, task_id: i64) -> Result<Option<PrCheck>> {
-        let conn = self.conn.lock().unwrap();
+        Self::latest_pr_check_in(&self.conn.lock().unwrap(), task_id)
+    }
+
+    fn latest_pr_check_in(conn: &Connection, task_id: i64) -> Result<Option<PrCheck>> {
         Ok(conn
             .query_row(
                 &format!("SELECT {PR_CHECK_COLUMNS} FROM pr_checks WHERE task_id = ?1 ORDER BY id DESC LIMIT 1"),
@@ -820,6 +1747,530 @@ impl Store {
 
     // ---- task events ----
 
+    // 指示は現在の実行だけが受け取る。報告と停止が競合しても次の実行に持ち越さない。
+    #[cfg(test)]
+    pub fn queue_instruction(&self, id: i64, message: &str) -> Result<()> {
+        self.queue_step_instruction(id, message, None, None)
+    }
+
+    #[cfg(test)]
+    pub fn queue_step_instruction(&self, id: i64, message: &str, target: Option<&str>, guide: Option<&str>) -> Result<()> {
+        let task = self.get_task(id)?.ok_or_else(|| anyhow!("チケットがありません"))?;
+        self.queue_for_worker(&task, message, target, guide)
+    }
+
+    pub fn queue_for_worker(&self, task: &Task, message: &str, target: Option<&str>, guide: Option<&str>) -> Result<()> {
+        let id = task.id;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let at = now_rfc3339();
+        if tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1 AND status='running' AND executor='background'
+            AND (?3 IS NULL OR pstack_active=1) AND session_id IS ?4
+            AND NOT EXISTS (SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')",
+            params![id, at, guide, task.session_id])? == 0 {
+            return Err(anyhow!("実行状態が変わりました。もう一度確認してください"));
+        }
+        let step_index = if let Some(target) = target {
+            #[derive(serde::Deserialize)]
+            struct Target { index: usize, #[serde(flatten)] step: WorkerStep }
+            let target: Target = serde_json::from_str(target)?;
+            let json: Option<String> = tx.query_row("SELECT worker_steps FROM tasks WHERE id=?1", [id], |row| row.get(0))?;
+            let steps: Vec<WorkerStep> = json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            if steps.get(target.index) != Some(&target.step) {
+                return Err(anyhow!("指示先の作業が変わりました。最新の計画を確認してください"));
+            }
+            Some(i64::try_from(target.index)?)
+        } else { None };
+        tx.execute("INSERT INTO task_events(task_id,at,kind,text,reply_due,requested_guide,step_index)
+            VALUES(?1,?2,'pending_instruction',?3,1,?4,?5)", params![id,at,message,guide,step_index])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// ID と並び順を維持し、確保前の利用者の指示だけを置き換える。
+    pub fn edit_instruction(&self, task_id: i64, event_id: i64, revision: i64, kind: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > 4000 {
+            return Err(anyhow!("指示は1〜4000文字で入力してください"));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let body = text.split_once("」について\n").filter(|(head,_)| head.starts_with('「')).map_or(text,|(_,body)|body);
+        let changed = tx.execute(
+            "UPDATE task_events SET text=?5, instruction_revision=instruction_revision+1,
+               step_index=CASE WHEN step_index IS NOT NULL AND instr(?5,'「'||(
+                 SELECT json_extract(worker_steps,'$['||step_index||'].text') FROM tasks WHERE id=?1
+               )||'」について'||char(10))=1 THEN step_index END,
+               requested_guide=CASE WHEN instr(?6,'pstack の '||requested_guide||' を参照して、')=1 THEN requested_guide END
+             WHERE task_id=?1 AND id=?2 AND instruction_revision=?3 AND kind=?4
+               AND kind IN ('pending_instruction','retry_instruction') AND reply_due=1 AND source_approval IS NULL",
+            params![task_id,event_id,revision,kind,text,body])?;
+        if changed != 1 {
+            return Err(anyhow!("指示の内容か送信状況が変わりました。編集は反映されていません"));
+        }
+        tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1",params![task_id,now_rfc3339()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn withdraw_instruction(&self, task_id: i64, event_id: i64) -> Result<()> {
+        self.withdraw_instruction_version(task_id,event_id,0)
+    }
+
+    /// 通常送信・再開処理のどちらにも確保されていない指示だけを取り消す。
+    pub fn withdraw_instruction_version(&self, task_id: i64, event_id: i64, revision: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE task_events SET kind='withdrawn_instruction',reply_due=0 WHERE task_id=?1 AND id=?2 AND instruction_revision=?3 AND kind IN ('pending_instruction','retry_instruction')",
+            params![task_id, event_id, revision],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("内容または送信状況が変わったため取り消せません。最新の指示を確認してください"));
+        }
+        tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![task_id, now_rfc3339()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// プロセス終了後の指示を次の起動に回す。起動に失敗したら未送信のまま残す。
+    pub fn defer_instructions(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("UPDATE task_events SET kind='retry_instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])? > 0)
+    }
+
+    /// 実行役の登録後、プロンプトに載せる前に確保。新たに保留された指示は今回の起動に含めない。
+    pub fn claim_retry_instructions(&self, id: i64) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='launching_instruction')",
+            [id], |r| r.get::<_,bool>(0))? {
+            return Err(anyhow!("前回の指示を再開処理中です"));
+        }
+        let messages = Self::retry_texts(&tx,id)?;
+        if !messages.is_empty() {
+            tx.execute("UPDATE task_events SET kind='launching_instruction' WHERE task_id=?1 AND kind='retry_instruction'",[id])?;
+            tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1",params![id,now_rfc3339()])?;
+        }
+        tx.commit()?;
+        Ok(messages)
+    }
+
+    /// 起動前の失敗のみ再送可能。送達の可能性が残る場合は自動で再送しない。
+    pub fn release_retry_instructions(&self, id: Option<i64>, not_started: bool) -> Result<()> {
+        let kind = if not_started { "retry_instruction" } else { "uncertain_instruction" };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE tasks SET updated_at=?2 WHERE (?1 IS NULL OR id=?1)
+            AND EXISTS(SELECT 1 FROM task_events WHERE task_id=tasks.id AND kind='launching_instruction')",
+            params![id,now_rfc3339()])?;
+        tx.execute("UPDATE task_events SET kind=?2 WHERE (?1 IS NULL OR task_id=?1) AND kind='launching_instruction'",
+            params![id,kind])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn retry_instructions(&self, id: i64) -> Result<Vec<String>> {
+        Self::retry_texts(&self.conn.lock().unwrap(),id)
+    }
+
+    fn retry_texts(conn: &Connection, id: i64) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT text FROM task_events WHERE task_id=?1 AND kind='retry_instruction' ORDER BY id")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn launched(&self, id: i64) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE task_events SET kind='instruction' WHERE task_id=?1 AND kind='launching_instruction'", [id])?;
+        tx.execute("UPDATE task_drive SET worker=NULL, next_instructions=NULL, not_before=NULL, watch_url=NULL, watch_until=NULL WHERE task_id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// report と同じロックで先頭の1件だけ確保する。却下理由も追加指示と同じ順に渡す。
+    pub fn claim_steer(&self, id: i64, session: &str) -> Result<Option<(i64, String)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let item = tx.query_row(
+            "SELECT e.id,e.text FROM task_events e JOIN tasks t ON t.id=e.task_id
+             WHERE t.id=?1 AND t.status='running' AND t.executor='background'
+             AND e.kind IN ('pending_instruction','steering_instruction') ORDER BY e.id LIMIT 1",
+            [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?))).optional()?;
+        let Some((event, text)) = item else { return Ok(None) };
+        if tx.execute("UPDATE task_events SET kind='steering_instruction', steer_session=?2
+            WHERE id=?1 AND kind='pending_instruction'", params![event, session])? == 0 {
+            return Ok(None);
+        }
+        tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
+        tx.commit()?;
+        Ok(Some((event, text)))
+    }
+
+    /// ACP の終了応答より先に、同じ会話の報告で返信まで確定したか。
+    pub fn steer_answered(&self, id: i64, event: i64, session: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_events e JOIN tasks t ON t.id=e.task_id
+              WHERE t.id=?1 AND e.id=?2 AND e.steer_session=?3 AND t.session_id=?3
+              AND e.kind='instruction' AND e.reply_event_id IS NOT NULL)",
+            params![id,event,session], |r| r.get(0))?)
+    }
+
+    /// 遅れて届いた受信確認を元の会話の指示にだけ結び付ける。再送や返答の代用はしない。
+    pub fn confirm_steer_receipt(&self, id: i64, event: i64, session: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE task_events SET kind='instruction'
+             WHERE task_id=?1 AND id=?2 AND steer_session=?3
+               AND (kind='steering_instruction' OR (kind='uncertain_instruction' AND reply_due=1))
+               AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND session_id=?3
+                          AND status='running' AND executor='background')",
+            params![id,event,session],
+        )? == 1;
+        if changed {
+            tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// 明示的に拒否された場合だけ報告待ちに戻す。通信断では再送せず受信未確認とする。
+    pub fn finish_steer(&self, id: i64, event: i64, accepted: Option<bool>) -> Result<()> {
+        let kind = match accepted {
+            Some(true) => "instruction",
+            Some(false) => "pending_instruction",
+            None => "uncertain_instruction",
+        };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE task_events SET kind=?3 WHERE task_id=?1 AND id=?2 AND kind='steering_instruction'",
+            params![id,event,kind])? == 1 {
+            tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 送信に失敗した指示に限り、利用者が確認したら通知を下げる。
+    /// 受信済みの指示が持つ返答義務は解除しない。送達結果・本文・更新日時も残す。
+    pub fn acknowledge_delivery_issue(&self, task_id: i64, event_id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE task_events SET reply_due=0 WHERE task_id=?1 AND id=?2
+             AND kind IN ('missed_instruction','uncertain_instruction') AND reply_due=1",
+            params![task_id, event_id],
+        )?;
+        Ok(())
+    }
+
+
+    /// 表示した返答まで。後着の返答や他のチケットには触れず、仕事の更新時刻も変えない。
+    pub fn read_replies(&self, task_id: i64, through: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE task_events SET unread_reply=0
+            WHERE task_id=?1 AND unread_reply=1 AND id<=?2
+            AND EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND id=?2 AND kind='worker_reply')",
+            params![task_id, through])?;
+        Ok(())
+    }
+
+    /// 旧版の指示、取り消し、受信未確認、承認カードでの却下理由は返答待ちにしない。
+    fn reply_ids_in(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+        let mut stmt = conn.prepare("SELECT id FROM task_events WHERE task_id=?1 AND kind='instruction' AND reply_due=1 ORDER BY id")?;
+        Ok(stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pending_reply_ids(&self, id: i64) -> Result<Vec<i64>> {
+        Self::reply_ids_in(&self.conn.lock().unwrap(), id)
+    }
+
+    pub fn awaiting_replies(&self, id: i64) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM task_events WHERE task_id=?1 AND kind='instruction' AND reply_due=1",
+            [id], |r| r.get(0))?)
+    }
+
+    /// 返答を出さずに終了したとき、最新の指示について一度だけ自動で再開する。
+    pub fn retry_reply(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "INSERT INTO task_events(task_id,at,kind,text)
+             SELECT ?1,?2,'reply_nudge','追加指示への返答を実行役に再依頼'
+             WHERE (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='instruction' AND reply_due=1)
+             > COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='reply_nudge'),0)",
+            params![id, now_rfc3339()])? == 1)
+    }
+
+    pub fn take_instructions(&self, id: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='steering_instruction')", [id], |r| r.get::<_, bool>(0))? {
+            return Err(anyhow!("追加指示を送信中です。指示を確認してから再報告してください。OpenCode では追加指示に明記された received_instruction_id を指定してください"));
+        }
+        let mut stmt = conn.prepare("SELECT text FROM task_events WHERE task_id=?1 AND kind='pending_instruction' ORDER BY id")?;
+        let messages = stmt.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        if !messages.is_empty() {
+            conn.execute("UPDATE task_events SET kind='instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])?;
+        }
+        Ok(messages)
+    }
+
+    /// 実行役が受信済みで、まだ返答していない利用者の質問だけ。本文から手順名を推測しない。
+    pub fn requested_guides(&self, id: i64, targets: Option<&[i64]>) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT requested_guide FROM task_events WHERE task_id=?1 AND kind='instruction' AND reply_due=1
+             AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2)))
+             AND requested_guide IS NOT NULL AND source_approval IS NULL GROUP BY requested_guide ORDER BY MIN(id)")?;
+        Ok(stmt.query_map(params![id,targets.map(serde_json::to_string).transpose()?], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 設定や session_id が途中で変わっても、今回の起動時に選んだ手順の受け取り方で判定する。
+    pub fn pstack_run(&self, id: i64) -> Result<(bool, BTreeSet<String>)> {
+        let conn = self.conn.lock().unwrap();
+        let Some((start, via_mcp)) = conn.query_row(
+            "SELECT id,kind='pstack_mcp_start' FROM task_events WHERE task_id=?1
+             AND kind IN ('pstack_start','pstack_mcp_start') ORDER BY id DESC LIMIT 1",
+            [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,bool>(1)?))).optional()? else {
+                return Ok(Default::default());
+            };
+        let mut stmt = conn.prepare("SELECT text FROM task_events WHERE task_id=?1 AND id>?2 AND kind='pstack_guide'")?;
+        let names = stmt.query_map(params![id,start], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok((via_mcp, names))
+    }
+
+    /// 同じ実行で同じ手順を再取得しても履歴は1件だけ残す。手順の本文とパスは保存しない。
+    pub fn record_guide(&self, id: i64, name: &str, worker: bool) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let at = now_rfc3339();
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='running'
+            AND pstack_active=1 AND executor='background')", [id], |r| r.get::<_,bool>(0))? {
+            return Err(anyhow!("pstack を指定した実行中のチケットだけが手順を取得できます"));
+        }
+        let added = tx.execute(
+            "INSERT INTO task_events(task_id,at,kind,text) SELECT ?1,?2,'pstack_guide',?3
+             WHERE NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='pstack_guide' AND text=?3
+             AND id>COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind IN ('pstack_start','pstack_mcp_start')),0))",
+            params![id,at,name])?;
+        let worker_added = worker && tx.execute(
+            "INSERT INTO task_events(task_id,at,kind,text) SELECT ?1,?2,'pstack_worker','worker.md'
+             WHERE NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind='pstack_worker'
+             AND id>COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind IN ('pstack_start','pstack_mcp_start')),0))",
+            params![id,at])? > 0;
+        if added > 0 || worker_added {
+            tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id,at])?;
+        }
+        tx.commit()?;
+        Ok(added > 0 || worker_added)
+    }
+
+    #[cfg(test)]
+    pub fn record_answer(&self, task_id: i64, question: &str, answer: &str) -> Result<()> {
+        self.record_answer_with_context(task_id, question, answer, None)
+    }
+
+    pub fn record_answer_with_context(&self, task_id: i64, question: &str, answer: &str, brief: Option<&ReportBrief>) -> Result<()> {
+        let context = brief.map(|b| b.answer_context().to_string());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO task_events(task_id,at,kind,text,answered_question,answer_context) VALUES(?1,?2,'note',?3,?4,?5)",
+            params![task_id, now_rfc3339(), format!("自分: {answer}"), question, context])?;
+        Ok(())
+    }
+
+    /// 推進役が受け持つ版の質問と完全に一致する、同じチケットの最後の直接回答だけ。
+    pub fn matching_answer(&self, id: i64, version: &str) -> Result<Option<serde_json::Value>> {
+        self.answer_for_version(id, version, None)
+    }
+
+    pub fn begin_answer_review(&self, task: &Task, answer_id: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE tasks SET pending_answer_id=?3 WHERE id=?1 AND updated_at=?2
+             AND status='running' AND executor='background' AND approval_wait_id IS NULL
+             AND EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND id=?3 AND answered_question IS NOT NULL)",
+            params![task.id, task.updated_at, answer_id])?;
+        Ok(())
+    }
+
+    /// 実行役の質問はまだチケットに登録されていない。報告元の実行中の版だけを対象にする。
+    pub fn answer_before_handoff(&self, task: &Task, question: &str) -> Result<Option<serde_json::Value>> {
+        self.answer_for_version(task.id, &task.updated_at, Some(question.trim()))
+    }
+
+    fn answer_for_version(&self, id: i64, version: &str, proposed: Option<&str>) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT e.at,e.answered_question,e.text,e.answer_context,e.id FROM tasks t JOIN task_events e ON e.task_id=t.id
+             WHERE t.id=?1 AND t.updated_at=?2 AND t.executor='background'
+               AND ((?4 IS NULL AND t.status='needs_you') OR (?4 IS NOT NULL AND t.status='running'))
+               AND t.approval_wait_id IS NULL AND t.source<>?3 AND e.answered_question=COALESCE(?4,trim(t.needs))
+               AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.task_id=t.id AND a.status='pending')
+             ORDER BY e.id DESC LIMIT 1",
+            params![id, version, crate::gate::SOURCE_GATE, proposed], |r| {
+                let text: String = r.get(2)?;
+                Ok(serde_json::json!({
+                    "answerId":r.get::<_,i64>(4)?,
+                    "previousReport":r.get::<_,Option<String>>(3)?.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                    "taskId":id, "at":r.get::<_,String>(0)?, "question":r.get::<_,String>(1)?,
+                    "answer":text.strip_prefix("自分: ").unwrap_or(&text)
+                }))
+            },
+        ).optional()?)
+    }
+
+    /// 同じチケットで最後に回答した5問。質問ごとに最新の回答とその時の判断材料だけを渡す。通常のメモ・承認・秘書の要約は含めない。
+    pub fn recent_answers(&self, task_id: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT at,answered_question,text,answer_context FROM task_events WHERE id IN
+               (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND answered_question IS NOT NULL
+                GROUP BY answered_question ORDER BY MAX(id) DESC LIMIT 5)
+             ORDER BY id DESC")?;
+        let rows = stmt.query_map([task_id], |r| {
+            let text: String = r.get(2)?;
+            Ok(serde_json::json!({
+                "previousReport": r.get::<_,Option<String>>(3)?.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
+                "at": r.get::<_,String>(0)?, "question": r.get::<_,String>(1)?,
+                "answer": text.strip_prefix("自分: ").unwrap_or(&text)
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 終了通知を対応付けられる操作だけを完了時の照合対象にする。
+    pub fn begin_tool(&self, task_id: i64, label: &str, tracked: bool) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("INSERT INTO task_events(task_id,at,kind,text,operation_review)
+            SELECT id,?2,'tool',?3,?4 AND executor='background' AND status NOT IN ('done','dropped')
+            FROM tasks WHERE id=?1 RETURNING id", params![task_id,now_rfc3339(),label,tracked], |r|r.get(0))?)
+    }
+
+    fn record_failure(conn: &Connection, id: i64, v: &Verification, at: &str) -> Result<()> {
+        let fingerprint = if let Some(check_id) = &v.check_id {
+            conn.query_row("SELECT json_extract(c.value,'$.fingerprint') FROM tasks t, json_each(t.observed_checks) c
+                WHERE t.id=?1 AND json_extract(c.value,'$.checkId')=?2 AND json_extract(c.value,'$.failed')=1
+                AND json_extract(c.value,'$.carried')=0", params![id,check_id], |row| row.get::<_,String>(0))
+                .optional()?.ok_or_else(|| anyhow!("検証記録が更新されました。get_task で確認して再報告してください"))?
+        } else { String::new() };
+        conn.execute("INSERT OR REPLACE INTO reported_failures(task_id,method,observation,at,check_id,fingerprint)
+            VALUES(?1,?2,?3,?4,?5,?6)", params![id,v.method,v.observation,at,v.check_id,fingerprint])?;
+        Ok(())
+    }
+
+    /// 完了を受理しない場合も失敗は残す。報告の返信・成功・段階移動は適用しない。
+    pub fn reject_verification(&self, id: i64, text: &str, checks: &[Verification]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::ensure_not_stopped(&tx, id)?;
+        let at = now_rfc3339();
+        if tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1 AND status NOT IN ('done','dropped')",params![id,at])? != 1 {
+            return Err(anyhow!("対象のチケットはすでに終了しています"));
+        }
+        for v in checks.iter().filter(|v| v.outcome == VerificationOutcome::Failed) {
+            Self::record_failure(&tx,id,v,&at)?;
+        }
+        tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'progress',?3)",params![id,at,text])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ボードと実行役に同じ照合結果を渡す。終了コードだけで報告済みにはしない。
+    fn open_failures_in(conn: &Connection, task_id: i64) -> rusqlite::Result<Vec<ReportedFailure>> {
+        let mut stmt = conn.prepare_cached("SELECT f.id,f.method,f.observation,f.at,f.check_id,
+            (SELECT c.value FROM tasks t, json_each(t.observed_checks) c
+             WHERE t.id=f.task_id AND f.check_id IS NOT NULL AND json_extract(c.value,'$.fingerprint')=f.fingerprint
+             AND json_extract(c.value,'$.carried')=0)
+            FROM reported_failures f WHERE f.task_id=?1 ORDER BY f.id DESC")?;
+        stmt.query_map([task_id], |r| {
+            let current = r.get::<_,Option<String>>(5)?
+                .and_then(|s| serde_json::from_str::<crate::observed::Check>(&s).ok());
+            let check_id: Option<String> = r.get(4)?;
+            let recheck_exited_at = current.as_ref().filter(|c| c.check_id.is_some() && c.check_id != check_id
+                && !c.failed && !c.outdated && c.exit_code == Some(0)).map(|c| c.at.clone());
+            Ok(ReportedFailure {
+                id: r.get(0)?, method: r.get(1)?, observation: r.get(2)?, at: r.get(3)?,
+                check_id, current_check_id: current.and_then(|c| c.check_id), recheck_exited_at,
+            })
+        })?.collect()
+    }
+
+    pub fn open_failures(&self, task_id: i64) -> Result<Vec<ReportedFailure>> {
+        Ok(Self::open_failures_in(&self.conn.lock().unwrap(), task_id)?)
+    }
+
+    /// 実行役が自分のチケットで参照する過去の検証。現行の報告と同じものは返さない。
+    pub fn past_verifications(&self, id: i64) -> Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT verification_record FROM task_events WHERE id IN (
+            SELECT MAX(e.id) FROM task_events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.task_id=?1 AND e.verification_record IS NOT NULL
+              AND json_extract(e.verification_record,'$.reportedAt') IS NOT json_extract(t.report_brief,'$.reportedAt')
+            GROUP BY json_extract(e.verification_record,'$.phase') ORDER BY MAX(e.id) DESC LIMIT 3)
+            ORDER BY id DESC")?;
+        let records = stmt.query_map([id], |row|row.get::<_,String>(0))?;
+        records.map(|record|Ok(serde_json::from_str(&record?)?)).collect()
+    }
+
+    pub fn open_operations(&self, id: i64) -> Result<Vec<serde_json::Value>> {
+        Self::open_operations_in(&self.conn.lock().unwrap(),id)
+    }
+
+    /// 実行役に返す一覧と照合対象の印を同じ時点で確定する。
+    pub fn present_operations(&self, id: i64) -> Result<Vec<serde_json::Value>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE task_events SET operation_review=5 WHERE task_id=?1
+            AND operation_review>0 AND operation_review=1",[id])?;
+        let operations = Self::open_operations_in(&tx,id)?;
+        tx.commit()?;
+        Ok(operations)
+    }
+
+    fn open_operations_in(conn: &Connection, id: i64) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = conn.prepare("SELECT COALESCE(finish.id,e.id),e.at,e.text,finish.kind,e.id FROM task_events e
+            LEFT JOIN task_events finish ON finish.tool_start_id=e.id AND finish.task_id=e.task_id
+            WHERE e.task_id=?1 AND e.operation_review>0 AND e.operation_review IN (1,3,5) ORDER BY e.id")?;
+        let rows = stmt.query_map([id], |row| Ok(serde_json::json!({
+            "id": row.get::<_,i64>(0)?, "startedAt":row.get::<_,String>(1)?, "label":row.get::<_,String>(2)?,
+            "lateOutcome":row.get::<_,Option<String>>(3)?, "startId":row.get::<_,i64>(4)?
+        })))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 操作名は開始時の要約を使い、引数や出力の本文は追加しない。
+    pub fn finish_tool(&self, task_id: i64, start_id: i64, outcome: crate::stream::ToolOutcome) -> Result<Option<String>> {
+        use crate::stream::ToolOutcome;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let at = now_rfc3339();
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO task_events(task_id,at,kind,text,tool_start_id)
+             SELECT task_id,?3,?4,text,id FROM task_events WHERE task_id=?1 AND id=?2 AND kind='tool'",
+            params![task_id, start_id, at, outcome.kind()])?;
+        let mut blocked = None;
+        if added == 1 && outcome != ToolOutcome::Ended
+            && let Some(label) = tx.query_row(
+                "UPDATE task_events SET operation_review=3 WHERE task_id=?1 AND id=?2 AND operation_review=2 RETURNING text",
+                params![task_id,start_id], |r|r.get::<_,String>(0)).optional()? {
+            let result = if outcome == ToolOutcome::Failed { "失敗" } else { "取消" };
+            let reason = format!("完了報告後に操作の{result}を検出 · {label}。成果への影響を再確認してください");
+            if tx.execute("UPDATE tasks SET status='blocked',blocker=?2,status_line=?2,updated_at=?3,
+                    result=NULL,report_brief=NULL WHERE id=?1 AND status='done' AND executor='background'",
+                    params![task_id,reason,at])? == 1 {
+                blocked = Some(reason.clone());
+            }
+            tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'status',?3)",
+                params![task_id,at,reason])?;
+        }
+        tx.commit()?;
+        Ok(blocked)
+    }
+
     pub fn add_event(&self, task_id: i64, kind: &str, text: &str) -> Result<TaskEvent> {
         let at = now_rfc3339();
         let conn = self.conn.lock().unwrap();
@@ -827,7 +2278,7 @@ impl Store {
             "INSERT INTO task_events (task_id, at, kind, text) VALUES (?1, ?2, ?3, ?4)",
             params![task_id, at, kind, text],
         )?;
-        Ok(TaskEvent { id: conn.last_insert_rowid(), task_id, at, kind: kind.into(), text: text.into() })
+        Ok(TaskEvent { reply_progress:None, resolution_kind:None, verification_record:None, revision:None, reviewed_answer:None, later_answer_id:None, requested_guide:None, guide_event_id:None, guide_at:None, tool_start_id:None, tool_started_at:None, answered_question: None, awaiting_reply: false, reply_event_id: None, id: conn.last_insert_rowid(), task_id, at, kind: kind.into(), text: text.into() })
     }
 
     /// kind の履歴のうち text が prefix で始まるものを、工程が動いた（phase）・人が書き込んだ（note）最後の履歴より後の分だけ数える
@@ -843,26 +2294,114 @@ impl Store {
     }
 
     /// 新しい順に limit 件取り、古い順に並べて返す。工程の履歴（kind=phase。工程の移り変わりと受け入れ要件の結果）は
-    /// ツール操作の履歴に押し出されないよう、件数に関わらず全て含める
+    /// ツール操作の履歴に押し出されないよう、件数に関わらず全て含める。直近の対話も別枠で残す。
     pub fn list_events(&self, task_id: i64, limit: i64) -> Result<Vec<TaskEvent>> {
+        self.events_with_replies(task_id, limit, false)
+    }
+
+    pub fn events_with_replies(&self, task_id: i64, limit: i64, include_unread: bool) -> Result<Vec<TaskEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, task_id, at, kind, text FROM task_events WHERE task_id = ?1 AND (kind = 'phase' OR id IN \
-             (SELECT id FROM task_events WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2)) ORDER BY id DESC",
+            "SELECT id, task_id, at, kind, text, (kind='instruction' AND reply_due=1), reply_event_id, answered_question,
+                    tool_start_id, (SELECT s.at FROM task_events s WHERE s.id=task_events.tool_start_id AND s.task_id=task_events.task_id),
+                    requested_guide,guide_event_id,(SELECT g.at FROM task_events g WHERE g.id=task_events.guide_event_id
+                      AND g.task_id=task_events.task_id AND g.kind='pstack_guide' AND g.text=task_events.requested_guide),
+                    CASE WHEN answered_question IS NOT NULL THEN
+                      (SELECT MAX(a.id) FROM task_events a WHERE a.task_id=task_events.task_id
+                       AND a.answered_question=task_events.answered_question AND a.id>task_events.id) END,
+                    CASE WHEN source_approval IS NULL AND kind IN ('pending_instruction','retry_instruction')
+                         AND reply_due=1 THEN instruction_revision END,
+                    CASE WHEN ?3 THEN verification_record END, resolution_kind,
+                    (SELECT json_object('id',p.id,'text',p.text,'at',p.at) FROM task_events p
+                      WHERE p.id=task_events.reply_progress_id AND p.task_id=task_events.task_id AND p.kind='reply_progress')
+             FROM task_events WHERE task_id = ?1 AND ((kind='instruction' AND reply_due=1)
+                OR (?3 AND id IN (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND verification_record IS NOT NULL
+                    AND json_extract(verification_record,'$.reportedAt') IS NOT
+                        (SELECT json_extract(report_brief,'$.reportedAt') FROM tasks WHERE id=?1)
+                    GROUP BY json_extract(verification_record,'$.phase') ORDER BY MAX(id) DESC LIMIT 8))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('watch_ready','watch_recheck') ORDER BY id DESC LIMIT 4))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind='check_recovered' ORDER BY id DESC LIMIT 5))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind='failure_resolved' ORDER BY id DESC LIMIT 5))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('operation_issue','operation_reconciled') ORDER BY id DESC LIMIT 10))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('tool_failed','tool_cancelled') ORDER BY id DESC LIMIT 5))
+                OR (?3 AND reply_due=1 AND kind IN ('missed_instruction','uncertain_instruction'))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND reviewed_answer_id IS NOT NULL
+                                   ORDER BY id DESC LIMIT 5))
+                OR (?3 AND id IN (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND answered_question IS NOT NULL
+                                   GROUP BY answered_question ORDER BY MAX(id) DESC LIMIT 5))
+                OR (?3 AND (unread_reply=1 OR reply_event_id IN
+                    (SELECT id FROM task_events WHERE task_id=?1 AND unread_reply=1)))
+                OR reply_event_id=(SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='worker_reply')
+                OR id=(SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='worker_reply')
+                OR (kind IN ('pstack_guide','pstack_worker') AND id>COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind IN ('pstack_start','pstack_mcp_start')),0))
+                OR id=(SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind IN ('pstack_start','pstack_mcp_start'))
+                OR kind IN ('phase','pending_instruction','steering_instruction','retry_instruction','launching_instruction') OR id IN \
+             (SELECT id FROM task_events WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2) OR id IN
+             (SELECT id FROM task_events WHERE task_id = ?1 AND (kind IN ('instruction','worker_reply','missed_instruction','uncertain_instruction','brief','answer_continued')
+                OR (kind='note' AND substr(text,1,3)='自分:')) ORDER BY id DESC LIMIT 16)) ORDER BY id DESC",
         )?;
-        let rows = stmt.query_map(params![task_id, limit], |r| {
-            Ok(TaskEvent { id: r.get(0)?, task_id: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, text: r.get(4)? })
+        let rows = stmt.query_map(params![task_id, limit, include_unread], |r| {
+            Ok(TaskEvent { reply_progress:r.get::<_,Option<String>>(17)?.and_then(|v|serde_json::from_str(&v).ok()),
+                resolution_kind:r.get::<_,Option<String>>(16)?.and_then(|v|serde_json::from_value(v.into()).ok()),
+                verification_record:r.get::<_,Option<String>>(15)?.and_then(|v|serde_json::from_str(&v).ok()),
+                revision:r.get(14)?, reviewed_answer:None, later_answer_id:r.get(13)?, requested_guide:r.get(10)?, guide_event_id:r.get(11)?, guide_at:r.get(12)?, tool_start_id:r.get(8)?, tool_started_at:r.get(9)?, answered_question: r.get(7)?, awaiting_reply: r.get(5)?, reply_event_id: r.get(6)?, id: r.get(0)?, task_id: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, text: r.get(4)? })
         })?;
         let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // 回答本文や当時の判断材料は詳細画面だけに渡す。後から同じ質問に答え直しても差し替えない。
+        if include_unread && list.iter().any(|e| e.kind=="answer_continued") {
+            let mut linked = conn.prepare(
+                "SELECT c.id,a.id,a.at,a.answered_question,a.text,a.answer_context,
+                    EXISTS(SELECT 1 FROM task_events newer WHERE newer.task_id=a.task_id
+                           AND newer.answered_question=a.answered_question AND newer.id>a.id)
+                 FROM task_events c JOIN task_events a ON a.id=c.reviewed_answer_id AND a.task_id=c.task_id
+                 WHERE c.task_id=?1 AND c.reviewed_answer_id IS NOT NULL AND c.kind='answer_continued'
+                   AND a.answered_question IS NOT NULL AND a.id<c.id ORDER BY c.id DESC LIMIT 5")?;
+            let mut rows = linked.query([task_id])?;
+            while let Some(row) = rows.next()? {
+                let event_id: i64 = row.get(0)?;
+                let Some(event) = list.iter_mut().find(|e| e.id == event_id) else { continue };
+                let question: String = row.get(3)?;
+                let text: String = row.get(4)?;
+                let Some(reason) = event.text.strip_prefix(&format!("{question} — ")) else { continue };
+                event.reviewed_answer = Some(ReviewedAnswer {
+                    id: row.get(1)?, at: row.get(2)?, question,
+                    answer: text.strip_prefix("自分: ").unwrap_or(&text).to_owned(),
+                    reason: reason.to_owned(), superseded: row.get(6)?,
+                    report: row.get::<_,Option<String>>(5)?.and_then(|raw| serde_json::from_str(&raw).ok()),
+                });
+            }
+        }
         list.reverse();
         Ok(list)
     }
 
     // ---- approvals ----
 
-    pub fn insert_approval(&self, a: &Approval) -> Result<()> {
+    /// 同じチケットで同じファイルパスへの判断を何度求めたか。権限を再利用するための照合ではない。
+    pub fn prior_path_decisions(&self, task_id: i64, path: &str) -> Result<(i64, i64)> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE status='denied') FROM approvals WHERE task_id=?1 AND status IN ('allowed','denied')
+             AND CASE WHEN json_valid(input) THEN json_extract(input,'$.rawInput.filepath') END = ?2",
+            params![task_id, path], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    fn waiting_in(conn: &Connection, id: i64) -> Result<bool> {
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND approval_wait_id IS NOT NULL)", [id], |r| r.get(0))?)
+    }
+
+    pub fn waiting_for_approval(&self, id: i64) -> Result<bool> {
+        Self::waiting_in(&self.conn.lock().unwrap(), id)
+    }
+
+    pub fn insert_approval(&self, a: &Approval) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if a.requester == "worker" && a.status == ApprovalStatus::Pending && let Some(id) = a.task_id {
+            Self::ensure_not_stopped(&tx, id)?;
+        }
+        tx.execute(
             &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
             params![
                 a.id,
@@ -876,6 +2415,17 @@ impl Store {
                 a.decided_at
             ],
         )?;
+        if let Some(task) = a.task_id && a.status == ApprovalStatus::Pending {
+            let needs = format!("承認待ち: {}", a.summary);
+            let at = now_rfc3339();
+            if tx.execute(
+                "UPDATE tasks SET approval_wait_id=?2, status='needs_you', needs=?3, updated_at=?4
+                 WHERE id=?1 AND executor='background' AND (status='running' OR approval_wait_id IS NOT NULL)",
+                params![task, a.id, needs, at])? == 1 {
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'approval',?3)", params![task,at,needs])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -886,12 +2436,48 @@ impl Store {
             .optional()?)
     }
 
+    /// RPC の判断応答には自由文を載せられない。却下と実行役への伝言は一緒に確定する。
+    pub fn decide_approval(&self, id: &str, status: ApprovalStatus, feedback: Option<&str>) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let at = now_rfc3339();
+        if tx.execute("UPDATE approvals SET status=?1, decided_at=?2 WHERE id=?3 AND status='pending'",
+            params![status.as_str(), at, id])? != 1 {
+            return Err(anyhow!("この承認はすでに処理済みです"));
+        }
+        if let Some(text) = feedback {
+            tx.execute(
+                "INSERT INTO task_events(task_id,at,kind,text,source_approval)
+                 SELECT t.id,?2,'pending_instruction',?3,a.id FROM approvals a JOIN tasks t ON t.id=a.task_id
+                 WHERE a.id=?1 AND a.status='denied' AND t.executor='background'
+                   AND (t.status='running' OR (t.status='needs_you' AND t.approval_wait_id IS NOT NULL))",
+                params![id,at,text])?;
+        }
+        // この依頼を待っていたチケットだけ戻す。停止や新しい質問は優先する。
+        let task = tx.query_row("SELECT id FROM tasks WHERE approval_wait_id=?1 AND status='needs_you'",
+            [id], |r| r.get::<_,i64>(0)).optional()?;
+        if let Some(task) = task {
+            let next = tx.query_row(
+                "SELECT id,summary FROM approvals WHERE task_id=?1 AND status='pending' ORDER BY created_at,rowid LIMIT 1",
+                [task], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).optional()?;
+            let (waiting, needs) = match next {
+                Some((id, summary)) => (Some(id), Some(format!("承認待ち: {summary}"))),
+                None => (None, None),
+            };
+            tx.execute("UPDATE tasks SET approval_wait_id=?2, needs=?3, updated_at=?4,
+                status=CASE WHEN ?2 IS NULL THEN 'running' ELSE 'needs_you' END WHERE id=?1",
+                params![task, waiting, needs, at])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// decided_at を現在時刻にして更新後の値を返す。存在しなければ None
     pub fn set_approval_status(&self, id: &str, status: ApprovalStatus) -> Result<Option<Approval>> {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE approvals SET status = ?1, decided_at = ?2 WHERE id = ?3",
+                "UPDATE approvals SET status = ?1, decided_at = ?2 WHERE id = ?3 AND status='pending'",
                 params![status.as_str(), now_rfc3339(), id],
             )?;
         }
@@ -910,11 +2496,14 @@ impl Store {
 
     /// 起動時に、待ち手のいない pending を expired にする。件数を返す
     pub fn expire_pending_approvals(&self) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
-            "UPDATE approvals SET status = 'expired', decided_at = ?1 WHERE status = 'pending'",
-            [now_rfc3339()],
-        )?)
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let count = tx.execute("UPDATE approvals SET status='expired', decided_at=?1 WHERE status='pending'", [now_rfc3339()])?;
+        // 起動時は実行役がいない。承認を待っていた仕事だけ通常の中断復旧に合流させる。
+        tx.execute("UPDATE tasks SET status='running', needs=NULL, approval_wait_id=NULL
+                    WHERE executor='background' AND status='needs_you' AND approval_wait_id IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(count)
     }
 
     // ---- chat ----
@@ -946,6 +2535,7 @@ impl Store {
 
     // ---- 推進（task_drive） ----
 
+    #[cfg(test)]
     fn drive_set(&self, task_id: i64, col: &str, value: Option<String>) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(&format!("INSERT INTO task_drive (task_id, {col}) VALUES (?1, ?2) ON CONFLICT(task_id) DO UPDATE SET {col} = excluded.{col}"), params![task_id, value])?;
@@ -994,33 +2584,154 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO task_drive (task_id, worker, next_instructions) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(task_id) DO UPDATE SET worker = excluded.worker, next_instructions = excluded.next_instructions",
+             ON CONFLICT(task_id) DO UPDATE SET worker = excluded.worker, next_instructions = excluded.next_instructions, watch_resume=NULL",
             params![task_id, worker, instructions],
         )?;
         Ok(())
+    }
+
+    /// 人や推進役が先に決めた予約を置き換えない。監視の差し替え・観測の更新も照合する。
+    pub fn queue_watch_work(&self, id: i64, worker: &str, instructions: &str, watch: &Watch) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        if !read_automaton(&conn)?.watched.get(&watch.url).is_some_and(|s| s.satisfies(watch.until)) {
+            return Ok(false);
+        }
+        Ok(conn.execute("UPDATE task_drive SET worker=?2,next_instructions=?3,watch_resume=?4
+            WHERE task_id=?1 AND worker IS NULL AND watch_url=?5 AND watch_until=?6
+            AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='blocked')",
+            params![id,worker,instructions,serde_json::to_string(watch)?,watch.url,watch.until.as_str()])? == 1)
+    }
+
+    /// 条件判定はチケットごとに呼ばれるので、全員の指示を読み直さず主キーで確認する。
+    pub fn is_queued(&self, task_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM task_drive WHERE task_id=?1 AND worker IS NOT NULL)", [task_id], |row| row.get(0))?)
     }
 
     /// 順番待ちのチケット（ボードの並び順）。これより前には動かさない時刻も添える
     pub fn queued_work(&self) -> Result<Vec<QueuedWork>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT d.task_id, d.worker, COALESCE(d.next_instructions, ''), d.not_before FROM task_drive d JOIN tasks t ON t.id = d.task_id \
+            "SELECT d.task_id, d.worker, COALESCE(d.next_instructions, ''), d.not_before, t.updated_at, d.watch_resume FROM task_drive d JOIN tasks t ON t.id = d.task_id \
              WHERE d.worker IS NOT NULL ORDER BY t.rank, t.id",
         )?;
-        let rows = stmt.query_map([], |r| Ok(QueuedWork { task_id: r.get(0)?, worker: r.get(1)?, instructions: r.get(2)?, not_before: r.get(3)? }))?;
+        let rows = stmt.query_map([], |r| Ok(QueuedWork {
+            watch_resume:r.get::<_,Option<String>>(5)?.and_then(|v|serde_json::from_str(&v).ok()), task_id: r.get(0)?, task_updated_at: r.get(4)?, worker: r.get(1)?, instructions: r.get(2)?, not_before: r.get(3)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 条件の確認中に取り消し・差し替え・延期された予約は消費しない。
+    pub fn take_queued_work(&self, work: &QueuedWork) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "UPDATE task_drive SET worker=NULL, next_instructions=NULL, not_before=NULL, watch_resume=NULL
+             WHERE task_id=?1 AND worker=?2 AND watch_resume IS ?6 AND COALESCE(next_instructions,'')=?3 AND not_before IS ?4
+             AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?5)",
+            params![work.task_id, work.worker, work.instructions, work.not_before, work.task_updated_at,work.watch_resume.as_ref().map(serde_json::to_string).transpose()?],
+        )? == 1)
+    }
+
+    /// 予約の確保・監視解除・判断の記録を同じトランザクションで行う。
+    pub fn claim_work(&self, work: &QueuedWork) -> Result<bool> {
+        let Some(watch) = &work.watch_resume else { return self.take_queued_work(work) };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let st = read_automaton(&tx)?;
+        let Some(sample) = st.watched.get(&watch.url).filter(|s| s.satisfies(watch.until)) else { return Ok(false) };
+        if tx.execute("UPDATE task_drive SET worker=NULL,next_instructions=NULL,not_before=NULL,
+            watch_resume=NULL,watch_url=NULL,watch_until=NULL
+            WHERE task_id=?1 AND worker=?2 AND COALESCE(next_instructions,'')=?3 AND not_before IS ?4
+            AND watch_resume=?6 AND watch_url=?7 AND watch_until=?8
+            AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?5 AND status='blocked')",
+            params![work.task_id,work.worker,work.instructions,work.not_before,work.task_updated_at,
+                serde_json::to_string(watch)?,watch.url,watch.until.as_str()])? != 1 {
+            return Ok(false);
+        }
+        Self::watch_decision(&tx,work.task_id,watch,sample,&st,true)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn watch_decision(tx: &Connection, id: i64, watch: &Watch, sample: &WatchedState, st: &AutomatonState, ready: bool) -> Result<()> {
+        let at = st.watch_history.get(&watch.url).map(|s|s.at.clone()).unwrap_or_else(now_rfc3339);
+        let state = match sample.state.as_str() {
+            "MERGED" => "マージ済み", "OPEN" => "オープン", "CLOSED" => "クローズ済み",
+            "FORBIDDEN" => "アクセス拒否", _ => "取得不可",
+        };
+        let ci = if sample.checks.is_empty() { String::new() } else { format!(" · CI {}",sample.checks) };
+        let text = format!("{}待ち → {state}{ci} · {}", watch.until.label(),watch.url);
+        tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,?3,?4)",
+            params![id,at,if ready {"watch_ready"} else {"watch_recheck"},text])?;
+        Ok(())
     }
 
     /// 順番待ちから外す（待たせる時刻も消す）
     pub fn unqueue_work(&self, task_id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE task_drive SET worker = NULL, next_instructions = NULL, not_before = NULL WHERE task_id = ?1", [task_id])?;
+        conn.execute("UPDATE task_drive SET worker = NULL, next_instructions = NULL, not_before = NULL, watch_resume=NULL WHERE task_id = ?1", [task_id])?;
         Ok(())
     }
 
     /// これより前には自動で着手しない時刻（RFC3339。None で外す）
+    #[cfg(test)]
     pub fn set_not_before(&self, task_id: i64, at: Option<String>) -> Result<()> {
         self.drive_set(task_id, "not_before", at)
+    }
+
+    /// 直近7日に作成、または未完了の AI 担当チケットの全履歴を集計する。
+    pub fn task_effort(&self) -> Result<Vec<TaskEffort>> {
+        let since = (chrono::Local::now() - chrono::Duration::days(7)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        // 承認を履歴に直接 JOIN すると、履歴と承認の件数の積だけ重複する。
+        let mut stmt = conn.prepare(
+            "WITH judged AS (
+                SELECT task_id, CASE WHEN json_valid(input) THEN NULLIF(json_extract(input,'$.rawInput.filepath'),'') END AS path
+                FROM approvals WHERE status IN ('allowed','denied') AND task_id IS NOT NULL
+             ), decisions AS (
+                SELECT task_id, COUNT(*) AS n, COUNT(path)-COUNT(DISTINCT path) AS repeated FROM judged GROUP BY task_id
+             ), issues AS (
+                SELECT task_id, MIN(id) AS first_id FROM task_events WHERE kind='operation_issue' GROUP BY task_id
+             )
+             SELECT t.id,
+               COUNT(CASE WHEN e.kind IN ('instruction','uncertain_instruction','steering_instruction') OR (e.kind='note' AND substr(e.text,1,3)='自分:') THEN 1 END),
+               COALESCE(d.n,0),
+               COUNT(CASE WHEN e.kind='status' AND (e.text LIKE '停止: %' OR e.text LIKE '% → 完了（手動）') THEN 1 END),
+               COUNT(CASE WHEN e.kind IN ('pending_instruction','retry_instruction','launching_instruction','missed_instruction') THEN 1 END),
+               COUNT(CASE WHEN e.kind='handoff' THEN 1 END),
+               COUNT(CASE WHEN e.kind='retry' THEN 1 END),
+               COUNT(CASE WHEN e.kind IN ('push','unblock','watch_ready') THEN 1 END),
+               CASE WHEN MAX(CASE WHEN e.kind='result' THEN e.id END) >
+                              COALESCE(MAX(CASE WHEN e.kind IN ('check_recovered','operation_issue','operation_reconciled') THEN e.id END),0)
+                    THEN MAX(CASE WHEN e.kind='result' THEN e.at END) END, COALESCE(d.repeated,0),
+               COUNT(CASE WHEN e.kind='repeat_read' THEN 1 END),
+               COUNT(CASE WHEN e.kind='revoke_read' THEN 1 END),
+               COUNT(e.answered_question)-COUNT(DISTINCT e.answered_question),
+               COUNT(CASE WHEN e.kind='answer_continued' THEN 1 END),
+               COUNT(CASE WHEN e.kind='check_recovered' THEN 1 END),
+               COUNT(CASE WHEN e.kind='operation_issue' THEN 1 END),
+               COUNT(CASE WHEN e.kind='operation_reconciled' THEN 1 END),
+               i.first_id IS NOT NULL AND (MAX(CASE WHEN e.id>i.first_id AND (
+                   e.kind IN ('instruction','uncertain_instruction','steering_instruction','pending_instruction','retry_instruction',
+                              'launching_instruction','missed_instruction','revoke_read','handoff')
+                   OR (e.kind='note' AND substr(e.text,1,3)='自分:')
+                   OR (e.kind='status' AND (e.text LIKE '停止: %' OR e.text LIKE '% → 完了（手動）'))
+                 ) THEN 1 ELSE 0 END)=1 OR EXISTS (
+                   SELECT 1 FROM approvals a WHERE a.task_id=t.id AND a.status IN ('allowed','denied')
+                   AND COALESCE(julianday(a.decided_at)>=julianday(first.at),1)))
+             FROM tasks t LEFT JOIN decisions d ON d.task_id=t.id
+             LEFT JOIN issues i ON i.task_id=t.id LEFT JOIN task_events first ON first.id=i.first_id
+             LEFT JOIN task_events e ON e.task_id=t.id AND e.source_approval IS NULL AND e.kind IN
+               ('note','status','instruction','steering_instruction','uncertain_instruction','pending_instruction','retry_instruction','launching_instruction','missed_instruction','handoff','retry','push','unblock','watch_ready','result','repeat_read','revoke_read','answer_continued','check_recovered','operation_issue','operation_reconciled')
+             WHERE t.executor IN ('background','desktop') AND (t.status NOT IN ('done','dropped') OR t.created_at>=?1)
+             GROUP BY t.id"
+        )?;
+        let rows = stmt.query_map([since], |row| Ok(TaskEffort {
+            task_id: row.get(0)?, replies: row.get(1)?, decisions: row.get(2)?, manual: row.get(3)?,
+            unsent: row.get(4)?, handoffs: row.get(5)?, retries: row.get(6)?, resumes: row.get(7)?, result_at: row.get(8)?, repeated_paths: row.get(9)?,
+            repeat_reads: row.get(10)?, revoked_reads: row.get(11)?, repeated_questions: row.get(12)?, answer_continuations: row.get(13)?, check_recoveries: row.get(14)?,
+            operation_incidents: row.get(15)?, operation_reconciliations: row.get(16)?, assisted_since_issue: row.get(17)?,
+        }))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// since（RFC3339）以降の推進の記録
@@ -1031,8 +2742,8 @@ impl Store {
             pushed: count("SELECT COUNT(*) FROM task_events WHERE kind = 'push' AND at >= ?1")?,
             handed_off: count("SELECT COUNT(*) FROM task_events WHERE kind = 'handoff' AND at >= ?1")?,
             retried: count("SELECT COUNT(*) FROM task_events WHERE kind = 'retry' AND at >= ?1")?,
-            unblocked: count("SELECT COUNT(*) FROM task_events WHERE kind = 'unblock' AND at >= ?1")?,
-            human_replies: count("SELECT COUNT(*) FROM task_events WHERE kind = 'note' AND substr(text, 1, 3) = '自分:' AND at >= ?1")?,
+            unblocked: count("SELECT COUNT(*) FROM task_events WHERE kind IN ('unblock','watch_ready') AND at >= ?1")?,
+            human_replies: count("SELECT COUNT(*) FROM task_events WHERE (kind='instruction' OR (kind='note' AND substr(text, 1, 3)='自分:')) AND at >= ?1")?,
         })
     }
 
@@ -1047,13 +2758,28 @@ impl Store {
 
     /// 読んで変えて書くまでを1つのロックで行う（ハートビートと秘書の依頼が同時に書いても消し合わない）
     pub fn update_automaton(&self, f: impl FnOnce(&mut AutomatonState)) -> Result<AutomatonState> {
-        let conn = self.conn.lock().unwrap();
-        let mut st = read_automaton(&conn)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut st = read_automaton(&tx)?;
         f(&mut st);
-        conn.execute(
+        // 観測対象外のバッチ・通信失敗では予約を消さない。新しい観測が条件を満たさなければ監視に戻す。
+        if !st.watched.is_empty() {
+            let mut stmt = tx.prepare("SELECT task_id,watch_resume FROM task_drive WHERE watch_resume IS NOT NULL")?;
+            let reservations = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id,json) in reservations {
+                let watch: Watch = serde_json::from_str(&json)?;
+                if let Some(sample) = st.watched.get(&watch.url).filter(|s| !s.satisfies(watch.until)) {
+                    tx.execute("UPDATE task_drive SET worker=NULL,next_instructions=NULL,not_before=NULL,watch_resume=NULL WHERE task_id=?1",[id])?;
+                    Self::watch_decision(&tx,id,&watch,sample,&st,false)?;
+                }
+            }
+        }
+        tx.execute(
             "INSERT INTO automaton (id, json) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
             params![serde_json::to_string(&st)?],
         )?;
+        tx.commit()?;
         Ok(st)
     }
 
@@ -1244,6 +2970,681 @@ mod tests {
     }
 
     #[test]
+    fn board_tracks_instruction_delivery_without_message_bodies() {
+        let s = store();
+        let id = s.create_task(new_task("集計")).unwrap().id;
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        s.queue_instruction(id,"在庫を調べて").unwrap();
+        s.queue_instruction(id,"発注も確認").unwrap();
+        let waiting = card();
+        assert_eq!(waiting.instruction_queue.len(),2);
+        assert_eq!(waiting.instruction_queue[0].kind,"pending_instruction");
+        assert!(!serde_json::to_string(&waiting).unwrap().contains("在庫を調べて"));
+        let (event,_) = s.claim_steer(id,"opencode:shop").unwrap().unwrap();
+        assert_eq!(card().instruction_queue[0].id,event);
+        assert_eq!(card().instruction_queue[0].kind,"steering_instruction");
+        assert!(s.withdraw_instruction(id,event).is_err());
+        s.withdraw_instruction(id,waiting.instruction_queue[1].id).unwrap();
+        assert_eq!(card().instruction_queue.len(),1);
+        s.finish_steer(id,event,Some(true)).unwrap();
+        assert!(card().instruction_queue.is_empty());
+        assert_eq!(card().awaiting_replies,1);
+        s.queue_instruction(id,"棚卸の確認").unwrap();
+        s.defer_instructions(id).unwrap();
+        assert_eq!(card().instruction_queue[0].kind,"retry_instruction");
+    }
+
+    #[test]
+    fn edit_waiting_instruction_preserves_order_and_rejects_stale_operations() {
+        let s = store();
+        let id = s.create_task(new_task("注文")).unwrap().id;
+        s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),pstack_active:Some(true),..Default::default()}).unwrap();
+        s.queue_step_instruction(id,"pstack の why を参照して、注文を確認",None,Some("why")).unwrap();
+        s.queue_instruction(id,"在庫").unwrap();
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        let event = card().instruction_queue[0].id;
+        let first = || s.list_events(id,10).unwrap().into_iter().find(|e|e.id==event).unwrap();
+        assert_eq!(first().revision,Some(0));
+        let update = |n,body: &str| s.edit_instruction(id,event,n,"pending_instruction",body);
+        assert!(update(0," ").is_err());
+        assert!(update(0,&"本".repeat(4001)).is_err());
+        update(0,"pstack の why を参照して、注文の根拠を確認").unwrap();
+        assert_eq!(first().requested_guide.as_deref(),Some("why"));
+        assert_eq!(card().instruction_queue[0].revision,1);
+        assert!(s.withdraw_instruction(id,event).is_err());
+        assert!(update(0,"古い画面").is_err());
+        update(1,"  書籍のみ  ").unwrap();
+        assert_eq!(first().requested_guide,None);
+        assert_eq!(first().text,"書籍のみ");
+        s.defer_instructions(id).unwrap();
+        assert!(update(2,"送信待ちの古い画面").is_err());
+        s.edit_instruction(id,event,2,"retry_instruction","雑誌のみ").unwrap();
+        assert_eq!(s.claim_retry_instructions(id).unwrap(),["雑誌のみ","在庫"]);
+        assert!(s.edit_instruction(id,event,3,"retry_instruction","全て").is_err());
+        assert_eq!(first().revision,None);
+        s.launched(id).unwrap();
+        assert!(s.edit_instruction(id,event,3,"instruction","全て").is_err());
+        assert_eq!(card().awaiting_replies,2);
+    }
+
+    #[test]
+    fn retry_claim_and_withdrawal_are_exclusive_and_failed_launch_restores_only_unsent_work() {
+        let s = store();
+        let id = s.create_task(new_task("集計")).unwrap().id;
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        for text in ["在庫","注文","棚"] { s.queue_instruction(id,text).unwrap(); }
+        s.defer_instructions(id).unwrap();
+        let q = card().instruction_queue;
+        s.withdraw_instruction(id,q[1].id).unwrap();
+        assert_eq!(s.claim_retry_instructions(id).unwrap(), ["在庫","棚"]);
+        assert!(s.claim_retry_instructions(id).is_err());
+        assert_eq!(card().instruction_queue[0].kind,"launching_instruction");
+        assert!(s.withdraw_instruction(id,q[0].id).is_err());
+        s.release_retry_instructions(Some(id),true).unwrap();
+        assert_eq!(s.retry_instructions(id).unwrap(),["在庫","棚"]);
+        s.withdraw_instruction(id,q[2].id).unwrap();
+        assert_eq!(s.claim_retry_instructions(id).unwrap(),["在庫"]);
+        s.queue_instruction(id,"次の集計").unwrap();
+        s.defer_instructions(id).unwrap();
+        s.launched(id).unwrap();
+        assert_eq!(s.retry_instructions(id).unwrap(),["次の集計"]);
+        assert_eq!(card().awaiting_replies,1);
+        assert_eq!(s.claim_retry_instructions(id).unwrap(),["次の集計"]);
+        let next = card().instruction_queue[0].id;
+        s.release_retry_instructions(None,false).unwrap();
+        assert_eq!(card().uncertain_instructions,[next]);
+        assert!(s.claim_retry_instructions(id).unwrap().is_empty());
+        assert!(s.withdraw_instruction(id,next).is_err());
+    }
+
+    #[test]
+    fn unconfirmed_delivery_cannot_be_withdrawn_or_automatically_replayed() {
+        let s = store();
+        let id = s.create_task(new_task("在庫")).unwrap().id;
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        s.queue_instruction(id, "集計").unwrap();
+        let (event, _) = s.claim_steer(id, "opencode:books").unwrap().unwrap();
+        assert!(s.withdraw_instruction(id,event).is_err());
+        assert!(s.take_instructions(id).is_err());
+        assert!(s.claim_steer(id, "opencode:books").unwrap().is_none());
+        assert!(s.update_task(id, TaskPatch { worker_report: true, status: Some(TaskStatus::Done), ..Default::default() }).is_err());
+        s.finish_steer(id,event,None).unwrap();
+        s.finish_steer(id,event,Some(false)).unwrap();
+        assert!(s.take_instructions(id).unwrap().is_empty());
+        assert!(!s.defer_instructions(id).unwrap());
+        assert_eq!(s.list_events(id,1).unwrap().last().unwrap().kind,"uncertain_instruction");
+    }
+
+    #[test]
+    fn delivery_issues_survive_restart_and_are_acknowledged_individually() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.db");
+        let s = Store::open(&path).unwrap();
+        let id = s.create_task(new_task("集計")).unwrap().id;
+        let running = || TaskPatch { status: Some(TaskStatus::Running), ..Default::default() };
+        s.update_task(id, running()).unwrap();
+        s.queue_instruction(id, "在庫").unwrap();
+        let (uncertain, _) = s.claim_steer(id, "opencode:books").unwrap().unwrap();
+        s.finish_steer(id, uncertain, None).unwrap();
+        s.queue_instruction(id, "注文").unwrap();
+        s.queue_instruction(id, "配送").unwrap();
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Blocked), ..Default::default() }).unwrap();
+        s.update_task(id, running()).unwrap();
+        s.queue_instruction(id, "確認").unwrap();
+        let (sent, _) = s.claim_steer(id, "opencode:books").unwrap().unwrap();
+        s.finish_steer(id, sent, Some(true)).unwrap();
+        for _ in 0..24 { s.add_event(id, "brief", "進捗").unwrap(); }
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        let before = card();
+        assert_eq!(before.uncertain_instructions, [uncertain]);
+        assert_eq!(before.missed_instructions.len(), 2);
+        let missed = before.missed_instructions[0];
+        let events = s.events_with_replies(id, 1, true).unwrap();
+        assert!(events.iter().any(|e| e.id == uncertain));
+        assert!(events.iter().any(|e| e.id == missed));
+        s.acknowledge_delivery_issue(id + 1, missed).unwrap();
+        s.acknowledge_delivery_issue(id, sent).unwrap();
+        assert_eq!(card().awaiting_replies, 1);
+        assert_eq!(card().missed_instructions.len(), 2);
+        for _ in 0..2 { s.acknowledge_delivery_issue(id, missed).unwrap(); }
+        assert_eq!(card().missed_instructions, [before.missed_instructions[1]]);
+        assert_eq!(card().uncertain_instructions, [uncertain]);
+        s.acknowledge_delivery_issue(id, uncertain).unwrap();
+        assert!(card().uncertain_instructions.is_empty());
+        assert_eq!(card().task.updated_at, before.task.updated_at);
+        assert!(s.list_events(id, 100).unwrap().iter().any(|e| e.id == missed && e.kind == "missed_instruction"));
+        assert!(s.take_instructions(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn check_failures_survive_database_reopen_and_only_matching_reruns_resolve_them() {
+        use crate::observed::Observer;
+        use crate::stream::StreamEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checks.db");
+        let s = Store::open(&path).unwrap();
+        let id = s.create_task(new_task("在庫確認")).unwrap().id;
+        let launch = || TaskPatch { status: Some(TaskStatus::Running), reset_worker_steps: true, ..Default::default() };
+        s.update_task(id, launch()).unwrap();
+        let resume = |store: &Store, provider: &str, root: &str| {
+            Observer::resume(id, provider, Path::new(root), store.stored_checks(id).unwrap())
+        };
+        let event = |args: &str, exit_code| StreamEvent::CommandEnd {
+            overlapped_edit: false,
+            command: format!("cargo test {args}"), cwd: "shop".into(), exit_code, failed: false,
+        };
+        let mut worker = resume(&s, "codex", "books");
+        for (args, code) in [("orders",0),("inventory",101)] {
+            let snapshot = worker.observe(&event(args, Some(code))).unwrap();
+            assert!(s.record_checks(id, &snapshot).unwrap());
+        }
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        let mut worker = resume(&s, "codex", "books");
+        assert!(worker.handoff().contains("cargo test #2"));
+        assert!(!worker.handoff().contains("inventory"));
+        s.update_task(id, launch()).unwrap();
+        let card = s.board_cards().unwrap().pop().unwrap();
+        assert_eq!(card.observed_checks.len(),1);
+        assert!(card.observed_checks[0].carried);
+        assert!(s.check_reminder(id).unwrap().is_none());
+        assert!(!serde_json::to_string(&card).unwrap().contains("fingerprint"));
+        assert!(s.needs_check_review(id).unwrap());
+        for (provider,root) in [("opencode","books"), ("codex","other")] {
+            let mut other = resume(&s, provider, root);
+            let checks = other.observe(&event("inventory",Some(0))).unwrap();
+            assert!(checks[0].check.failed);
+            assert_ne!(checks[0].check.label,checks[1].check.label);
+        }
+        assert!(worker.observe(&event("inventory",None)).is_none());
+        let snapshot = worker.observe(&event("orders", Some(0))).unwrap();
+        s.record_checks(id,&snapshot).unwrap();
+        assert!(s.needs_check_review(id).unwrap());
+        let snapshot = worker.observe(&event("inventory", Some(0))).unwrap();
+        s.record_checks(id,&snapshot).unwrap();
+        assert!(!s.needs_check_review(id).unwrap());
+        let fixed = s.board_cards().unwrap().pop().unwrap().observed_checks.pop().unwrap();
+        assert!(fixed.recovered && !fixed.carried);
+        s.add_event(id,"result","初回の結果").unwrap();
+        let count = || s.task_effort().unwrap()[0].check_recoveries;
+        assert_eq!(count(),1);
+        for code in [0,0,1,1] {
+            let snapshot = worker.observe(&event("inventory", Some(code))).unwrap();
+            s.record_checks(id,&snapshot).unwrap();
+        }
+        assert_eq!(count(),1);
+        assert!(worker.observe(&event("inventory",None)).is_none());
+        let snapshot = worker.observe(&event("inventory",Some(0))).unwrap();
+        s.record_checks(id,&snapshot).unwrap();
+        assert_eq!(count(),2);
+        assert!(s.task_effort().unwrap()[0].result_at.is_none());
+        let result = s.add_event(id,"result","再検証後の結果").unwrap();
+        assert_eq!(s.task_effort().unwrap()[0].result_at.as_ref(),Some(&result.at));
+        for _ in 0..40 { s.add_event(id,"progress","確認").unwrap(); }
+        let events = s.events_with_replies(id,1,true).unwrap();
+        let recovered: Vec<_> = events.iter().filter(|e|e.kind=="check_recovered").collect();
+        assert_eq!(recovered.len(),2);
+        assert!(recovered.iter().all(|e| e.text.contains("正常終了") && !e.text.contains("inventory")));
+        s.update_task(id, launch()).unwrap();
+        assert!(s.stored_checks(id).unwrap().is_empty());
+        assert_eq!(count(),2);
+        assert!(resume(&s, "codex", "books").handoff().is_empty());
+        assert!(s.check_reminder(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn late_instruction_and_stale_reply_target_cannot_be_silently_answered() {
+        let s = store();
+        let id = s.create_task(new_task("照合")).unwrap().id;
+        s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),..Default::default()}).unwrap();
+        let send = |q| { s.queue_instruction(id,q).unwrap(); s.take_instructions(id).unwrap(); };
+        send("何冊？");
+        let old = s.pending_reply_ids(id).unwrap();
+        send("入荷日は？");
+        let save = |status| s.update_task(id,TaskPatch {status:Some(status),worker_report:true,
+            reply_to_ids:Some(old.clone()),brief:Some(ReportBrief {reply:Some("3冊".into()),..Default::default()}),
+            ..Default::default()});
+        assert!(save(TaskStatus::Done).is_err());
+        assert_eq!(s.awaiting_replies(id).unwrap(),2);
+        assert!(s.board_cards().unwrap()[0].unread_replies.is_none());
+        save(TaskStatus::Running).unwrap();
+        assert!(save(TaskStatus::Running).is_err());
+        assert_eq!(s.awaiting_replies(id).unwrap(),1);
+        assert_eq!(s.board_cards().unwrap()[0].unread_replies.as_ref().unwrap().count,1);
+    }
+
+    #[test]
+    fn step_messages_follow_delivery_and_progress_but_not_replacement_or_relaunch() {
+        let s = store();
+        let id = s.create_task(new_task("照合")).unwrap().id;
+        let launch = || s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,..Default::default()}).unwrap();
+        launch();
+        let plan = |text:&str,status| s.set_worker_steps(id,&[WorkerStep {text:text.into(),status}]).unwrap();
+        plan("在庫",StepStatus::InProgress);
+        let target = r#"{"index":0,"text":"在庫","status":"inProgress"}"#;
+        let send = || s.queue_step_instruction(id,"「在庫」について\n残りは？",Some(target),None).unwrap();
+        let messages = || s.board_cards().unwrap().remove(0).step_messages;
+        send();
+        s.queue_instruction(id,"「在庫」について\n通常の連絡").unwrap();
+        let event = messages()[0].id;
+        assert_eq!(messages().len(),1);
+        assert_eq!(messages()[0].kind,"pending_instruction");
+        s.edit_instruction(id,event,0,"pending_instruction","「在庫」について\n書籍のみ").unwrap();
+        assert_eq!(messages()[0].index,0);
+        s.edit_instruction(id,event,1,"pending_instruction","「価格」について\n書籍のみ").unwrap();
+        assert!(messages().is_empty());
+        send();
+        s.withdraw_instruction(id,messages()[0].id).unwrap();
+        assert!(messages().is_empty());
+        send();
+        s.take_instructions(id).unwrap();
+        plan("在庫",StepStatus::Completed);
+        assert_eq!(messages()[0].kind,"instruction");
+        assert!(messages()[0].reply_event_id.is_none());
+        let brief = ReportBrief {reply:Some("残り3冊".into()),..Default::default()};
+        s.update_task(id,TaskPatch {worker_report:true,reply_to_ids:Some(s.pending_reply_ids(id).unwrap()),brief:Some(brief),..Default::default()}).unwrap();
+        let reply = messages()[0].reply_event_id.unwrap();
+        s.read_replies(id,reply).unwrap();
+        assert!(messages().is_empty());
+        plan("在庫",StepStatus::InProgress);
+        send();
+        plan("価格",StepStatus::InProgress);
+        plan("在庫",StepStatus::InProgress);
+        assert!(messages().is_empty());
+        send();
+        launch();
+        plan("在庫",StepStatus::InProgress);
+        assert!(messages().is_empty());
+        assert_eq!(s.take_instructions(id).unwrap().len(),2);
+    }
+
+    #[test]
+    fn worker_plan_replaces_previous_steps_only_during_execution_and_resets_on_launch() {
+        let store = Store::open_in_memory().unwrap();
+        let task = store.create_task(new_task("在庫確認")).unwrap();
+        let step = WorkerStep { text: "集計".into(), status: StepStatus::InProgress };
+        let steps = vec![step.clone(), step.clone()];
+        assert!(!store.set_worker_steps(task.id, &steps).unwrap());
+        let launch = || TaskPatch { reset_worker_steps: true, status: Some(TaskStatus::Running), ..Default::default() };
+        store.update_task(task.id, launch()).unwrap();
+        assert!(store.set_worker_steps(task.id, &steps).unwrap());
+        assert!(!store.set_worker_steps(task.id, &steps).unwrap());
+        assert!(store.set_worker_steps(task.id, &steps[..1]).unwrap());
+        let card = store.board_cards().unwrap().pop().unwrap();
+        let target = r#"{"index":0,"text":"集計","status":"inProgress"}"#;
+        store.queue_step_instruction(task.id, "在庫", Some(target), None).unwrap();
+        let stale = target.replace("inProgress", "completed");
+        assert!(store.queue_step_instruction(task.id, "注文", Some(&stale), None).is_err());
+        assert_eq!(store.take_instructions(task.id).unwrap(), ["在庫"]);
+        assert_eq!(card.worker_steps, [step]);
+        assert_eq!(serde_json::to_value(card).unwrap()["workerSteps"][0]["status"], "inProgress");
+        store.update_task(task.id, TaskPatch { status: Some(TaskStatus::Blocked), ..Default::default() }).unwrap();
+        assert!(!store.set_worker_steps(task.id, &steps).unwrap());
+        store.update_task(task.id, launch()).unwrap();
+        assert!(store.board_cards().unwrap()[0].worker_steps.is_empty());
+    }
+
+    #[test]
+    fn status_changes_capture_transitions_only_and_keep_recent_reasons_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        old_db(&path, MIGRATIONS.iter().position(|sql| sql.contains("CREATE TABLE status_changes")).unwrap(), |conn| old_task(conn,"在庫","chat",None));
+        let s = Store::open(&path).unwrap();
+        let task = s.board_cards().unwrap().pop().unwrap();
+        assert!(task.status_changes.is_empty());
+        let id = task.task.id;
+        for i in 0..5 {
+            s.update_task(id,TaskPatch {status:Some(TaskStatus::Running), status_line:Some("確認中".into()),..Default::default()}).unwrap();
+            s.update_task(id,TaskPatch {status:Some(TaskStatus::Blocked), blocker:Some(format!("入荷待ち{i}")),..Default::default()}).unwrap();
+        }
+        s.update_task(id,TaskPatch {status:Some(TaskStatus::Blocked),blocker:Some("条件を再確認".into()),..Default::default()}).unwrap();
+        for _ in 0..110 { s.add_event(id,"tool","検索").unwrap(); }
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        let card = s.board_cards().unwrap().pop().unwrap();
+        let digest = card.status_digest.unwrap();
+        assert_eq!(digest.count,10);
+        assert_eq!(digest.previous,TaskStatus::Todo);
+        let changes = card.status_changes;
+        assert_eq!(changes.len(),6);
+        assert_eq!(changes[0].previous,TaskStatus::Running);
+        assert_eq!(changes[0].current,TaskStatus::Blocked);
+        assert_eq!(changes[0].reason.as_deref(),Some("入荷待ち4"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&changes[0].at).is_ok());
+        assert_eq!(changes[1].reason,None);
+        assert_eq!(changes[4].reason.as_deref(),Some("入荷待ち2"));
+        s.acknowledge_changes(&[digest.through], &[]).unwrap();
+        assert!(s.board_cards().unwrap()[0].status_digest.is_none());
+    }
+
+    #[test]
+    fn digest_acknowledgement_only_clears_displayed_versions_and_never_replies() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_task(new_task("在庫")).unwrap().id;
+        let b = s.create_task(new_task("注文")).unwrap().id;
+        let card = |id| s.board_cards().unwrap().into_iter().find(|c| c.task.id==id).unwrap();
+        assert!(card(a).status_digest.is_none());
+        for id in [a,b] {
+            s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),..Default::default()}).unwrap();
+        }
+        let seen = [a,b].map(|id|card(id).status_digest.unwrap().through);
+        s.update_task(a,TaskPatch {status:Some(TaskStatus::Done),..Default::default()}).unwrap();
+        s.update_task(b,TaskPatch {worker_report:true,brief:Some(ReportBrief {
+            reply:Some("注文2件".into()),..Default::default()
+        }),..Default::default()}).unwrap();
+        let before = card(b);
+        s.acknowledge_changes(&seen, &[]).unwrap();
+        assert_eq!(card(a).status_digest.unwrap().count,2);
+        assert!(card(b).status_digest.is_none());
+        assert_eq!(card(b).task.updated_at,before.task.updated_at);
+        assert_eq!(card(b).status_changes.len(),1);
+        assert_eq!(card(b).unread_replies.unwrap().count,1);
+        s.update_task(b,TaskPatch {status:Some(TaskStatus::Blocked),..Default::default()}).unwrap();
+        let next = card(b).status_digest.unwrap();
+        assert_eq!(next.previous,TaskStatus::Running);
+        assert_eq!(next.count,1);
+    }
+
+    #[test]
+    fn early_follow_up_requires_an_answer_from_the_current_session() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("在庫")).unwrap().id;
+        let session = "opencode:books";
+        s.update_task(id, TaskPatch {
+            status: Some(TaskStatus::Running), session_id: Some(session.into()), ..Default::default()
+        }).unwrap();
+        s.queue_instruction(id, "入荷数は？").unwrap();
+        let (event, _) = s.claim_steer(id, session).unwrap().unwrap();
+        assert!(!s.steer_answered(id, event, session).unwrap());
+        assert!(s.confirm_steer_receipt(id, event, session).unwrap());
+        assert!(!s.steer_answered(id, event, session).unwrap());
+        s.update_task(id, TaskPatch {
+            status: Some(TaskStatus::Running), worker_report: true,
+            brief: Some(ReportBrief { reply: Some("3冊".into()), ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        assert!(s.steer_answered(id, event, session).unwrap());
+        assert!(!s.steer_answered(id, event+1, session).unwrap());
+        assert!(!s.steer_answered(id+1, event, session).unwrap());
+        assert!(!s.steer_answered(id, event, "opencode:other").unwrap());
+        s.update_task(id, TaskPatch { session_id: Some("opencode:other".into()), ..Default::default() }).unwrap();
+        assert!(!s.steer_answered(id, event, session).unwrap());
+    }
+
+    #[test]
+    fn recent_answers_keep_the_latest_context_for_five_distinct_questions() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("在庫")).unwrap().id;
+        let other = s.create_task(new_task("注文")).unwrap().id;
+        for n in 0..5 {
+            s.record_answer(id,&format!("棚{n}"),"書籍").unwrap();
+        }
+        for _ in 0..20 { s.record_answer(id,"倉庫は？","東側").unwrap(); }
+        let brief = ReportBrief {
+            evidence: Some("棚卸し中".into()), next_step: Some("再集計".into()),
+            reply: Some("別の返答".into()),
+            choices: vec![DecisionChoice { label:"西側".into(), consequence:"明日集計".into(), recommended:false }],
+            ..Default::default()
+        };
+        s.record_answer_with_context(id,"倉庫は？","1番",Some(&brief)).unwrap();
+        s.record_answer(other,"倉庫は？","北側").unwrap();
+        let answers = s.recent_answers(id).unwrap();
+        assert_eq!(answers.len(),5);
+        assert_eq!(answers[4]["question"],"棚1");
+        assert_eq!(answers[0]["answer"],"1番");
+        assert_eq!(answers[0]["previousReport"]["choices"][0]["label"],"西側");
+        assert_eq!(answers[0]["previousReport"]["nextStep"],"再集計");
+        assert!(answers[0]["previousReport"].get("reply").is_none());
+        assert!(answers[1]["previousReport"].is_null());
+        let events = s.events_with_replies(id,1,true).unwrap();
+        let newest = events.iter().find(|e| e.text=="自分: 1番").unwrap();
+        assert!(newest.later_answer_id.is_none());
+        assert_eq!(events.iter().filter(|e| e.later_answer_id==Some(newest.id)).count(),15);
+        assert_eq!(events.iter().filter(|e| e.answered_question.is_some() && e.later_answer_id.is_none()).count(),5);
+        s.record_answer(id,"倉庫は？","未定").unwrap();
+        assert!(s.recent_answers(id).unwrap()[0]["previousReport"].is_null());
+    }
+
+    #[test]
+    fn previous_answer_matches_the_current_question_only_and_never_crosses_tasks() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("集計")).unwrap().id;
+        let other = s.create_task(new_task("注文")).unwrap().id;
+        let ask = |q: &str| {
+            s.update_task(id, TaskPatch {status: Some(TaskStatus::NeedsYou), needs: Some(q.into()), ..Default::default()}).unwrap();
+            s.board_cards().unwrap().into_iter().find(|c| c.task.id==id).unwrap().previous_answer
+        };
+        s.record_answer(id,"倉庫は？","東側").unwrap();
+        let prior = ReportBrief {
+            reported_at: now_rfc3339(), evidence: Some("東側は棚卸中".into()), next_step: Some("在庫を確認".into()),
+            choices: vec![], verification: vec![], reply: Some("別の返信".into()), handoff: false,
+        };
+        s.record_answer_with_context(id,"倉庫は？","西側",Some(&prior)).unwrap();
+        s.record_answer(other,"倉庫は？","北側").unwrap();
+        assert_eq!(ask("倉庫は？").as_deref(),Some("西側"));
+        let version = s.get_task(id).unwrap().unwrap().updated_at;
+        let matched = s.matching_answer(id, &version).unwrap().unwrap();
+        assert_eq!(matched["answer"], "西側");
+        let context = s.board_cards().unwrap().into_iter().find(|c| c.task.id==id).unwrap().previous_context.unwrap();
+        assert_eq!(context["report"], matched["previousReport"]);
+        assert_eq!(context["at"], matched["at"]);
+        assert_eq!(context["report"]["evidence"], "東側は棚卸中");
+        assert!(context["report"].get("reply").is_none());
+        assert_eq!(s.matching_answer(id, "別の版").unwrap(), None);
+        assert_eq!(ask("倉庫と棚は？"),None);
+        assert_eq!(s.matching_answer(id, &s.get_task(id).unwrap().unwrap().updated_at).unwrap(), None);
+        s.record_answer(id, "倉庫と棚は？", "西側の一段目").unwrap();
+        s.record_answer(id, "倉庫は？", "西側").unwrap();
+        let rows = s.task_effort().unwrap();
+        let row = rows.iter().find(|r| r.task_id == id).unwrap();
+        assert_eq!((row.replies, row.repeated_questions), (4, 2));
+        assert_eq!(rows.iter().find(|r| r.task_id == other).unwrap().repeated_questions, 0);
+    }
+
+    #[test]
+    fn guide_receipts_are_bound_per_question_at_reply_and_survive_new_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let s = Store::open(&path).unwrap();
+        let task = s.create_task(new_task("集計")).unwrap().id;
+        let other = s.create_task(new_task("注文")).unwrap().id;
+        let launch = |id, active| s.update_task(id, TaskPatch {status:Some(TaskStatus::Running),
+            pstack_active:Some(active),pstack_via_mcp:true,..Default::default()}).unwrap();
+        let ask = |guide| s.queue_step_instruction(task,"説明してください",None,Some(guide)).unwrap();
+        let reply = || {
+            s.take_instructions(task).unwrap();
+            let brief = ReportBrief { reply:Some("確認しました".into()), ..Default::default() };
+            s.update_task(task,TaskPatch {worker_report:true,reply_to_ids:Some(s.pending_reply_ids(task).unwrap()),brief:Some(brief),..Default::default()}).unwrap();
+        };
+        launch(other,true);
+        s.record_guide(other,"blast-radius",false).unwrap();
+        launch(task,true);
+        s.record_guide(task,"why",false).unwrap();
+        ask("why");
+        ask("ketchup");
+        ask("blast-radius");
+        s.record_guide(task,"ketchup",false).unwrap();
+        reply();
+        s.record_guide(task,"blast-radius",false).unwrap();
+        launch(task,true);
+        ask("why");
+        reply();
+        s.record_guide(task,"why",false).unwrap();
+        ask("why");
+        launch(task,false);
+        reply();
+        for _ in 0..28 { s.add_event(task,"progress","確認").unwrap(); }
+        drop(s);
+        let reopened = Store::open(&path).unwrap();
+        let events = reopened.events_with_replies(task,1,true).unwrap();
+        let questions:Vec<_> = events.iter().filter(|e| e.requested_guide.is_some()).collect();
+        assert_eq!(questions.len(),5);
+        assert!(questions[0].guide_event_id.unwrap()<questions[0].id);
+        assert!(questions[1].guide_event_id.unwrap()>questions[1].id);
+        assert!(questions[..2].iter().all(|q| q.guide_at.is_some()));
+        assert_eq!(questions[0].reply_event_id,questions[1].reply_event_id);
+        assert!(questions[2..].iter().all(|q| q.guide_event_id.is_none() && q.guide_at.is_none()));
+    }
+
+    #[test]
+    fn unread_replies_survive_restart_link_questions_and_only_clear_through_displayed_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let s = Store::open(&path).unwrap();
+        let task = s.create_task(new_task("在庫確認")).unwrap().id;
+        let other = s.create_task(new_task("注文")).unwrap().id;
+        let reply = |id, text: &str| {
+            s.update_task(id, TaskPatch {status:Some(TaskStatus::Running), ..Default::default()}).unwrap();
+            s.queue_instruction(id,"何冊？").unwrap();
+            s.take_instructions(id).unwrap();
+            let brief = ReportBrief {
+                handoff:false, verification:Vec::new(), reported_at:now_rfc3339(),
+                evidence:None, reply:Some(text.into()), next_step:None, choices:vec![],
+            };
+            s.update_task(id,TaskPatch {worker_report:true,brief:Some(brief),..Default::default()}).unwrap();
+            s.list_events(id,1).unwrap().last().unwrap().id
+        };
+        let first = reply(task,"3冊です");
+        let second = reply(task,"追加で2冊です");
+        let foreign = reply(other,"4冊です");
+        for _ in 0..25 { s.add_event(task,"progress","確認").unwrap(); }
+        let updated = s.get_task(task).unwrap().unwrap().updated_at;
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        let unread = |id| s.board_cards().unwrap().into_iter().find(|t| t.task.id==id).unwrap().unread_replies;
+        s.read_replies(task,foreign).unwrap();
+        let summary = unread(task).unwrap();
+        assert_eq!((summary.first_id,summary.last_id,summary.count),(first,second,2));
+        assert_eq!(summary.preview,"追加で2冊です");
+        let events = s.events_with_replies(task,1,true).unwrap();
+        assert!(events.iter().any(|e|e.id==first));
+        assert!(events.iter().any(|e|e.reply_event_id==Some(first)));
+        s.read_replies(task,first).unwrap();
+        s.read_replies(task,first).unwrap();
+        assert_eq!(unread(task).unwrap().first_id,second);
+        s.read_replies(task,second).unwrap();
+        assert!(unread(task).is_none());
+        assert_eq!(unread(other).unwrap().count,1);
+        assert_eq!(s.get_task(task).unwrap().unwrap().updated_at,updated);
+    }
+
+    #[test]
+    fn repeated_checks_summarize_transitions_without_consuming_newer_or_status_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("digest.db");
+        let s = Store::open(&path).unwrap();
+        let id = s.create_task(NewTask {title:"在庫".into(),..Default::default()}).unwrap().id;
+        s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),..Default::default()}).unwrap();
+        let mut worker = crate::observed::Observer::default();
+        let mut record = |s: &Store, arg: &str, code| {
+            let slots = worker.observe(&crate::stream::StreamEvent::CommandEnd {
+                command:format!("pytest {arg}"), cwd:"shop".into(), failed:code!=0, exit_code:Some(code),
+                overlapped_edit:false,
+            }).unwrap();
+            s.record_checks(id,&slots).unwrap();
+            s.record_checks(id,&slots).unwrap();
+        };
+        let card = |s: &Store| s.board_cards().unwrap().remove(0);
+        record(&s,"orders",1);
+        record(&s,"orders",0);
+        record(&s,"inventory",1);
+        assert!(card(&s).check_digest.is_none());
+        record(&s,"inventory",1);
+        let first = card(&s).check_digest.unwrap();
+        assert_eq!((first.failures, first.recoveries),(1,0));
+        assert!(!first.recovered);
+        assert_eq!(first.label,"pytest #2");
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        record(&s,"inventory",1);
+        assert_eq!(card(&s).check_digest.unwrap().through,first.through);
+        record(&s,"inventory",0);
+        s.acknowledge_changes(&[], &[first.through]).unwrap();
+        let next = card(&s).check_digest.unwrap();
+        assert!(next.recovered && next.through > first.through);
+        assert_eq!((next.failures,next.recoveries),(1,1));
+        s.acknowledge_changes(&[], &[next.through]).unwrap();
+        assert!(card(&s).check_digest.is_none());
+        assert!(card(&s).status_digest.is_some());
+        record(&s,"inventory",0);
+        assert!(card(&s).check_digest.is_none());
+        record(&s,"inventory",1);
+        record(&s,"inventory",1);
+        let status = card(&s).status_digest.unwrap().through;
+        s.acknowledge_changes(&[status], &[]).unwrap();
+        assert_eq!(card(&s).check_digest.unwrap().failures,1);
+        assert!(card(&s).status_digest.is_none());
+    }
+
+    #[test]
+    fn failure_conditions_migration_preserves_legacy_reports_and_retired_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failures.db");
+        let before = MIGRATIONS.iter().position(|sql| sql.contains("RENAME TO previous_failures")).unwrap();
+        old_db(&path,before,|conn| {
+            old_task(conn,"在庫","chat",None);
+            conn.execute_batch("INSERT INTO reported_failures SELECT 7,id,'在庫','不足','a' FROM tasks;
+                INSERT INTO reported_failures SELECT 15,id,'注文','不足','b' FROM tasks;
+                DELETE FROM reported_failures WHERE id=15;").unwrap();
+        });
+        let s = Store::open(&path).unwrap();
+        let board = s.board_cards().unwrap().remove(0);
+        assert_eq!(board.open_failures[0].id,7);
+        assert!(board.open_failures[0].check_id.is_none());
+        let id = board.task.id;
+        s.reject_verification(id,"再確認",&[Verification {method:"注文".into(),outcome:VerificationOutcome::Failed,
+            observation:"不足".into(),check_id:None,guide:None}]).unwrap();
+        assert!(s.open_failures(id).unwrap()[0].id > 15);
+    }
+
+    #[test]
+    fn opening_an_existing_board_preserves_tasks_and_keeps_latest_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        old_db(&path, MIGRATIONS.len() - 1, |conn| old_task(conn, "注文", "chat", None));
+        let s = Store::open(&path).unwrap();
+        let t = s.board_cards().unwrap().pop().unwrap().task;
+        assert_eq!(t.title, "注文");
+        assert!(t.brief.is_none());
+        let brief = ReportBrief {
+            handoff: false,
+            verification: Vec::new(),
+            reported_at: now_rfc3339(), evidence: Some("出荷票を確認".into()),
+            reply: None, next_step: None, choices: vec![],
+        };
+        s.update_task(t.id, TaskPatch { brief: Some(brief.clone()), ..Default::default() }).unwrap();
+        drop(s);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_task(t.id).unwrap().unwrap().brief, Some(brief));
+    }
+
+    #[test]
+    fn board_discloses_wait_conditions_without_worker_instructions() {
+        let s = store();
+        let t = s.create_task(new_task("注文")).unwrap();
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        let watch = Watch { url: "https://github.com/acme/book/pull/1".into(), until: WatchUntil::ChecksPassed };
+        s.set_watch(t.id, Some(&watch)).unwrap();
+        assert!(card().watch.is_none());
+        s.update_task(t.id, TaskPatch { status: Some(TaskStatus::Blocked), ..Default::default() }).unwrap();
+        assert_eq!(card().watch, Some(watch));
+        s.queue_work(t.id, "worker", "internal-context").unwrap();
+        let at = now_rfc3339();
+        s.set_not_before(t.id, Some(at.clone())).unwrap();
+        let json = serde_json::to_value(card()).unwrap();
+        assert_eq!(json["id"], t.id);
+        assert_eq!(json["retryAt"], at);
+        assert_eq!(json["queued"], true);
+        assert!(json["watch"].is_null() && !json.to_string().contains("internal-context"));
+        s.update_task(t.id, TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+        assert!(!card().queued && card().retry_at.is_none());
+    }
+
+    #[test]
     fn create_task_applies_defaults() {
         let s = store();
         let t = s.create_task(new_task("  レビュー対応  ")).unwrap();
@@ -1431,6 +3832,83 @@ mod tests {
             created_at: now_rfc3339(),
             decided_at: None,
         }
+    }
+
+    #[test]
+    fn effort_separates_interventions_after_an_operation_issue_from_earlier_work() {
+        use crate::stream::ToolOutcome;
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("棚卸し")).unwrap().id;
+        let launch = || s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,..Default::default()}).unwrap();
+        let effort = || s.task_effort().unwrap().remove(0);
+        launch();
+        s.add_event(id,"instruction","在庫を確認").unwrap();
+        let mut prior = approval("before");
+        prior.status = ApprovalStatus::Allowed;
+        prior.decided_at = Some("2020-01-01T00:00:00Z".into());
+        s.insert_approval(&prior).unwrap();
+        s.add_event(id,"result","以前の結果").unwrap();
+        let starts = [s.begin_tool(id,"集計",true).unwrap(),s.begin_tool(id,"照合",true).unwrap()];
+        s.present_operations(id).unwrap();
+        s.finish_tool(id,starts[0],ToolOutcome::Failed).unwrap();
+        s.finish_tool(id,starts[1],ToolOutcome::Cancelled).unwrap();
+        s.finish_tool(id,starts[1],ToolOutcome::Cancelled).unwrap();
+        assert_eq!(effort().operation_incidents,2);
+        assert!(effort().result_at.is_none());
+        assert!(!effort().assisted_since_issue);
+        let ids = s.open_operations(id).unwrap().into_iter().map(|v|v["id"].as_i64().unwrap()).collect();
+        s.update_task(id,TaskPatch {status:Some(TaskStatus::Done),worker_report:true,reviewed_operation_ids:ids,
+            brief:Some(ReportBrief {evidence:Some("差分なし".into()),..Default::default()}),..Default::default()}).unwrap();
+        assert_eq!(effort().operation_reconciliations,2);
+        assert!(effort().result_at.is_none());
+        let result = s.add_event(id,"result","新しい結果").unwrap();
+        assert_eq!(effort().result_at,Some(result.at));
+        launch();
+        for _ in 0..80 { s.add_event(id,"tool","表示").unwrap(); }
+        assert_eq!(s.events_with_replies(id,1,true).unwrap().iter().filter(|e|e.kind=="operation_reconciled").count(),2);
+        assert_eq!(effort().operation_reconciliations,2);
+        assert!(!effort().assisted_since_issue);
+        s.insert_approval(&approval("after")).unwrap();
+        s.decide_approval("after",ApprovalStatus::Denied,None).unwrap();
+        assert!(effort().assisted_since_issue);
+        assert_eq!(effort().decisions,2);
+        let other = s.create_task(new_task("書棚")).unwrap().id;
+        s.add_event(other,"operation_issue","取消").unwrap();
+        s.add_event(other,"withdrawn_instruction","確認").unwrap();
+        let row = || s.task_effort().unwrap().into_iter().find(|r|r.task_id==other).unwrap();
+        assert!(!row().assisted_since_issue);
+        s.add_event(other,"handoff","確認").unwrap();
+        assert!(row().assisted_since_issue);
+    }
+
+    #[test]
+    fn effort_counts_ticket_actions_once_even_when_history_is_long() {
+        let s = store();
+        let task = s.create_task(new_task("在庫を調べる")).unwrap();
+        let other = s.create_task(new_task("注文")).unwrap();
+        let human = s.create_task(NewTask { executor: Some(Executor::Human), ..new_task("店頭") }).unwrap();
+        for (id, status) in [("a", ApprovalStatus::Allowed), ("b", ApprovalStatus::Denied), ("c", ApprovalStatus::Expired), ("d", ApprovalStatus::Pending)] {
+            s.insert_approval(&Approval { task_id: Some(task.id), ..approval(id) }).unwrap();
+            if status != ApprovalStatus::Pending { s.set_approval_status(id, status).unwrap(); }
+        }
+        for (kind, text) in [
+            ("note", "自分: 在庫"), ("instruction", "注文"), ("withdrawn_instruction", "本"), ("note", "作業記録"),
+            ("approval", "許可"), ("handoff", "確認"), ("retry", "再試行"), ("retry", "再試行"),
+            ("push", "進行"), ("unblock", "再開"), ("status", "停止: 中断"), ("status", "実行中 → 完了（手動）"),
+            ("retry_instruction", "先送り"), ("missed_instruction", "中止"),
+            ("repeat_read", "書籍"), ("repeat_read", "書籍"), ("revoke_read", "書籍"),
+        ] { s.add_event(task.id, kind, text).unwrap(); }
+        let at = s.add_event(task.id, "result", "結果").unwrap().at;
+        for _ in 0..110 { s.add_event(task.id, "tool", "検索").unwrap(); }
+        let rows = s.task_effort().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.task_id != human.id));
+        assert_eq!(rows.iter().find(|r| r.task_id == other.id).unwrap().decisions, 0);
+        assert!(rows.contains(&TaskEffort {
+            operation_incidents:0, operation_reconciliations:0, assisted_since_issue:false,
+            task_id: task.id, replies: 2, decisions: 2, repeated_paths: 0, repeated_questions: 0, answer_continuations: 0, check_recoveries: 0, repeat_reads: 2, revoked_reads: 1, manual: 2, unsent: 2, handoffs: 1,
+            retries: 2, resumes: 2, result_at: Some(at),
+        }));
     }
 
     #[test]
@@ -1655,6 +4133,37 @@ mod tests {
             params![title, source, phase],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_recovers_only_confirmed_approval_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("before.db");
+        old_db(&path, MIGRATIONS.iter().position(|sql| sql.contains("ADD COLUMN approval_wait_id")).unwrap(), |conn| {
+            for title in ["返答の直後に終了", "新しい質問", "承認中", "同じ文の別の質問"] {
+                old_task(conn, title, "chat", None);
+            }
+            conn.execute_batch("
+                UPDATE tasks SET status='needs_you', needs='承認待ち: 在庫確認';
+                INSERT INTO approvals(id,task_id,requester,tool_name,input,summary,status,created_at)
+                SELECT title,id,'worker','Bash','{}',CASE WHEN id=2 THEN '別の操作' ELSE '在庫確認' END,
+                       CASE WHEN id IN (1,4) THEN 'denied' ELSE 'pending' END,'2026-11-29' FROM tasks;
+                INSERT INTO task_events(task_id,at,kind,text)
+                SELECT id,'2026-11-30','approval',needs FROM tasks WHERE id IN (1,4);
+                INSERT INTO task_events(task_id,at,kind,text) VALUES(4,'2026-12-01','handoff','新しい質問');
+            ").unwrap();
+        });
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.expire_pending_approvals().unwrap(), 2);
+        assert_eq!(store.expire_pending_approvals().unwrap(), 0);
+        for id in [1, 3] {
+            let t = store.get_task(id).unwrap().unwrap();
+            assert_eq!((t.status, t.needs), (TaskStatus::Running, None));
+        }
+        for id in [2, 4] {
+            let t = store.get_task(id).unwrap().unwrap();
+            assert_eq!((t.status, t.needs.as_deref()), (TaskStatus::NeedsYou, Some("承認待ち: 在庫確認")));
+        }
     }
 
     #[test]

@@ -81,7 +81,7 @@ export default function ObHand({ show, snapshot, client, onOpen }: ObHandProps) 
     case "automation":
       return (
         <div className="ob-hand ob-hand-flow">
-          <AutomationView key={show.node ?? ""} snapshot={snapshot} client={client} checks={null} focus={show.node} onOpenDev={() => onOpen({ part: "stages" })} />
+          <AutomationView editingOnly key={show.node ?? ""} snapshot={snapshot} client={client} checks={null} focus={show.node} onOpenDev={() => onOpen({ part: "stages" })} />
         </div>
       );
     case "stages":

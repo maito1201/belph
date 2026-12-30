@@ -266,6 +266,8 @@ pub fn item_fields(stages: &[PhaseRule]) -> Vec<ItemField> {
         f("pr_review", "PR レビューの仕組みが作ったチケット（レビュー・修正）", Some(Tasks), ValueType::Bool),
         f("paused", "人が停止させた", Some(Tasks), ValueType::Bool),
         f("watching", "PR・Issue がマージ・クローズ・CI 成功になるのを待っている（まだ起きていない）", Some(Tasks), ValueType::Bool),
+        f("watch_reviews", "進展がないまま監視結果を再判断させた回数", Some(Tasks), n("回")),
+        f("watch_failed", "PR が未マージで閉じた、CI の成功待ちで失敗した、または監視先を3回続けて取得できなかった", Some(Tasks), ValueType::Bool),
         f("watch_met", "チケットで待つと決めたこと（PR のマージ・Issue のクローズ・CI の成功のどれか）が起きた", Some(Tasks), ValueType::Bool),
         f("waiting_for", "待っている PR・Issue とその状態", Some(Tasks), ValueType::Text),
         f("handed_off", "人に回したあと、人の書き込みも段階の進みもない", Some(Tasks), ValueType::Bool),
@@ -507,6 +509,8 @@ pub fn spec(kind: NodeKind) -> KindSpec {
             vec![port("out", "チケット", Out::Fixed(Flow::Tasks))],
             vec![
                 field("statuses", "状態", FieldKind::Choices { options: STATUSES[..4].to_vec(), default: vec!["needs_you", "blocked"] }),
+                noted(field("refresh_watches", "チケットの監視先だけを GitHub で確認", FieldKind::Bool { default: false }),
+                    "選んだ状態のうち、ブロック中で監視対象の PR・Issue があるチケットだけを確認して流す。対象がない時は通信しない。"),
                 noted(text("note", "チケットに付ける一言", true), "AI エージェントに渡すチケットの why に入る（空ならきっかけの一言）"),
             ],
         ),
@@ -1004,7 +1008,7 @@ pub fn validate(mut wf: Workflow) -> Result<Workflow> {
                 check_rule(n, &r, &info)?;
             }
         }
-        if n.kind == NodeKind::GithubChanges && info.sync_only {
+        if (n.kind == NodeKind::GithubChanges || (n.kind == NodeKind::FindTasks && n.flag("refresh_watches"))) && info.sync_only {
             bail!("{}は GitHub を見るのに時間がかかるので、チケットの出来事の後ろにはつなげません", n.name());
         }
     }
@@ -1531,16 +1535,19 @@ pub fn default_workflow() -> Workflow {
             input("w_tick", "5分ごとの見回り", C0, 180.0),
             n("blocked", K::FindTasks, "ブロックのチケットを全部見る", json!({ "statuses": ["blocked"], "note": "待っていたことが起きたが、担当が AI ではない" }), C1, 180.0),
             n("watch_met", K::Filter, "待っていたマージ・クローズ・CI 成功が起きた？", json!({ "rules": [rule("watch_met", "is_true", off.clone())] }), C2, 180.0),
+            n("watch_failed", K::Filter, "PR が未マージで終了・CI 失敗・監視先の取得不可が継続？", json!({ "rules": [rule("watch_failed", "is_true", off.clone())] }), C3, 340.0),
             n("ai_task", K::Filter, "担当が AI？", json!({ "rules": [rule("executor", "in", json!(["background", "desktop"]))] }), C3, 160.0),
             n("continue_work", K::TaskAction, "続きの指示を決める（待っていたことが起きた）", json!({ "op": "instruct", "instructions": prompts::WORKER_WATCH_PROMPT }), C4, 100.0),
             output("w_continue", "実行役に続きをさせる", C5, 40.0),
-            output("w_human", "担当が AI でない（次の一手を決める）", C5, 180.0),
+            output("w_human", "担当が人・監視条件が崩れた（次の一手を決める）", C5, 180.0),
         ],
     ));
     edges.extend([
         e("w_tick", "out", "blocked"),
         e("blocked", "out", "watch_met"),
         e("watch_met", "yes", "ai_task"),
+        e("watch_met", "no", "watch_failed"),
+        e("watch_failed", "yes", "w_human"),
         e("ai_task", "yes", "continue_work"),
         e("continue_work", "done", "w_continue"),
         e("ai_task", "no", "w_human"),
@@ -1672,7 +1679,7 @@ pub fn default_workflow() -> Workflow {
         "stopped",
         vec![
             n("settled", K::Event, "チケットが要対応・ブロックになった", json!({ "event": "settled", "note": "止まったばかり" }), C0, 40.0),
-            input("st_in", "待っていたことが起きた（担当が人）", C0, 180.0),
+            input("st_in", "監視結果から進め方を見直す", C0, 180.0),
             n(
                 "pushable",
                 K::Filter,
@@ -1690,7 +1697,7 @@ pub fn default_workflow() -> Workflow {
                 C1,
                 120.0,
             ),
-            n("push_cap", K::Filter, "AI が再開させたのが2回未満？", json!({ "rules": [rule("pushes", "lt", json!(2))] }), C2, 100.0),
+            n("push_cap", K::Filter, "再開・監視結果の再判断がそれぞれ2回未満？", json!({ "rules": [rule("pushes", "lt", json!(2)), rule("watch_reviews", "lt", json!(2))] }), C2, 100.0),
             output("st_push", "推進役に判断させる", C3, 40.0),
             n("hand_off", K::TaskAction, "人に回す", json!({ "op": "hand_off" }), C3, 180.0),
         ],
@@ -1819,6 +1826,15 @@ mod tests {
 
     fn part(id: &str, kind: NodeKind, parent: &str) -> Node {
         Node { id: id.into(), kind, title: String::new(), config: Map::new(), x: 0.0, y: 0.0, enabled: true, parent: parent.into() }
+    }
+
+    #[test]
+    fn targeted_watch_must_run_outside_synchronous_event_handlers() {
+        let mut wf = flat();
+        node_mut(&mut wf, "blocked").config.insert("refresh_watches".into(), json!(true));
+        assert!(validate(wf.clone()).unwrap().node("blocked").unwrap().flag("refresh_watches"));
+        wf.edges.push(Edge { from: "settled".into(), port: "out".into(), to: "blocked".into(), to_port: "in".into() });
+        assert!(validate(wf).unwrap_err().to_string().contains("チケットの出来事の後ろにはつなげません"));
     }
 
     #[test]
@@ -2293,6 +2309,6 @@ mod tests {
         if std::env::var("BELPH_WRITE_FIXTURE").is_ok() {
             std::fs::write(&path, &want).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), want, "BELPH_WRITE_FIXTURE=1 cargo test workflow で書き直す");
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n"), want, "BELPH_WRITE_FIXTURE=1 cargo test workflow で書き直す");
     }
 }

@@ -28,7 +28,7 @@ describe("決める4つ", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("変更では、説明の代わりに今の内容を出し、どれも保存済みと出す", () => {
+  it("変更では今の内容を出し、変更のない項目に保存状態を重ねない", () => {
     const now = personalization((p) => {
       p.settings.workProfile = "## 役割\nネット書店の注文 API を開発するバックエンドエンジニア\n\n## ルーチン\n毎週月曜に集計する";
       p.settings.autoPrompts.autonomy = "- CI は最後まで待つ\n- force push しない";
@@ -39,7 +39,7 @@ describe("決める4つ", () => {
     expect(cell("自走方針")).toHaveTextContent("2項目");
     expect(cell("オートメーション")).toHaveTextContent("5分ごと · 全部のステップが有効");
     expect(cell("段階と受け入れ要件")).toHaveTextContent(`${now.settings.phaseRules.length}つの段階 · 受け入れ要件 ${items}項目`);
-    expect(screen.getAllByRole("status").map((s) => s.textContent)).toEqual(["保存済み", "保存済み", "保存済み", "保存済み"]);
+    expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByText("あなたの仕事がどこに来るか")).toBeNull();
   });
 
@@ -57,7 +57,7 @@ describe("決める4つ", () => {
       expect(within(cell(name)).getByLabelText("変えた所")).toBeInTheDocument();
     }
     for (const name of ["業務の説明", "自走方針"]) {
-      expect(within(cell(name)).getByRole("status")).toHaveTextContent("保存済み");
+      expect(within(cell(name)).queryByRole("status")).toBeNull();
       expect(within(cell(name)).queryByLabelText("変えた所")).toBeNull();
     }
   });
@@ -68,7 +68,7 @@ describe("決める4つ", () => {
       { kind: "policy", line: "- force push しない", op: "added" },
       { kind: "stage", phase: "review", field: "cautions" },
     ]);
-    expect(screen.getAllByRole("status").map((s) => s.textContent)).toEqual(["変更あり●", "変更あり●", "保存済み", "変更あり●"]);
+    expect(screen.getAllByRole("status").map((s) => s.textContent)).toEqual(["変更あり●", "変更あり●", "変更あり●"]);
   });
 });
 

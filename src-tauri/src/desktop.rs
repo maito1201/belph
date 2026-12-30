@@ -269,6 +269,7 @@ async fn delegate_inner(core: &SharedCore, task_id: i64, brief: &Brief) -> Resul
             sid
         }
     };
+    crate::taskdiff::remember_baseline(core, task_id, &cwd);
     let pid = ensure_held(core, &sid, &cwd).await?;
     let settings = core.store.get_settings()?;
     // 受け入れ要件の対象リポジトリを report の確かめと揃えるため、解決済みの作業ディレクトリで指示書を作る
@@ -285,6 +286,7 @@ async fn delegate_inner(core: &SharedCore, task_id: i64, brief: &Brief) -> Resul
         task_id,
         TaskPatch {
             executor: Some(Executor::Desktop),
+            pstack_active: matches!(brief, Brief::Start(_)).then_some(poteto_mode.is_some()),
             status: Some(TaskStatus::Running),
             status_line: Some(line.into()),
             needs: Some(String::new()),
@@ -751,6 +753,7 @@ pub(crate) fn parse_judgement(stdout: &str) -> Result<(Judgement, f64)> {
         blocker: text("blocker"),
         result: text("result"),
         phase: None,
+        brief: None,
         phase_note: None,
     };
     Ok((Judgement::Report(report), cost))
@@ -863,6 +866,12 @@ pub(crate) fn apply_judgement(core: &SharedCore, task: &Task, judgement: Judgeme
     // 工程の決まりに従うタスクは、受け入れ要件が受け取られた報告（mcp の report）でしか完了にしない。
     // 会話が「完了」と言って止まっただけなら、受け入れ要件を付けて報告し直すよう促す
     let judgement = match judgement {
+        Judgement::Report(r) if r.state == TaskStatus::Done && task.pstack_active => {
+            Judgement::Stalled {
+                status_line: "実行役の検証報告待ち".into(),
+                nudge: format!("チケット #{id} の完了報告では task_id={id} を指定してください。{} 受け入れ要件がある場合は acceptance も付けてください。", prompts::VERIFICATION_NUDGE),
+            }
+        }
         Judgement::Report(r) if r.state == TaskStatus::Done && crate::phases::governed(task) => {
             Judgement::Stalled { status_line: "受け入れ要件の報告待ち".into(), nudge: prompts::acceptance_nudge(id, true) }
         }
@@ -884,6 +893,7 @@ pub(crate) fn apply_judgement(core: &SharedCore, task: &Task, judgement: Judgeme
                     blocker: None,
                     result: None,
                     phase: None,
+                    brief: None,
                     phase_note: None,
                 }
             } else {
@@ -994,6 +1004,7 @@ not json"#;
                 blocker: None,
                 result: None,
                 phase: None,
+                brief: None,
                 phase_note: None,
             })
         );
@@ -1364,6 +1375,7 @@ esac"#,
                 blocker: None,
                 result: Some("PR を出した".into()),
                 phase: None,
+                brief: None,
                 phase_note: None,
             })
         };

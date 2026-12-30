@@ -59,31 +59,23 @@ export default function ObFour({ now, catalog, mode, changed, onOpen }: ObFourPr
   const edited = new Set(changed.map(cellOf));
   return (
     <div className="ob-center">
-      <div className="ob-w760 ob-pos ob-four">
+      <div className="ob-w760 ob-pos ob-four" role={onOpen ? "navigation" : undefined} aria-label={onOpen ? "章" : undefined}>
         {FOUR.map(([name, note], i) => (
           <section
             key={name}
             className="settings-section"
             data-k={`f${i}`}
             aria-label={name}
-            data-in="in"
+            data-in={onOpen ? undefined : "in"}
             style={{ "--d": `${320 + i * 140}ms` } as CSSProperties}
           >
-            <span className="num ob-no">{i + 1}</span>
+            {!onOpen && <span className="num ob-no">{i + 1}</span>}
             <h3>{name}</h3>
             <p className="settings-note">{summary ? summary[i] : note}</p>
-            {summary && (
+            {summary && edited.has(i) && (
               <span className="settings-status" role="status">
-                {edited.has(i) ? (
-                  <>
-                    変更あり
-                    <span className="settings-edited" aria-label="変えた所">
-                      ●
-                    </span>
-                  </>
-                ) : (
-                  "保存済み"
-                )}
+                変更あり
+                <span className="settings-edited" aria-label="変えた所">●</span>
               </span>
             )}
             {/* 項目の全体を覆う。押すと、その設定を手で直せる画面が開く */}

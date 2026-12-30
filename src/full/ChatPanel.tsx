@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 import type { ChatMessage } from "../api/types";
-import { ArrowUp, LoaderCircle } from "lucide-react";
+import { ArrowUp, LoaderCircle, X } from "lucide-react";
 import BelphMark from "../components/BelphMark";
 import Message from "./ChatMessage";
 import "./chat.css";
@@ -14,6 +14,8 @@ export interface ChatPanelProps {
   streaming: string;
   busy: boolean;
   draft: string;
+  sending?: boolean;
+  consultation?: { id: number; title?: string; close(): void };
   onDraftChange(text: string): void;
   /** 入力欄の文章を送る（空なら何もしない） */
   onSubmit(): void;
@@ -28,8 +30,9 @@ export function isSendKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
 }
 
 export default function ChatPanel(props: ChatPanelProps) {
-  const { messages, streaming, busy, draft, onDraftChange, onSubmit, inputRef, error } = props;
+  const { messages, streaming, busy, draft, sending, consultation, onDraftChange, onSubmit, inputRef, error } = props;
   const logRef = useRef<HTMLDivElement>(null);
+  const destination = useId();
 
   // 新着・書きかけが増えたら一番下へ（200件で頭打ちになっても気づけるよう、件数ではなく最後の id を見る）
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
@@ -44,7 +47,7 @@ export default function ChatPanel(props: ChatPanelProps) {
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, MAX_INPUT_HEIGHT)}px`;
-  }, [draft, inputRef]);
+  }, [draft, inputRef, consultation?.id]);
 
 
   return (
@@ -68,7 +71,7 @@ export default function ChatPanel(props: ChatPanelProps) {
         {messages.length === 0 && !streaming && (
           <div className="chat-empty">
             <BelphMark mood="sleeping" size={20} />
-            <p>タスクの追加・着手・状況確認を依頼できます。</p>
+            <p>進めたい仕事を下の入力欄に書いてください。</p>
           </div>
         )}
         {messages.map((m) => (
@@ -101,8 +104,10 @@ export default function ChatPanel(props: ChatPanelProps) {
           }}
         >
           <textarea
+            key={consultation?.id ?? "general"}
             ref={inputRef}
             rows={1}
+            readOnly={sending}
             value={draft}
             onChange={(e) => onDraftChange(e.target.value)}
             onKeyDown={(e) => {
@@ -110,14 +115,26 @@ export default function ChatPanel(props: ChatPanelProps) {
               e.preventDefault();
               onSubmit();
             }}
-            placeholder="アシスタントに依頼"
+            placeholder={sending ? "送信中" : consultation ? "相談内容を入力" : "アシスタントに依頼"}
             aria-label="アシスタントへのメッセージ"
+            aria-describedby={consultation && destination}
           />
           <div className="composer-foot">
-            <span className="composer-hint">
-              <kbd>Enter</kbd> 送信 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 改行
-            </span>
-            <button type="submit" className="send-btn" disabled={!draft.trim()} aria-label="送信">
+            {consultation ? (
+              <span className="composer-target">
+                <span id={destination} title={consultation.title}>
+                  <span className="num">#{consultation.id}</span> {consultation.title || "チケットの相談"}
+                </span>
+                <button type="button" className="icon-btn" aria-label="一般の相談に戻る" title="一般の相談に戻る" onClick={consultation.close}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </span>
+            ) : (
+              <span className="composer-hint">
+                <kbd>Enter</kbd> 送信 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 改行
+              </span>
+            )}
+            <button type="submit" className="send-btn" disabled={sending || !draft.trim()} aria-label="送信">
               <ArrowUp width={14} height={14} aria-hidden="true" />
             </button>
           </div>

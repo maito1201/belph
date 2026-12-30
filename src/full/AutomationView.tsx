@@ -13,6 +13,7 @@ import { lineOf, nodeAt, playbackOf, useRuns } from "./runs";
 import { useAction } from "./useAction";
 import {
   CATEGORIES,
+  compactName,
   CATEGORY_LABEL,
   childrenOf,
   curve,
@@ -34,6 +35,7 @@ import {
   sameEdge,
   summarize,
   wireFlow,
+  withWatchBranch,
 } from "./workflowGraph";
 import "./automation.css";
 
@@ -103,13 +105,14 @@ export interface AutomationViewProps {
   onOpenDev(): void;
   /** 最初に選んでおくノード。そのノードがある階層を開く */
   focus?: string;
+  editingOnly?: boolean;
 }
 
 /**
  * オートメーションの図: Automaton Engine が何を起点に何をするかを見て、組み替える。
  * 図は階層になっていて、1度に1つの階層だけを出す。ファンクションを開くと、その中の図に入る
  */
-export default function AutomationView({ snapshot, client, checks, onOpenDev, focus }: AutomationViewProps) {
+export default function AutomationView({ snapshot, client, checks, onOpenDev, focus, editingOnly = false }: AutomationViewProps) {
   // 段階を踏んでいる進行中の仕事の数（段階の並びは仕事ごとに違うので、段階ごとには数えない）
   const staged = buildPipeline(snapshot.tasks, snapshot.settings.phaseRules, checks).open.length;
   const { workflowCatalog, defaultWorkflow, engine } = snapshot;
@@ -187,15 +190,18 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const leaving = useRef<Leaving | null>(null);
   const endDive = useRef<(() => void) | null>(null);
 
+  const overviewMode = useRef(false);
   const fitAll = (): View | null => {
     if (!here.length) return null;
     const x = Math.min(...here.map((n) => n.x));
     const y = Math.min(...here.map((n) => n.y));
-    return fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y });
+    return fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y }, !overviewMode.current && !!level);
   };
-  // 階層を開いた時と図を入れ替えた時は、全体を出して順番を見渡せるようにする（ノードを動かしている間は変えない）
+  // 階層を開いた時は工程名の読める倍率で表示する。ノードを動かす間は倍率を保つ。
   // ファンクションを出入りした時は、そのノードの中へ潜る・外へ戻る動きでつなぐ
   useLayoutEffect(() => {
+    if (areaRef.current) areaRef.current.scrollTop = areaRef.current.scrollLeft = 0;
+    overviewMode.current = !!level && !focus;
     const to = fitAll();
     const from = leaving.current;
     leaving.current = null;
@@ -213,13 +219,22 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     endDive.current = playDive({ dir: from.into ? "in" : "out", area, canvas, ghost: from.ghost, node, outer, inner: from.into ? to : from.view });
   }, [level, replaced]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => endDive.current?.(), []);
-  // ログを開け閉めして図の枠の高さが変わったら、全体を出し直す
-  const fitted = useRef(logOpen);
+  // パネル、ログ、ウィンドウのリサイズで見える領域が変わった時だけ再配置する。
+  const fitRef = useRef(fitAll);
+  useLayoutEffect(() => { fitRef.current = fitAll; });
   useLayoutEffect(() => {
-    if (fitted.current === logOpen) return;
-    fitted.current = logOpen;
-    fitAll();
-  }, [logOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+    const area = areaRef.current;
+    if (!area || typeof ResizeObserver === "undefined") return;
+    let { clientWidth: w, clientHeight: h } = area;
+    const observer = new ResizeObserver(() => {
+      if (area.clientWidth === w && area.clientHeight === h) return;
+      w = area.clientWidth;
+      h = area.clientHeight;
+      fitRef.current();
+    });
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, []);
 
   // 選んだノードが、開いた設定パネルの裏や枠の外に隠れないようにする
   const selectedId = selected?.type === "node" ? selected.id : null;
@@ -244,6 +259,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     const n = node(id);
     if (n) leave(rectOf(n), null);
     setHoveredId(null);
+    if (window.innerHeight < 680) setLogOpen(false);
     setPath([...open, id]);
     setSelected(null);
     setMenuOpen(false);
@@ -251,6 +267,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const goTo = (depth: number) => {
     leave(null, open[depth]);
     setHoveredId(null);
+    if (!depth) setLogOpen(true);
     setPath(open.slice(0, depth));
     setSelected(null);
   };
@@ -285,8 +302,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     let i = 1;
     while (taken.has(`${kind}_${i}`)) i++;
     // 今見えている所の左上に置く
-    const x = Math.max(0, Math.round((40 - view.x) / view.z / GRID) * GRID);
-    let y = Math.max(0, Math.round((60 - view.y) / view.z / GRID) * GRID);
+    const x = Math.max(0, Math.round((40 + (areaRef.current?.scrollLeft ?? 0) - view.x) / view.z / GRID) * GRID);
+    let y = Math.max(0, Math.round((60 + (areaRef.current?.scrollTop ?? 0) - view.y) / view.z / GRID) * GRID);
     // ほかのノードに重ならない所まで下へずらす
     const covered = () => here.some((n) => Math.abs(n.x - x) < NODE_W + 16 && y < n.y + heightOf(n) + 16 && n.y < y + NODE_H + 16);
     while (covered()) y += GRID * 6;
@@ -411,6 +428,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const levelNode = level ? node(level) : undefined;
   const crumbs = [ROOT, ...open.map(label)];
   const panelOpen = selected !== null || helpOpen;
+  const watchDraft = !level && menuOpen ? withWatchBranch(draft, defaultWorkflow) : null;
 
   return (
     <div className={`automation${panelOpen ? " has-panel" : ""}`}>
@@ -423,6 +441,16 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             </button>
             {menuOpen && (
               <div className="wf-menu" role="menu" aria-label="追加するノード">
+                {watchDraft && <div role="group" aria-label="監視と再開">
+                  <p className="wf-menu-head">5分ごとにチケットの監視先だけを確認</p>
+                  <button type="button" role="menuitem" className="wf-menu-item" onClick={() => {
+                    update(() => watchDraft);
+                    setPath(["organize", "waiting"]);
+                    setMenuOpen(false);
+                    setSelected(null);
+                    setReplaced((n) => n + 1);
+                  }}>PR・Issue の監視と自動再開を追加</button>
+                </div>}
                 {CATEGORIES.map((c) => (
                   <div key={c} role="group" aria-label={CATEGORY_LABEL[c]}>
                     <p className="wf-menu-head">{CATEGORY_LABEL[c]}</p>
@@ -446,9 +474,13 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             <CircleHelp width={14} height={14} aria-hidden="true" />
             この図について
           </button>
-          <button type="button" className="btn btn-ghost btn-s" onClick={fitAll}>
+          <button type="button" className="btn btn-ghost btn-s" onClick={() => {
+            overviewMode.current = !level || view.z >= 0.85;
+            if (level && overviewMode.current && window.innerHeight < 680) setLogOpen(false);
+            fitAll();
+          }}>
             <Maximize width={14} height={14} aria-hidden="true" />
-            全体を表示
+            {level && view.z < 0.85 ? "原寸で表示" : "全体を表示"}
           </button>
           <span className="wf-spacer" />
           <span className="settings-status" role="status">
@@ -486,25 +518,26 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           </p>
         )}
         <div
-          className="wf-scroll wf-area"
+          className={view.scrollable ? "wf-scroll wf-area is-scrollable" : "wf-scroll wf-area"}
           ref={areaRef}
           style={{ backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${20 * view.z}px ${20 * view.z}px` }}
           onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => (setSelected(null), setPickedId(null)))}
           onPointerDownCapture={() => endDive.current?.()}
           onWheelCapture={() => endDive.current?.()}
         >
-          <div className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
+          <div data-zoom={(level && view.z < 0.85) || view.z < 0.47 ? "small" : view.z < 1 ? "compact" : "normal"} className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
             <svg className="wf-edges" width={width} height={height} aria-hidden="true">
-              {draft.edges.map((e) => {
+              {draft.edges.map((e, edgeIndex) => {
                 const a = here.find((n) => n.id === e.from);
                 const b = here.find((n) => n.id === e.to);
                 if (!a || !b) return null;
                 const p = outPoint(a, e.port);
                 const q = inPoint(draft, b, e.toPort, specs);
                 const d = curve(p.x, p.y, q.x, q.y);
-                // 出口が2つ以上ある部品は、線にどの出口かを添える（ファンクションはカードの中に出口の名前を出す）
+                // 同じ出口から分岐する線には出口名を一度だけ描く。
                 const outs = outPorts(draft, a, specs);
-                const showLabel = outs.length > 1 && a.kind !== "function";
+                const showLabel = view.z >= 1 && outs.length > 1 && a.kind !== "function"
+                  && draft.edges.findIndex(edge => edge.from === e.from && edge.port === e.port) === edgeIndex;
                 const isSel = selected?.type === "edge" && sameEdge(selected.edge, e);
                 const off = !a.enabled || !b.enabled;
                 return (
@@ -537,10 +570,14 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               const outs = outPorts(draft, n, specs);
               const h = heightOf(n);
               const name = nameOf(n, s);
+              const hint = doing?.join("\n") ?? (n.kind === "stages" ? "段階を踏んでいる仕事 " + staged + "件" : summarize(draft, n, s, workflowCatalog));
+              const overview = !!level && view.z < 0.85;
               return (
                 <div
                   key={n.id}
                   data-node-id={n.id}
+                  title={name + "\n" + hint}
+                  aria-description={hint}
                   className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}${live?.running ? " is-running" : ""}${trace?.nodes.has(n.id) ? " on-trace" : ""}`}
                   style={{ left: n.x, top: n.y, width: NODE_W, height: h }}
                   role="button"
@@ -556,7 +593,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 >
                   <div className="wf-node-head">
                     <span className={`wf-chip c-${s.category}`}>{n.kind === "function" ? s.label : CATEGORY_LABEL[s.category]}</span>
-                    {n.kind !== "function" && s.label !== name && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
+                    {n.kind !== "function" && s.label !== name && s.label !== CATEGORY_LABEL[s.category] && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
                     {clock && !live?.running && <NextTick {...clock} />}
                     {live && (live.running || !clock) && (
                       <span className="wf-live num">
@@ -565,9 +602,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                       </span>
                     )}
                   </div>
-                  <div className="wf-node-title">{name}</div>
+                  <div className="wf-node-title">{overview ? compactName(name, s) : name}</div>
                   <div className="wf-node-sub">
-                    <span className={doing ? "wf-doing" : undefined} title={doing?.join("\n")}>{doing ? doing[0] : n.kind === "stages" ? `段階を踏んでいる仕事 ${staged}件` : summarize(draft, n, s, workflowCatalog)}</span>
+                    {n.kind === "stages" && <span>対象 {staged}件</span>}
                     {n.kind === "stages" && (
                       <button type="button" className="wf-enter" aria-label="開発ビューで段階と仕事を見る" title="段階の並びは仕事ごとに決まります。開発ビューで仕事ごとの段階と受け入れ要件を見ます" onClick={onOpenDev}>
                         <Milestone width={12} height={12} aria-hidden="true" />
@@ -609,7 +646,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             )}
           </div>
         </div>
-        <RunLog
+        {!editingOnly && <RunLog
           runs={runs}
           wf={draft}
           specs={specs}
@@ -618,14 +655,17 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           autopilot={snapshot.settings.autopilot}
           error={runsError}
           open={logOpen}
-          onToggle={() => setLogOpen((o) => !o)}
+          onToggle={() => setLogOpen(!logOpen)}
           selected={pickedId}
           onSelect={onPick}
           onHover={(r) => setHoveredId(r?.id ?? null)}
-          onEnter={enter}
-        />
+          onEnter={(id) => { enter(id); setLogOpen(true); }}
+        />}
       </div>
       <aside className="wf-inspector" aria-label="ノードの設定" hidden={!panelOpen}>
+        <button type="button" className="btn btn-ghost btn-icon wf-close" aria-label="パネルを閉じる" onClick={() => { setSelected(null); setHelpOpen(false); }}>
+          <X width={16} height={16} aria-hidden="true" />
+        </button>
         {selectedNode ? (
           <NodeInspector
             key={selectedNode.id}

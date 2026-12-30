@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, Task } from "../api/types";
-import { buildBoard, formatAgo, formatDue, moveWithin, stepWithin } from "./board";
+import { automaticStep, watchEvidence, buildBoard, formatAgo, formatDue, moveWithin, stepWithin, verificationConcern, verificationSummary } from "./board";
 
 const t = (p: Partial<Task> & Pick<Task, "id" | "status">): Task => ({
   title: `t${p.id}`,
@@ -36,6 +36,83 @@ const approval = (id: string, status: Approval["status"], createdAt: string): Ap
   status,
   createdAt,
   decidedAt: null,
+});
+
+describe("判断前の検証", () => {
+  it("同じ実行番号と終了時刻を確認できた検証だけを報告待ちとして示す", () => {
+    const task = t({ id: 1, status: "needs_you" });
+    const at = task.updatedAt;
+    const record = { at, label: "pytest", checkId: "new", failed: false, recovered: true, exitCode: 0 };
+    const previous = { method: "在庫", observation: "不足", checkId: "old" };
+    task.brief = { choices: [], evidence: null, nextStep: null, reportedAt: at, verification: [{ ...previous, outcome: "failed" }] };
+    task.observedChecks = [record];
+    task.openFailures = [{ ...previous, id: 1, at, currentCheckId: "new", recheckExitedAt: at }];
+    expect(verificationConcern(task)).toBe("再検証で正常終了 · 報告待ち 1件");
+    task.openFailures.push({ method: "注文", observation: "不足", id: 2, at });
+    expect(verificationConcern(task)).toBe("未解決の検証 1件 · 注文 · ほか報告待ち 1件");
+    for (const change of [{ at: "別の時刻" }, { carried: true }, { checkId: "another" }, { exitCode: null }]) {
+      task.observedChecks = [{ ...record, ...change }];
+      expect(verificationConcern(task)).toBe("失敗の報告 · 在庫");
+    }
+  });
+
+  it("調査依頼のない連続失敗を優先し、条件の違う検証に依頼済みの表示を付けない", () => {
+    const task = t({ id: 1, status: "needs_you" });
+    const failed = { label: "pytest", at: task.updatedAt, failed: true, failureCount: 3, recovered: false, exitCode: 1 };
+    task.observedChecks = [
+      { ...failed, diagnosisAt: task.updatedAt },
+      { ...failed, label: "pytest #2", failureCount: 2 },
+    ];
+    expect(verificationConcern(task)).toBe("同条件で2回失敗 · pytest #2");
+    task.observedChecks.pop();
+    expect(verificationConcern(task)).toBe("同条件で3回失敗 · pytest · 調査依頼済み");
+  });
+
+  it("同名の再実行では過去の結果を復活させず、個別の目視確認と分ける", () => {
+    const task = t({ id: 1, status: "needs_you" });
+    task.brief = { choices: [], evidence: null, nextStep: null, reportedAt: task.updatedAt, verification: [
+      { method: "在庫照合", observation: "3件一致", outcome: "passed", checkId: "old" },
+      { method: "目視", observation: "商品名を表示", outcome: "passed" },
+    ] };
+    const record = { label: "pytest", checkId: "new", at: task.updatedAt, failed: false, recovered: false, exitCode: 0 };
+    task.observedChecks = [record];
+    expect(verificationSummary(task)).toBe("未確認 1件 · 成功 1件");
+    expect(verificationConcern(task)).toBe("報告後に記録が更新 · 在庫照合");
+    task.observedChecks = [{ ...record, checkId: "old", carried: true }];
+    expect(verificationSummary(task)).toBe("未確認 1件 · 成功 1件");
+    task.observedChecks = [{ ...record, checkId: "old" }];
+    expect(verificationConcern(task)).toBeNull();
+    expect(verificationSummary(task)).toBe("成功 2件");
+  });
+});
+
+describe("GitHub の監視状況", () => {
+  const url = "https://github.com/acme/book/pull/1";
+  const step = (until: NonNullable<Task["watch"]>["until"], state: string, checks: string, autopilot = true) =>
+    automaticStep(t({ id: 1, status: "blocked", watch: { url, until }, watchSample: { at: "2026-10-13T00:00:00Z", state, checks } }), autopilot);
+
+  it("監視先の取得不可を条件達成と区別し、再判断が必要でも実行中とは表示しない", () => {
+    const task = t({ id: 1, status: "blocked", watch: { url, until: "checks_passed" },
+      watchSample: { state: "FORBIDDEN", at: "2026-10-13T00:00:00Z", checks: "SUCCESS", unavailableCount: 2 } });
+    expect(automaticStep(task,true)).toBe("監視先へのアクセス拒否（連続2回）");
+    expect(watchEvidence(task)).toContain("アクセス拒否（連続2回） · 条件達成は未確認");
+    expect(watchEvidence(task)).not.toContain("成功");
+    Object.assign(task.watchSample!, { state:"NOT_FOUND", unavailableCount:3, needsReview:true });
+    expect(automaticStep(task,false)).toBe("監視先を取得できません（連続3回） · 再判断が必要 · 自動実行オフ");
+    expect(automaticStep(task,true,"推進役が次の手を検討中")).toBe("推進役が次の手を検討中");
+  });
+
+  it("CI とマージの待ち条件を区別し、未マージの終了を CI 成功扱いしない", () => {
+    expect(step("checks_passed", "OPEN", "FAILURE")).toBe("CI 失敗 · 再判断が必要");
+    expect(step("checks_passed", "OPEN", "ERROR", false)).toContain("自動実行オフ");
+    expect(step("merged", "OPEN", "FAILURE")).toBe("PR のマージ待ち · 監視中");
+    expect(step("merged", "CLOSED", "SUCCESS")).toContain("未マージで終了");
+    expect(step("checks_passed", "CLOSED", "SUCCESS")).toContain("未マージで終了");
+    expect(step("closed", "CLOSED", "FAILURE")).toBe("前回確認時に条件達成");
+    expect(step("checks_passed", "OPEN", "SUCCESS")).toBe("前回確認時に条件達成");
+    expect(step("checks_passed", "MERGED", "ERROR")).toBe("前回確認時に条件達成");
+    expect(step("checks_passed", "NOT_FOUND", "")).toBe("監視先を取得できません");
+  });
 });
 
 describe("buildBoard", () => {
@@ -113,6 +190,21 @@ describe("buildBoard", () => {
     expect(b.approvals.map((a) => a.id)).toEqual(["a"]);
     expect(b.needsYou.map((x) => x.id)).toEqual([2]);
   });
+
+  it.each(["needs_you", "running", "todo", "blocked", "done", "dropped"] as const)(
+    "%s のチケットは最後の承認待ちが解消してから元の列に戻す",
+    (status) => {
+      const task = t({ id: 1, status });
+      const other = t({ id: 2, status });
+      const first = { ...approval("a", "pending", task.createdAt), taskId: task.id };
+      const second = { ...first, id: "b" };
+      const allowed = { ...first, status: "allowed" as const };
+      const tasks = [task, other];
+      expect(buildBoard(tasks, [first, second])).toEqual(buildBoard([other], [first, second]));
+      expect(buildBoard(tasks, [allowed, second])).toEqual(buildBoard([other], [second]));
+      expect(buildBoard(tasks, [allowed])).toEqual(buildBoard(tasks, []));
+    },
+  );
 });
 
 describe("moveWithin / stepWithin", () => {

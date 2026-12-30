@@ -1,13 +1,24 @@
 import { describe, expect, it } from "vitest";
 import type { Catalog, Workflow } from "../api/types";
 import fixture from "../api/workflowFixture.json";
-import { bezierLength, childrenOf, curve, curveLength, flatten, fromEvent, heightOf, inflows, inPoint, inPorts, isStructure, linkProblem, NODE_W, outPoint, outPorts, parentOf, portY, sources, targets, wireEnds, wireFlow } from "./workflowGraph";
+import { bezierLength, childrenOf, curve, curveLength, flatten, fromEvent, heightOf, inflows, inPoint, inPorts, isStructure, linkProblem, NODE_W, outPoint, outPorts, parentOf, portY, sources, targets, watchSchedule, wireEnds, wireFlow } from "./workflowGraph";
 
 const catalog = fixture.catalog as unknown as Catalog;
 const wf = fixture.defaultWorkflow as unknown as Workflow;
 const specs = new Map(catalog.kinds.map((s) => [s.kind, s]));
 const node = (id: string) => wf.nodes.find((n) => n.id === id)!;
 const edge = (from: string, port: string, to: string, toPort = "in") => ({ from, port, to, toPort });
+
+it("定期実行から有効な監視経路に届かない時は監視中として扱わない", () => {
+  const graph = structuredClone(wf);
+  expect(watchSchedule(graph)).toBeUndefined();
+  graph.nodes.find((n) => n.id === "collect")!.enabled = false;
+  expect(watchSchedule(graph)).toContain("定期監視なし");
+  graph.nodes.find((n) => n.id === "blocked")!.config.refresh_watches = true;
+  expect(watchSchedule(graph)).toBeUndefined();
+  graph.nodes.find((n) => n.id === "every_5min")!.enabled = false;
+  expect(watchSchedule(graph)).toContain("定期監視なし");
+});
 
 describe("階層の図を平らに展開する（workflow.rs の flatten と同じ）", () => {
   const flat = flatten(wf);

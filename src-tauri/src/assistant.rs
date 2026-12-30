@@ -405,7 +405,7 @@ async fn monitor(core: SharedCore, generation: u64, provider: AgentProvider, mut
                         add_activity(&core, &line);
                     }
                 }
-                StreamEvent::RateLimit { utilization: Some(u) } => runner::update_rate_limit(&core, provider, u),
+                StreamEvent::RateLimit { utilization: Some(u), resets_at } => runner::update_rate_limit(&core, provider, u, resets_at),
                 StreamEvent::Result { ok, text, .. } => {
                     if !partial.is_empty() {
                         partial.clear();

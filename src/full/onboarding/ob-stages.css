@@ -34,7 +34,7 @@
 }
 
 .ob-stack .ob-dim {
-  opacity: 0.4;
+  opacity: 0.9;
 }
 
 .ob-rule {
@@ -85,13 +85,16 @@
 }
 
 .ob-stg .prc-title {
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-  white-space: nowrap;
+  display: block;
+  min-height: 28px;
+  height: auto;
+  white-space: normal;
+  padding-block: 5px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
-/* 1字ずつ書く字は、flex の子になる。空白だけの子は幅が無くなるので、空白を残す */
+/* 1字ずつ表示する際も空白を残す */
 .ob-stg .prc-title .ob-ch {
   white-space: pre;
 }

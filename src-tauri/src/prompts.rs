@@ -1,7 +1,7 @@
 //! エージェントへの指示文（日本語）。担当: Agent F（prompts）
 
 use crate::models::{AutoPrompts, DevPhase, PhaseRule, Settings, Task, TaskStatus};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Datelike;
 
 /// チケットに個人情報・認証情報を書かせないための共通の注意
@@ -19,12 +19,217 @@ const AUTONOMY: &str = "\
 - CI の結果は、ターンを終えずに `gh pr checks <番号> --watch` などで最後まで待ってください。落ちたら、直して push し、もう一度待ちます。
 - 人に頼むのは、人にしか決められないことと、できないことだけです。仕様の意図、PR の approve、Issue や PR への新しいコメントがこれに当たります。本番のデータや権限が要る確認、PR や Issue を閉じる・消すといった取り消しにくい操作も同じです。";
 
-/// pstack の poteto-mode で進めさせる時に、Belph の決まりを優先させる一文
-const POTETO_PRECEDENCE: &str = "報告の形式、日本語で書くこと、人に聞く基準などで Belph の指示と食い違ったら、Belph の指示に従ってください。";
+/// インストール済みの補助手順だけを案内する。古い版で存在しないファイルは要求しない。
+pub fn installed_guides(mode: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
+    let Some(skills) = mode.parent().and_then(|p| p.parent()) else { return Vec::new() };
+    let mut guides = Vec::new();
+    for (skill, when) in [
+        ("figure-it-out", "大規模な仕事や既存の作業手順に合わない仕事で仮説・検証・判断の記録を組み立てる"),
+        ("in-your-own-words", "着手時に目的と成功条件を自分の言葉で整理し、確認待ちにせず最初の報告に含める"),
+        ("principle-never-block-on-the-human", "判断に迷った時は権限内で取り消せる作業を先に進め、承認や外部操作の制約は守る"),
+        ("ketchup", "進捗の要約を求められた時は前回から変わった点と、利用者の判断が必要な点を分ける"),
+        ("why", "設計理由や数値の根拠を問われた時に、判断に使った記録を示す"),
+        ("architect", "モジュールをまたぐ変更の設計時に、型や責務の境界を整理する"),
+        ("blast-radius", "共有機能を変更する時に、影響する呼び出し元まで確かめる"),
+        ("show-me-your-work", "複数段階の作業では判断・理由・根拠を残し、要点を phase_note に書く"),
+        ("correct", "同じ指摘が再発した時に、設計や型などで原因を取り除き、過去の誤りを防げるか確かめる"),
+        ("create-verification-skill", "実行時検証の仕組みを作る依頼で、実際の操作を再現する"),
+        ("maintain-verification-skill", "検証スキルの監査を依頼された時に、機能一覧と実物を照合する"),
+        ("benchmark-checklist", "性能や改善率を示す前に比較条件と測定のばらつきを確かめる"),
+        ("statechart", "TLA+ モデルや Lean 4 の証明の検査・図示を依頼された時に使用する"),
+        ("tdd", "TDD・回帰テストの依頼時、または不具合を軽量なローカルテストで明確に再現できる場合だけ、失敗を確認してから直す"),
+        ("principle-make-operations-idempotent", "再試行や二重送信がある処理では重複実行の影響を確かめる"),
+        ("principle-attack-the-premise", "同じ前提の修正が繰り返し失敗したら前提を検証する"),
+        ("principle-boundary-discipline", "外部との境界で入力や保証を整理する"),
+        ("principle-build-the-lever", "複雑な作業を実行・検証できる道具を作る"),
+        ("principle-encode-lessons-in-structure", "再発を防ぐために制約を構造に組み込む"),
+        ("principle-exhaust-the-design-space", "前例のない操作や設計で複数の試作を比較する"),
+        ("principle-experience-first", "利用者の操作や体験から設計を考える"),
+        ("principle-explain-the-number", "数値の意味や判断の根拠を説明する"),
+        ("principle-fix-root-causes", "不具合や検証失敗の根本原因を調べる"),
+        ("principle-foundational-thinking", "実装前に中心となるデータ構造や共有状態を決める"),
+        ("principle-guard-the-context-window", "長い作業で必要な文脈を保つ"),
+        ("principle-laziness-protocol", "リファクタリングで不要な抽象化を避け変更を小さくする"),
+        ("principle-migrate-callers-then-delete-legacy-apis", "呼び出し元を移行してから旧APIを削除する"),
+        ("principle-minimize-reader-load", "追いにくいコードの階層や隠れた状態を減らす"),
+        ("principle-model-the-domain", "扱う対象や状態をモデル化する"),
+        ("principle-outcome-oriented-execution", "段階的な移行や書き換えで目標の設計に近づける"),
+        ("principle-redesign-from-first-principles", "既存設計から離れて要件から考え直す"),
+        ("principle-separate-before-serializing-shared-state", "共有状態の競合に対し分離できる箇所を探す"),
+        ("principle-sequence-verifiable-units", "未完了の計画を検証できる単位に分けて進める"),
+        ("principle-subtract-before-you-add", "機能を加える前に構成を簡素化する"),
+        ("principle-test-behavior-not-implementation", "利用者が観察できる振る舞いをテストする"),
+        ("principle-type-system-discipline", "型の制約で不正な状態を防ぐ"),
+        ("principle-prove-it-works", "完了前に実際の成果物で確かめ、確認方法と観察結果を報告する"),
+    ] {
+        let path = skills.join(skill).join("SKILL.md");
+        if path.is_file() && checked_guide(mode, &path).is_ok() {
+            guides.push((when, path));
+        }
+    }
+    guides
+}
+
+pub fn guide_name(path: &std::path::Path) -> Option<&str> {
+    path.parent()?.file_name()?.to_str()
+}
+
+pub fn read_pstack_file(mode: &std::path::Path, path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let resolved = checked_guide(mode, path)?;
+    const LIMIT: u64 = 128 * 1024;
+    let mut body = String::new();
+    std::fs::File::open(resolved)?.take(LIMIT + 1).read_to_string(&mut body)?;
+    if body.trim().is_empty() || body.len() as u64 > LIMIT {
+        bail!("手順書が空か、128 KiB を超えています");
+    }
+    Ok(body)
+}
+
+/// 設定確認と実行予約の取得前に同じ手順書を検査する。旧版では worker.md は省略可。
+pub(crate) fn checked_poteto_mode(home: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mode = crate::env::find_poteto_mode(home).context(crate::env::PSTACK_NOT_FOUND)?;
+    read_pstack_file(&mode, &mode).context("pstack の基本手順 SKILL.md を読み込めません")?;
+    let worker = mode.with_file_name("worker.md");
+    if worker.try_exists().context("pstack の worker.md を確認できません")? {
+        read_pstack_file(&mode, &worker).context("pstack の実行手順 worker.md を読み込めません")?;
+    }
+    Ok(mode)
+}
+
+// poteto-mode/SKILL.md の playbooks から、本文のみを公開する。scripts 等は対象外。
+const PLAYBOOKS: &[(&str, &str)] = &[
+    ("feature", "機能追加の設計・実装・動作確認"),
+    ("investigation", "事実と仮説を分けて調査"),
+    ("bug-fix", "不具合を再現し、原因と修正結果を確認"),
+    ("refactoring", "動作を保ったまま構造を整理"),
+    ("perf-issue", "性能低下の原因を特定"),
+    ("hillclimb", "測定と改善を繰り返して目標値に近づける"),
+    ("runtime-forensics", "実行中の挙動から問題を調査"),
+    ("trace-forensics", "取得済みのトレースを分析"),
+    ("prototype", "試作で選択肢を比較"),
+    ("visual-parity", "見た目の差を比較・検証"),
+    ("authoring-a-skill", "スキルを作成"),
+    ("eval", "評価手順を組み立てて検証"),
+    ("multi-phase-plan", "複数の段階にまたがる仕事を計画"),
+    ("autonomous-run", "不在中に進める範囲・終了条件・記録を整理"),
+    ("session-pickup", "中断した仕事の状況を復元して再開"),
+    ("pause-safely", "再開に必要な情報を残して中断"),
+    ("opening-a-pr", "プルリクエストを準備"),
+    ("babysit", "レビューとCIの状況を追跡"),
+    ("shipping", "検証後のリリース手順を確認"),
+    ("autopilot-stack", "関連する変更をマージ前まで進める"),
+    ("autopilot-full", "複数のプルリクエストを順に処理"),
+    ("worktree-cleanup", "作業ツリーの利用状況と整理条件を確認"),
+];
+
+fn playbook_file(mode: &std::path::Path, slug: &str) -> std::path::PathBuf {
+    mode.with_file_name("playbooks").join(format!("{slug}.md"))
+}
+
+pub fn known_playbook(name: &str) -> bool {
+    name.strip_prefix("playbook-").is_some_and(|slug| PLAYBOOKS.iter().any(|(id,_)| *id == slug))
+}
+
+pub fn playbook_path(mode: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let requested = name.strip_prefix("playbook-")?;
+    let (slug, _) = PLAYBOOKS.iter().find(|(slug,_)| *slug == requested)?;
+    Some(playbook_file(mode, slug))
+}
+
+pub fn installed_playbooks(mode: &std::path::Path) -> Vec<GuideInfo> {
+    PLAYBOOKS.iter().filter_map(|&(slug,when)| {
+        read_pstack_file(mode, &playbook_file(mode,slug)).ok()?;
+        Some(GuideInfo { name:format!("playbook-{slug}"), when })
+    }).collect()
+}
+
+#[derive(serde::Serialize)]
+pub struct PstackCatalog {
+    pub version: Option<String>,
+    pub worker: bool,
+    pub guides: Vec<GuideInfo>,
+    pub playbooks: Vec<GuideInfo>,
+}
+
+#[derive(serde::Serialize)]
+pub struct GuideInfo {
+    pub name: String,
+    pub when: &'static str,
+}
+
+/// 画面に返すのは固定の手順名・用途と登録先の版だけ。パスや本文は渡さない。
+pub fn pstack_catalog(mode: &std::path::Path) -> PstackCatalog {
+    let version = mode.ancestors().nth(3).and_then(|root| {
+        [".claude-plugin/plugin.json", "plugin.json"].into_iter().find_map(|relative| {
+            let file = checked_guide(mode, &root.join(relative)).ok()?;
+            if file.metadata().ok()?.len() > 65536 { return None; }
+            let data: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            if data["name"] != "pstack" { return None; }
+            let v = data["version"].as_str()?;
+            (!v.is_empty() && v.len() <= 64 && v.starts_with(|c:char| c.is_ascii_digit())
+                && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))).then(|| v.to_owned())
+        })
+    });
+    let worker = checked_guide(mode, &mode.with_file_name("worker.md")).is_ok();
+    let guides = installed_guides(mode).into_iter().filter_map(|(when,path)| {
+        read_pstack_file(mode, &path).ok()?;
+        Some(GuideInfo {name:guide_name(&path)?.to_owned(), when})
+    }).collect();
+    PstackCatalog {version, worker, guides, playbooks:installed_playbooks(mode)}
+}
+
+pub fn pstack_guides(mode: &std::path::Path) -> String {
+    let mut prompt = String::new();
+    let worker = mode.with_file_name("worker.md");
+    if worker.is_file() && checked_guide(mode, &worker).is_ok() {
+        prompt.push_str(&format!("\n\n実作業の前に実行役向けの {} も Read し、Belph の権限と承認規則を優先してください。", worker.display()));
+    }
+    prompt + &guide_list(mode, false)
+}
+
+/// 登録先を起点に、案内する固定名のファイルが別の場所を指していないことを確認する。
+pub fn checked_guide(mode: &std::path::Path, path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let root = mode.ancestors().nth(3).ok_or_else(|| anyhow::anyhow!("pstack の登録先が不正です"))?;
+    let relative = path.strip_prefix(root)?;
+    let resolved = path.canonicalize()?;
+    if resolved != root.canonicalize()?.join(relative) || !resolved.is_file() {
+        bail!("登録先の通常の手順書だけを取得できます");
+    }
+    Ok(resolved)
+}
+
+fn guide_list(mode: &std::path::Path, portable: bool) -> String {
+    let guides = installed_guides(mode);
+    if guides.is_empty() {
+        return String::new();
+    }
+    let mut prompt = String::from("\n\npstack の補助手順は該当するものを読み、許可された範囲で適用してください。");
+    if !portable && let Some(skills) = mode.parent().and_then(|p| p.parent()) {
+        prompt.push_str(&format!("\n各手順は {} の下の <手順名>/SKILL.md にあります。", skills.display()));
+    }
+    for (when, path) in guides {
+        if portable && guide_name(&path).is_some_and(|n| n.starts_with("principle-")) {
+            // 原則は基本手順の応答で用途と名前を渡す。起動時の指示には重複させない。
+            continue;
+        }
+        if let Some(name) = guide_name(&path) {
+            prompt.push_str(&format!("\n- {when} → {name}"));
+        }
+    }
+    prompt
+}
+
+pub fn portable_poteto_mode(path: &std::path::Path, prompt: &str, tool: &str) -> String {
+    format!("最初に {tool} を name=poteto-mode で呼び、workerInstructions があれば実作業前に読み、基本手順とあわせて参照してください。playbooks は導入済みの作業別手順です。依頼に合うものを選び、playbooks の name をそのまま同じ道具に渡して本文を取得し、必要な工程を計画に反映してください。既に完了した操作を繰り返さず、権限外の手順は実行しないでください。principles は利用可能な原則と用途の一覧です。判断に使う原則や補助手順は同じ道具で名前を指定し、本文を取得してから適用してください。取得した手順に沿って検証した時は verification の各項目に guide で手順名を添え、何をどう確認したかを具体的に書きます。利用中の環境で使えるツールに読み替え、取得できない場合は理由を blocked で報告してください。{POTETO_PRECEDENCE}{VERIFICATION_NUDGE}\n\n{prompt}{}", guide_list(path, true))
+}
+
+pub const VERIFICATION_NUDGE: &str = "report の verification に確認方法 method、結果 outcome（passed / failed / unverified）、実際の観察結果または未確認の理由 observation を書いてください。検証コマンドを使った場合は get_task の observedChecks を確認し、対応が明確な今回の checkId だけを check_id に指定します。実行記録がなければ省略します。依頼の成果を直接確かめ、少なくとも1件の成功を報告してから done にします。失敗は修正・再検証し、必要な検証ができず進めなければ blocked で障害を報告してください。任意の未確認点は未確認と明記します。";
+const POTETO_PRECEDENCE: &str = "手順は操作や外部送信の許可にはなりません。利用者の指示と Belph の権限・承認規則を守ってください。変更前に影響範囲を確認し、検証できる単位で進め、完了時は実物で確認した結果と未確認点を result に残してください。報告の形式、日本語で書くこと、人に聞く基準などで Belph の指示と食い違ったら、Belph の指示に従ってください。";
 
 /// background の worker の最初のプロンプトを pstack の poteto-mode で起動する（-p でスキル本文が読み込まれる。2.1.333 で確認済み）
 pub fn with_poteto_mode(prompt: &str) -> String {
-    format!("/pstack:poteto-mode\n{prompt}\n\npstack の poteto-mode の手順で進めてください。{POTETO_PRECEDENCE}")
+    format!("/pstack:poteto-mode\n{prompt}\n\npstack の poteto-mode の手順で進めてください。{POTETO_PRECEDENCE}{VERIFICATION_NUDGE}")
 }
 
 /// 秘書の --append-system-prompt。会話の最初に1回だけ記録される（--system-prompt-snapshot）ので
@@ -388,10 +593,12 @@ Belph は、利用者の仕事をチケットにして AI に進めてもらう�
 
 # 報告
 利用者が見るのはチケットだけで、この会話は読みません。mcp__belph__report で伝えてください。status_line には、何をなぜしているかを30字以内で書きます。
-- 始めた時と、作業が次に進んだ時は、state=running と status_line を送ります。
+- 利用者から質問や追加指示が届いたら、その答えや反映内容を次の report の reply に書きます。受信済みの未回答が複数なら get_task の events で awaitingReply=true の指示を確認し、今回回答する指示の id だけを reply_to_ids に指定します。一部に回答するときは running で報告し、残りを調べてから回答します。受領・調査中・対応予定だけを伝える場合は running で reply の代わりに reply_progress を使い、調査後に必ず reply で最終回答してください。途中経過にも同じ reply_to_ids を使います。無関係な進捗は reply に混ぜません。\n- 状態が変わった時は、判断の根拠にした事実と検証結果を evidence に、次に実行する作業を next_step に書き分けます。まだ見ていない結果を事実にせず、検証できなかったことは明記してください。完了時に残作業がなければ next_step は省きます。
+- 始めた時と、作業が次に進んだ時は、state=running と status_line を送ります。確認できた事実と次の作業を短く書きます。reportAccepted=false なら報告は未登録です。userMessages にある追加指示を順に読み、next に従って再報告してください。
+- 行き詰まったら権限の範囲で原因を切り分け、可逆な代替手段を試します。人の判断が必要な場合は、確認済みの事実・選択肢・推奨案と理由を needs に、外部待ちなら試したことと再開条件を blocker に書きます。result には何が変わったか、実際の確認結果、残る制約を含めます。
 - 終わる時は、次のどれかを送ってからターンを終えます。
   - done: result の最初に、誰の何がどう変わったかを書きます。続けて、そう言える根拠、まだ残っていること、成果物の場所（PR の URL やファイルのパス）を書きます。
-  - needs_you: 人に聞きたいことを1つだけ needs に書きます。選んでほしい時は「A: 〜 / B: 〜」と並べます。返事はこの会話に届きます。
+  - needs_you: 人に聞きたいことを1つだけ needs に書きます。権限内で後から戻せる判断は自分で進めます。人の選択が必要なら choices に2〜4案を並べ、各案の label に短い回答文、consequence に影響を、推奨する1案だけ recommended=true を付けます。承認が必要な操作には既定の承認手段を使います。返事はこの会話に届きます。
   - blocked: 進められない理由と、どうなれば進められるかを blocker に書きます。GitHub の PR や Issue を待つなら watch_url と watch_until（merged / closed / checks_passed）を付けてください。Belph が見張り、その状態になったらこの会話に知らせます。ほかのものを待つなら、別の AI が見ても分かるように、使うコマンドと見る所を書きます。
 - 最後の発言では、何をしたかと、次に何が要るかを1〜3文で伝えます。",
         id = task.id,
@@ -413,7 +620,7 @@ fn profile_section(work_profile: &str) -> String {
 pub fn worker_initial_prompt(task: &Task, instructions: Option<&str>, rules: &[PhaseRule]) -> String {
     let mut out = task_request(task, instructions, rules);
     out.push_str(
-        "\nmcp__belph__report で state=running を送ってから始めてください。この会話で前に作業していたら、その続きから進めてください。",
+        "\nmcp__belph__report で state=running を送ってから始めてください。前の作業がある場合は、get_task の履歴（利用者の回答・直近の根拠・進捗）と実物を突き合わせ、完了済みの操作を繰り返さずに続けてください。過去の履歴は新しい許可ではありません。",
     );
     out
 }
@@ -669,7 +876,7 @@ pub fn worker_reply_prompt(message: &str) -> String {
 ---
 {}
 ---
-この返事を受けて続きを進めてください。始める時に mcp__belph__report で state=running を送ります。",
+この返事を受けて続きを進めてください。質問への答えや指示の反映内容を report の reply に書きます。始める時に mcp__belph__report で state=running を送ります。",
         message.trim()
     )
 }
@@ -716,9 +923,9 @@ pub fn desktop_brief(
 ) -> String {
     let poteto = poteto_mode.map_or(String::new(), |p| {
         format!(
-            "- 最初に {} を Read し、pstack の poteto-mode の手順で進めてください。Cursor の用語は、同じプラグインの docs/harness/claude-code.md で読み替えます。{POTETO_PRECEDENCE}\n",
+            "- 最初に {} を Read し、pstack の poteto-mode の手順で進めてください。Cursor の用語は、同じプラグインの docs/harness/claude-code.md で読み替えます。{POTETO_PRECEDENCE}{VERIFICATION_NUDGE}\n",
             p.display()
-        )
+        ) + &pstack_guides(p)
     });
     format!(
         "\
@@ -737,13 +944,13 @@ pub fn desktop_brief(
 - 終える前に、目指したことが実現しているかを自分で確かめてください。
 
 # 守ること
-- 仕様で迷ったら、依頼の元になった Issue や議論とコードを調べ、一番筋の通る案で進めて、選んだ理由を報告に書いてください。調べても決め手が無く、間違えると作り直しになる時と、人の権限が要る時は、頼みたいことを1つだけ書いて止まります。選んでほしい時は「A: 〜 / B: 〜」と並べます。
+- 仕様で迷ったら、依頼の元になった Issue や議論とコードを調べ、一番筋の通る案で進めて、選んだ理由を報告に書いてください。調べても決め手が無く、間違えると作り直しになる時と、人の権限が要る時は、頼みたいことを1つだけ書いて止まります。人の選択が必要なら report の choices に2〜4案を並べ、label に短い回答文、consequence に影響を、推奨する1案だけ recommended=true を付けます。承認が必要な操作には既定の承認手段を使います。
 - 権限で拒否されたら、別の方法で同じことをしようとしないでください。拒否されたコマンドとメッセージ（「auto mode classifier. Reason: …」など）を、要約せずに報告の needs か blocker に書きます。
 {NO_SECRETS}
 
 # 報告
 mcp__belph-desktop__report を task_id={id} で呼ぶと、チケットに反映されます。見当たらなければ ToolSearch で探してください。status_line には、何をなぜしているかを30字以内で書きます。
-- 始めた時と、作業が次に進んだ時（調べ終えた、push した、CI を待ち始めた、など）は、state=running と status_line を送ります。
+- 判断の根拠となる事実と検証結果は evidence に、次の作業や再開条件は next_step に書きます。\n- 始めた時と、作業が次に進んだ時（調べ終えた、push した、CI を待ち始めた、など）は、state=running と status_line を送ります。
 - 終わる時は、次のどれかを送ってからターンを終えます。
   - done: result の最初に、誰の何がどう変わったかを書きます。続けて、そう言える根拠（実行したコマンドと結果）、まだ残っていること、成果物の場所（PR なら URL）を書きます。
   - needs_you: 人に聞きたいことを1つだけ needs に書きます。
@@ -767,7 +974,7 @@ pub fn desktop_reply_brief(task_id: i64, message: &str) -> String {
 ---
 {}
 ---
-これを受けて続きを進めてください。始める時に mcp__belph-desktop__report を task_id={task_id}、state=running で呼び、作業が進んだ時と終わる時にも呼びます。
+これを受けて続きを進めてください。質問への答えや指示の反映内容を report の reply に書きます。始める時に mcp__belph-desktop__report を task_id={task_id}、state=running で呼び、作業が進んだ時と終わる時にも呼びます。
 止まる時は、最後の発言の1行目を「完了: 」「確認: 」「ブロック: 」のどれかで始めてください。",
         message.trim()
     )
@@ -1118,6 +1325,7 @@ mcp__belph__get_task で詳細と履歴、会話の終わりの部分を読み�
 
 # 迷いやすい所
 - 「結果を確認してください」「許可されなかった操作があります」「エラーで止まりました」「自動で着手できませんでした」「受け入れ要件の結果が出ない」は、Belph が自動で付けた文で、利用者が判断したことではありません。会話と履歴を読んで本当の理由を調べてください。
+- hand_off_task では evidence に確認した事実と判断が必要な理由、next_step に回答後の作業を書きます。方針を選ぶ問いには choices に2〜4案と各案の影響を分け、推奨は最大1案にします。権限の承認や外部操作を回答案で代行しません。
 - 権限で拒否された操作を、別の手段でさせないでください。外部への送信や本番の操作が拒否されたなら、hand_off_task で利用者に頼みます。別の手順で済む仕事なら、その手順を instructions に書いて push_task で再開させます。
 - 段階のあるチケットは、次の段階に進めない理由を調べ、受け入れ要件を満たすために次にすることを書いてください。
 - 人への頼みごとがいくつも書かれていたら、人にしかできないものだけを残します。「本番に出たら知らせて」のような見張りは、status=blocked にして Belph に任せられます。
@@ -1161,6 +1369,7 @@ PR がマージされたか閉じられたという変化なら、gh pr view で
 
 # 迷いやすい所
 - 「結果を確認してください」「受け入れ要件の結果が出ない」「エラーで止まりました」は、Belph が自動で付けた文で、利用者が判断したことではありません。会話と履歴を読んで本当の理由を調べてください。
+- hand_off_task では evidence に確認した事実と判断が必要な理由、next_step に回答後の作業を書きます。方針を選ぶ問いには choices に2〜4案と各案の影響を分け、推奨は最大1案にします。権限の承認や外部操作を回答案で代行しません。
 - 権限で拒否された操作を、別の手段でさせないでください。その操作がどうしても要るなら、hand_off_task で利用者に頼みます。しなくても進められるなら、そのやり方を instructions に書いて push_task で再開させます。
 - approve、マージ、本番への反映、Issue や PR を閉じる・消すこと、外部への新しい投稿は、AI に頼まないでください。hand_off_task で利用者に頼みます。
 
@@ -1336,6 +1545,8 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            pstack_active: false,
+            brief: None,
             id: 42,
             title: "レビュー指摘の修正".into(),
             detail: "PR の指摘3件を直す".into(),
@@ -1604,6 +1815,7 @@ mod tests {
     fn the_phase_guide_follows_the_configured_stages() {
         use crate::models::{ChecklistItem, Verifier};
         let stage = |id: &str, label: &str, item: &str| PhaseRule {
+            pstack_playbook: None,
             phase: DevPhase::parse(id).unwrap(),
             label: label.into(),
             verifier: Verifier::Worker,

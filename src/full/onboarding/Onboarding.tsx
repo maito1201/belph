@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEv
 import type { OnboardingStep, PersonalizeShow, Workflow } from "../../api/types";
 import belphMark from "../../assets/belph-mark.png";
 import BoardView from "../BoardView";
+import { ReplyDrafts } from "../ReplyDrafts";
 import { parentOf } from "../workflowGraph";
 import { diffPersonalization } from "./diff";
 import ObChat from "./ObChat";
@@ -387,7 +388,9 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
         return {
           body: (
             <div className="board" inert>
-              <BoardView snapshot={snapshot} client={client} onOpenTask={() => {}} />
+              <ReplyDrafts tasks={snapshot.tasks} approvals={snapshot.approvals}>
+                <BoardView snapshot={snapshot} client={client} onOpenTask={() => {}} />
+              </ReplyDrafts>
             </div>
           ),
         };
@@ -419,7 +422,7 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
           still={still}
         />
       </div>
-      <ObChat ob={ob} />
+      <ObChat ob={ob} chaptersInStage={mode === "edit" && scene === "four"} />
     </main>
   );
 }

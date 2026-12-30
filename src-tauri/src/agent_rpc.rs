@@ -70,9 +70,14 @@ fn start_rpc(
     spec: &RunSpec,
     control: Arc<RunControl>,
 ) -> Result<(Rpc, mpsc::UnboundedReceiver<RunMsg>)> {
-    let process = runner::spawn_process(cmd, provider, spec, true, control)?;
+    let cwd = std::path::absolute(&spec.cwd)?;
+    let process = runner::spawn_process(cmd, provider, spec, true, control.clone())?;
     let (tx, rx) = mpsc::unbounded_channel();
     let rpc = Rpc {
+        control,
+        steer: None,
+        active_turn: None,
+        cwd,
         provider,
         core: core.clone(),
         kind: spec.kind.clone(),
@@ -112,6 +117,16 @@ pub(crate) async fn codex_model_catalog(
 
 #[derive(Default)]
 struct Turn {
+    // タイムアウト後も同じターンの間だけ、返ってきた Codex の受理応答を照合する。
+    late_steer: Option<Steer>,
+    // report で返答まで届き、ACP の終了応答だけが残る prompt。
+    answered_prompts: HashSet<u64>,
+    pending_reads: HashSet<String>,
+    read_grants: Arc<runner::ReadGrants>,
+    running_tools: HashMap<String, bool>,
+    acp_commands: HashMap<String, (String, String)>,
+    acp_edits: HashSet<String>,
+    session: String,
     text: String,
     partial: String,
     denials: usize,
@@ -119,6 +134,60 @@ struct Turn {
     file_changes: HashMap<String, Value>,
     started_work: bool,
     opencode_rate_errors: u8,
+}
+
+impl Turn {
+    // 終了時だけでは、並行していた検証がどの版を読んだか分からない。
+    fn tool_started(&mut self, id: &str) {
+        if !id.is_empty() && self.running_tools.len() < 128 {
+            self.running_tools.entry(id.into()).or_default();
+        }
+    }
+
+    fn files_changed(&mut self) -> StreamEvent {
+        self.running_tools.values_mut().for_each(|dirty| *dirty = true);
+        StreamEvent::FilesChanged
+    }
+
+    fn acp_command(&mut self, update: &Value) -> Option<StreamEvent> {
+        if !matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+            return None;
+        }
+        let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+        self.tool_started(id);
+        if update["sessionUpdate"] == "tool_call" {
+            self.pending_reads.remove(id);
+            if update["kind"]=="read" && update["title"]=="read" && update["status"]=="pending"
+                && self.pending_reads.len() < 128 {
+                self.pending_reads.insert(id.into());
+            }
+        } else if update["kind"].as_str().is_some_and(|kind| kind != "read")
+            || matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
+            self.pending_reads.remove(id);
+        }
+        if matches!(update["kind"].as_str(), Some("edit" | "delete" | "move")) && self.acp_edits.len() < 128 {
+            self.acp_edits.insert(id.into());
+        }
+        let raw = &update["rawInput"];
+        if let Some(command) = raw["command"].as_str().filter(|c| c.len() <= 4096)
+            && self.acp_commands.len() < 128 {
+            self.acp_commands.insert(id.into(), (command.into(), crate::observed::directory(raw)));
+        }
+        let status = update["status"].as_str()?;
+        if !matches!(status, "completed" | "failed" | "cancelled") {
+            return None;
+        }
+        let overlapped_edit = self.running_tools.remove(id).unwrap_or_default();
+        if self.acp_edits.remove(id) {
+            self.acp_commands.remove(id);
+            return (status == "completed").then(|| self.files_changed());
+        }
+        let (command, cwd) = self.acp_commands.remove(id)?;
+        if status == "cancelled" { return None; }
+        let output = &update["rawOutput"];
+        let exit_code = output["exitCode"].as_i64().or_else(|| output["metadata"]["exit"].as_i64());
+        Some(StreamEvent::CommandEnd { overlapped_edit, command, cwd, exit_code, failed: status == "failed" })
+    }
 }
 
 #[derive(Default)]
@@ -234,7 +303,42 @@ impl CodexModels {
     }
 }
 
+#[derive(Clone)]
+struct Steer {
+    task: i64,
+    event: i64,
+    request: u64,
+    turn: String,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Steer {
+    fn receipt(&self, provider: AgentProvider, message: &Value) -> Option<bool> {
+        if provider == AgentProvider::OpenCode {
+            // ACP は処理を終えるまで応答しない。その他のエラーは受理後にも起こる。
+            return if message["result"]["stopReason"] == "end_turn" {
+                Some(true)
+            } else if matches!(message["error"]["code"].as_i64(), Some(-32601 | -32602)) {
+                Some(false)
+            } else {
+                None
+            };
+        }
+        if message.get("error").is_some_and(Value::is_object) {
+            Some(false)
+        } else if message.pointer("/result/turnId").and_then(Value::as_str) == Some(&self.turn) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
 struct Rpc {
+    control: Arc<RunControl>,
+    steer: Option<Steer>,
+    active_turn: Option<String>,
+    cwd: std::path::PathBuf,
     provider: AgentProvider,
     core: SharedCore,
     kind: RunKind,
@@ -275,6 +379,9 @@ impl Rpc {
         control: Arc<RunControl>,
     ) {
         let failure = self.conversation(spec, &url, messages).await.err();
+        if let Err(e) = self.finish_steer(None) {
+            log::error!("steer: {e:#}");
+        }
         self.approvals.shutdown().await;
         drop(self.stdin);
         if self.exit.is_none() {
@@ -350,7 +457,7 @@ impl Rpc {
     async fn open(&mut self, spec: &RunSpec, url: &str) -> Result<(String, String)> {
         let client =
             json!({"name": "belph", "title": "Belph", "version": env!("CARGO_PKG_VERSION")});
-        let cwd = std::path::absolute(&spec.cwd)?;
+        let cwd = self.cwd.clone();
         let resume = match &spec.session {
             SessionMode::Resume(id) => Some(id),
             _ => None,
@@ -555,22 +662,107 @@ impl Rpc {
     }
 
     async fn codex_turn(&mut self, id: &str, text: &str) -> Result<Value> {
+        self.turn.late_steer = None;
         let mut params = json!({"threadId": id, "input": [{"type": "text", "text": text}]});
         if let Some(model) = &self.codex_models.selected {
             params["model"] = json!(model);
         }
-        self.call("turn/start", params).await?;
+        let started = self.call("turn/start", params).await?;
+        if matches!(self.kind, RunKind::Worker(_)) {
+            self.active_turn = started.pointer("/turn/id").and_then(Value::as_str)
+                .filter(|id| !id.is_empty()).map(str::to_string);
+        }
         loop {
-            if let Some(turn) = self.turn.completed.take() {
+            if self.steer.is_none() && let Some(turn) = self.turn.completed.take() {
+                self.active_turn = None;
                 return Ok(turn);
             }
             self.next().await?;
         }
     }
 
+    async fn send_steer(&mut self) -> Result<()> {
+        let (RunKind::Worker(task), Some(turn)) = (&self.kind, &self.active_turn) else { return Ok(()) };
+        if self.control.is_killed() || self.turn.completed.is_some() {
+            return Ok(());
+        }
+        let session = self.provider.session_id(&self.turn.session);
+        if let Some(sent) = &self.steer
+            && (self.provider != AgentProvider::OpenCode
+                || !self.core.store.steer_answered(*task, sent.event, &session)?)
+        {
+            return Ok(());
+        }
+        let Some((event, text)) = self.core.store.claim_steer(*task, &session)? else { return Ok(()) };
+        if let Some(previous) = self.steer.take() {
+            self.turn.answered_prompts.insert(previous.request);
+        }
+        self.core.emit_tasks();
+        self.next_id += 1;
+        let request = self.next_id;
+        self.steer = Some(Steer {
+            task: *task, event, request, turn: turn.clone(),
+            deadline: (self.provider == AgentProvider::Codex)
+                .then(|| tokio::time::Instant::now() + Duration::from_secs(10)),
+        });
+        if self.provider == AgentProvider::OpenCode {
+            let content = format!("利用者の追加指示です。次の report で received_instruction_id に {event} を指定し、reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}");
+            return self.send(json!({"method":"session/prompt","id":request,"params":{
+                "sessionId":self.turn.session,"prompt":[{"type":"text","text":content}]
+            }})).await;
+        }
+        self.send(json!({"method":"turn/steer", "id":request, "params":{
+            "threadId":self.turn.session, "expectedTurnId":turn,
+            "input":[{"type":"text","text":format!("利用者からの追加指示です。report の reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}")}]
+        }})).await
+    }
+
+    fn finish_steer(&mut self, receipt: Option<bool>) -> Result<()> {
+        if let Some(sent) = self.steer.take() {
+            self.core.store.finish_steer(sent.task, sent.event, receipt)?;
+            self.core.emit_tasks();
+            if receipt == Some(true) {
+                // Notify は複数の送信をまとめるため、残りをもう一度確認する。
+                self.control.instruction.notify_one();
+            } else {
+                // このターンの以後の指示は report で順に渡す。
+                self.active_turn = None;
+            }
+        }
+        Ok(())
+    }
+
+    async fn acp_prompt(&mut self, id: &str, content: &str) -> Result<Value> {
+        if matches!(self.kind, RunKind::Worker(_)) {
+            self.active_turn = Some(id.into());
+        }
+        let primary = self.call("session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": content}]})).await;
+        self.active_turn = None;
+        let result = primary?;
+        // 同じ会話の複数の prompt は終了時に順不同で応答する。先に元の応答が
+        // 来ても、追加分の応答を読み取るまではプロセスを片付けない。
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        if let Some(sent) = &mut self.steer {
+            sent.deadline = Some(until);
+            while self.steer.is_some() {
+                self.next().await?;
+            }
+        }
+        while !self.turn.answered_prompts.is_empty() {
+            match tokio::time::timeout_at(until, self.next()).await {
+                Ok(result) => { result?; }
+                Err(_) => break,
+            }
+        }
+        self.turn.answered_prompts.clear();
+        Ok(result)
+    }
+
     async fn prompt(&mut self, id: &str, text: &str, instructions: Option<&str>) -> Result<()> {
         self.sync_opencode_model(id).await?;
         self.turn = Turn::default();
+        self.turn.session = id.to_string();
         self.prompting = true;
         self.emit(StreamEvent::MessageStart);
         let result = match self.provider {
@@ -585,7 +777,7 @@ impl Rpc {
                 {
                     log::info!("Codex rejected the selected model. Retrying with {model}");
                     self.codex_models.selected = Some(model);
-                    self.turn = Turn::default();
+                    self.turn = Turn { session: id.to_string(), ..Default::default() };
                     self.codex_turn(id, text).await?
                 } else {
                     turn
@@ -599,11 +791,7 @@ impl Rpc {
                     ),
                     None => text.to_string(),
                 };
-                self.call(
-                    "session/prompt",
-                    json!({"sessionId": id, "prompt": [{"type": "text", "text": content}]}),
-                )
-                .await?
+                self.acp_prompt(id, &content).await?
             }
             AgentProvider::ClaudeCode => unreachable!(),
         };
@@ -674,16 +862,48 @@ impl Rpc {
 
     async fn next(&mut self) -> Result<Value> {
         loop {
+            let deadline = self.steer.as_ref().and_then(|s| s.deadline);
             tokio::select! {
+                _ = self.control.instruction.notified(), if self.active_turn.is_some() && self.approvals.is_empty() => {
+                    self.send_steer().await?;
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    if self.provider == AgentProvider::Codex {
+                        self.turn.late_steer = self.steer.clone();
+                    }
+                    self.finish_steer(None)?;
+                    return Ok(Value::Null);
+                }
                 reply = self.approvals.join_next(), if !self.approvals.is_empty() => {
                     if let Some(Ok((id, result, denied))) = reply {
                         self.turn.denials += usize::from(denied);
                         self.send(json!({"id": id, "result": result})).await?;
+                        // 判断応答を先に書く。並行承認では最後の許可で running に戻った時にも却下理由を拾う。
+                        if self.approvals.is_empty() && self.active_turn.is_some() {
+                            self.send_steer().await?;
+                        }
                     }
                 }
                 msg = self.output.recv() => match msg {
                     Some(ProcessMsg::Line(line)) => {
                         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                        if message.get("method").is_none()
+                            && let Some(request) = message["id"].as_u64()
+                            && self.turn.answered_prompts.remove(&request) {
+                            return Ok(Value::Null);
+                        }
+                        if message.get("method").is_none() && let Some(sent) = &self.steer
+                            && message["id"].as_u64() == Some(sent.request) {
+                            self.finish_steer(sent.receipt(self.provider, &message))?;
+                        }
+                        if message.get("method").is_none() && let Some(sent) = &self.turn.late_steer
+                            && message["id"].as_u64() == Some(sent.request) {
+                            if !self.control.is_killed() && sent.receipt(self.provider, &message) == Some(true)
+                                && self.core.store.confirm_steer_receipt(sent.task, sent.event, &self.provider.session_id(&self.turn.session))? {
+                                self.core.emit_tasks();
+                            }
+                            self.turn.late_steer = None;
+                        }
                         if let Some(method) = message["method"].as_str() {
                             if let Some(id) = message.get("id") {
                                 self.server_request(method, id, &message["params"]).await?;
@@ -709,6 +929,7 @@ impl Rpc {
     }
 
     async fn server_request(&mut self, method: &str, id: &Value, params: &Value) -> Result<()> {
+        let mut repeat_path = None;
         let (tool, input, allow, deny) = match method {
             "item/commandExecution/requestApproval" if params["command"].is_string() && params["networkApprovalContext"].is_null() =>
                 ("Bash", params.clone(), json!({"decision":"accept"}), json!({"decision":"decline"})),
@@ -735,7 +956,34 @@ impl Rpc {
                 };
                 let allow = json!({"outcome":{"outcome":"selected", "optionId":once}});
                 let deny = permission_option(params, "reject_once").map_or(cancelled, |reject| json!({"outcome":{"outcome":"selected", "optionId":reject}}));
-                (tool, call.clone(), allow, deny)
+                let mut input = acp_input(call, &self.cwd);
+                if self.can_ask && self.provider == AgentProvider::OpenCode && self.prompting
+                    && let RunKind::Worker(task) = self.kind
+                    && !self.turn.session.is_empty() && params["sessionId"].as_str() == Some(&self.turn.session)
+                    && params.get("_meta").is_none()
+                    && let Some(call_id) = call["toolCallId"].as_str()
+                    && self.turn.pending_reads.remove(call_id)
+                    && let Some(path) = repeatable_read(call)
+                {
+                    if self.turn.read_grants.contains(path) {
+                        if self.core.runs.accepts_worker(task, self.control.generation())
+                            && self.core.store.get_task(task)?.is_some_and(|t| t.status == crate::models::TaskStatus::Running
+                                && t.executor == crate::models::Executor::Background
+                                && t.session_id.as_deref().and_then(|s| s.strip_prefix("opencode:")) == Some(&self.turn.session))
+                            && self.turn.read_grants.authorize(path, resolve_read(path))
+                        {
+                            self.send(json!({"id":id, "result":allow})).await?;
+                            self.core.store.add_event(task, "repeat_read", &format!("許可範囲内の再読み込み · {path}"))?;
+                            self.core.emit_tasks();
+                            return Ok(());
+                        }
+                        self.turn.read_grants.forget(path);
+                        self.core.emit_tasks();
+                    }
+                    input["belphRepeatRead"] = json!(path);
+                    repeat_path = Some(path.to_string());
+                }
+                (tool, input, allow, deny)
             }
             _ => return self.send(json!({"id":id, "error":{"code":-32601, "message":"Belph does not support this request"}})).await,
         };
@@ -751,12 +999,22 @@ impl Rpc {
         let core = self.core.clone();
         let id = id.clone();
         let tool = tool.to_string();
+        let grants = self.turn.read_grants.clone();
+        let control = self.control.clone();
         self.approvals.spawn(async move {
-            let allowed = core
-                .approvals
-                .request(&core, requester, task_id, &tool, input)
-                .await
-                .is_ok_and(|d| d.allow);
+            let generation = task_id.map(|_| control.generation());
+            let decision = core.approvals.request_rpc(&core, requester, task_id, &tool, input, generation).await;
+            let allowed = decision.as_ref().is_ok_and(|d| d.allow)
+                && task_id.is_none_or(|task| core.runs.accepts_worker(task, control.generation()));
+            if let Some(path) = repeat_path {
+                if allowed && decision.is_ok_and(|d| d.repeat_read) && let Some(resolved) = resolve_read(&path) {
+                    grants.set(path, resolved);
+                    *control.reads.lock().unwrap() = Arc::downgrade(&grants);
+                } else {
+                    grants.forget(&path);
+                }
+                core.emit_tasks();
+            }
             (id, if allowed { allow } else { deny }, !allowed)
         });
         Ok(())
@@ -767,6 +1025,9 @@ impl Rpc {
             return;
         }
         match method {
+            "turn/plan/updated" if params["threadId"].as_str() == Some(&self.turn.session) => {
+                self.emit(StreamEvent::WorkerPlan(crate::stream::worker_steps(&params["plan"], "step")));
+            }
             "turn/completed" => self.turn.completed = params.get("turn").cloned(),
             "item/agentMessage/delta" => self.message_delta(&params["delta"]),
             "item/completed"
@@ -778,7 +1039,32 @@ impl Rpc {
                 }
                 self.complete_message();
             }
-            "item/started" => {
+            "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
+                && params["item"]["type"] == "commandExecution" => {
+                let item = &params["item"];
+                let overlapped_edit = item["id"].as_str()
+                    .and_then(|id| self.turn.running_tools.remove(id)).unwrap_or_default();
+                if let Some(command) = item["command"].as_str()
+                    && matches!(item["status"].as_str(), Some("completed" | "failed")) {
+                    self.emit(StreamEvent::CommandEnd {
+                        overlapped_edit,
+                        command: command.into(), cwd: crate::observed::directory(item),
+                        exit_code: item["exitCode"].as_i64(), failed: item["status"] == "failed",
+                    });
+                }
+            }
+            "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
+                && params["item"]["type"] == "fileChange" => {
+                let item = &params["item"];
+                if let Some(id) = item["id"].as_str() {
+                    self.turn.file_changes.remove(id);
+                }
+                if item["status"] == "completed" && item["changes"].as_array().is_some_and(|v| !v.is_empty()) {
+                    let event = self.turn.files_changed();
+                    self.emit(event);
+                }
+            }
+            "item/started" if params["threadId"].as_str() == Some(&self.turn.session) => {
                 let item = &params["item"];
                 let (name, input) = match item["type"].as_str() {
                     Some("mcpToolCall") => (
@@ -789,7 +1075,13 @@ impl Rpc {
                         ),
                         item["arguments"].clone(),
                     ),
-                    Some("commandExecution") => ("Bash".into(), item.clone()),
+                    Some("commandExecution") => {
+                        if params["threadId"].as_str() == Some(&self.turn.session)
+                            && let Some(id) = item["id"].as_str() {
+                            self.turn.tool_started(id);
+                        }
+                        ("Bash".into(), item.clone())
+                    }
                     Some("fileChange") => {
                         if let (Some(id), Some(changes)) =
                             (item["id"].as_str(), item.get("changes"))
@@ -813,19 +1105,30 @@ impl Rpc {
                 let primary = &params["rateLimits"]["primary"];
                 if primary["windowDurationMins"].as_u64() == Some(300) {
                     self.emit(StreamEvent::RateLimit {
+                        resets_at: primary["resetsAt"].as_i64(),
                         utilization: primary["usedPercent"].as_f64().map(|p| p / 100.0),
                     });
                 }
             }
             "session/update" => {
                 let update = &params["update"];
+                if params["sessionId"].as_str() == Some(&self.turn.session)
+                    && update.pointer("/_meta/opencode~1child-session").is_none()
+                    && let Some(event) = self.turn.acp_command(update) {
+                    self.emit(event);
+                }
                 match update["sessionUpdate"].as_str() {
                     Some("agent_message_chunk")
                         if update.pointer("/_meta/opencode~1child-session").is_none() =>
                     {
                         self.message_delta(&update["content"]["text"]);
                     }
-                    Some("tool_call") => {
+                    Some("plan") if params["sessionId"].as_str() == Some(&self.turn.session)
+                        && update.pointer("/_meta/opencode~1child-session").is_none() => {
+                        self.emit(StreamEvent::WorkerPlan(crate::stream::worker_steps(&update["entries"], "content")));
+                    }
+                    Some("tool_call") if params["sessionId"].as_str() == Some(&self.turn.session)
+                        && update.pointer("/_meta/opencode~1child-session").is_none() => {
                         self.complete_message();
                         let title = update["title"].as_str().unwrap_or("OpenCode");
                         let name = title.strip_prefix("belph_").map_or_else(
@@ -842,6 +1145,37 @@ impl Rpc {
                 }
             }
             _ => {}
+        }
+        // コマンド結果や編集通知とは分離し、失敗・取消・同時完了も表示から外す。
+        if matches!(self.kind, RunKind::Worker(_)) {
+            let update = &params["update"];
+            let finished = match method {
+                "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
+                    && matches!(params["item"]["type"].as_str(),Some("commandExecution" | "fileChange" | "mcpToolCall"))
+                    => params["item"]["id"].as_str(),
+                "session/update" if params["sessionId"].as_str() == Some(&self.turn.session)
+                    && update.pointer("/_meta/opencode~1child-session").is_none()
+                    && matches!(update["sessionUpdate"].as_str(),Some("tool_call" | "tool_call_update"))
+                    && matches!(update["status"].as_str(),Some("completed" | "failed" | "cancelled"))
+                    => update["toolCallId"].as_str(),
+                _ => None,
+            };
+            if let Some(id) = finished.filter(|s| !s.is_empty()) {
+                use crate::stream::ToolOutcome;
+                let (item, result) = if method == "session/update" {
+                    (update, &update["rawOutput"])
+                } else {
+                    (&params["item"], &params["item"])
+                };
+                let code = result["exitCode"].as_i64().or_else(|| result["metadata"]["exit"].as_i64());
+                let outcome = match item["status"].as_str() {
+                    Some("cancelled" | "canceled" | "declined" | "interrupted") => ToolOutcome::Cancelled,
+                    Some("failed") => ToolOutcome::Failed,
+                    _ if code.is_some_and(|n| n != 0) || result["isError"] == true => ToolOutcome::Failed,
+                    _ => ToolOutcome::Ended,
+                };
+                self.emit(StreamEvent::ToolFinished {id:id.into(), outcome});
+            }
         }
     }
 
@@ -909,6 +1243,78 @@ fn opencode_terminal_error(line: &str, rate_errors: &mut u8) -> Option<&'static 
     None
 }
 
+// 外部ディレクトリ要求は read でも kind=other。先行する親セッションの
+// read 通知と照合できたときにだけ、既知の単一ファイル形式を受け入れる。
+fn repeatable_read(call: &Value) -> Option<&str> {
+    use std::path::{Component, Path};
+    if call["kind"]!="other" || call["status"]!="pending"
+        || call.as_object()?.keys().any(|key| !matches!(key.as_str(),
+            "kind" | "status" | "title" | "toolCallId" | "locations" | "rawInput")) {
+        return None;
+    }
+    let raw = call["rawInput"].as_object()?;
+    let file = raw.get("filepath")?.as_str()?;
+    let parent = raw.get("parentDir")?.as_str()?;
+    let path = Path::new(file);
+    if raw.len()!=2 || !path.is_absolute() || path.parent()? != Path::new(parent)
+        || file.starts_with(['\\', '/']) && cfg!(windows)
+        || file.chars().any(|c| c.is_control() || matches!(c, '*' | '?'))
+        || path.components().any(|c| c==Component::ParentDir)
+        || path.file_name()?.to_str()?.contains(':') {
+        return None;
+    }
+    let locations = call["locations"].as_array()?;
+    if locations.is_empty() || !locations.iter().all(|l| l["path"]==file || l["path"]==parent) { return None; }
+    Some(file)
+}
+
+fn resolve_read(file: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(file);
+    if !path.is_file() { return None; }
+    path.canonicalize().ok()
+}
+
+// 表示用の位置比較ではリンクをたどらず、許可の条件にも使わない。
+fn acp_input(call: &Value, cwd: &std::path::Path) -> Value {
+    use std::path::{Component, Path};
+    let mut input = call.clone();
+    let Some(object) = input.as_object_mut() else { return input };
+    object.remove("belphWorkspace");
+    object.remove("belphRepeatRead");
+    let raw = &call["rawInput"];
+    let mut paths = Vec::new();
+    for key in ["filepath", "parentDir"] {
+        if let Some(path) = raw.get(key) {
+            paths.push(path);
+        }
+    }
+    if let Some(dirs) = raw.get("directories") {
+        match dirs.as_array() {
+            Some(items) => paths.extend(items),
+            None => paths.push(dirs),
+        }
+    }
+    if let Some(locations) = call["locations"].as_array() {
+        paths.extend(locations.iter().map(|loc| &loc["path"]));
+    }
+    if paths.is_empty() {
+        return input;
+    }
+    let mut unknown = false;
+    let mut outside = false;
+    for item in paths {
+        let path = Path::new(item.as_str().unwrap_or_default());
+        if !path.is_absolute() || [path, cwd].iter().any(|p| p.components().any(|c| c == Component::ParentDir)) {
+            unknown = true;
+        } else if !path.starts_with(cwd) {
+            outside = true;
+        }
+    }
+    let relation = if outside { "outside" } else if unknown { "unknown" } else { "inside" };
+    object.insert("belphWorkspace".into(), json!({"cwd":cwd,"relation":relation}));
+    input
+}
+
 fn permission_option<'a>(params: &'a Value, kind: &str) -> Option<&'a str> {
     params["options"]
         .as_array()?
@@ -943,6 +1349,12 @@ fn is_missing_session(text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod codex_test;
+
+#[cfg(test)]
+mod opencode_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{ChatRole, NewTask, SettingsPatch, Task, TaskStatus};
@@ -950,6 +1362,311 @@ mod tests {
         assistant, env::ClaudeEnv, events::RecordingSink, mcp, orchestrator, state::Core,
         store::Store,
     };
+
+    #[test]
+    fn acp_marks_only_completed_edits_as_changes() {
+        let mut turn = Turn::default();
+        for status in ["cancelled", "failed", "completed"] {
+            let start = json!({"sessionUpdate":"tool_call","kind":"edit","toolCallId":"change"});
+            assert!(turn.acp_command(&start).is_none());
+            let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"change","status":status});
+            assert_eq!(turn.acp_command(&update), (status=="completed").then_some(StreamEvent::FilesChanged));
+            assert!(turn.acp_command(&update).is_none());
+        }
+    }
+
+    #[test]
+    fn acp_parallel_edit_tracks_checks_even_when_input_arrives_late() {
+        let mut turn = Turn::default();
+        for status in ["completed", "failed", "cancelled"] {
+            turn.acp_command(&json!({"sessionUpdate":"tool_call","toolCallId":"a","kind":"execute"}));
+            turn.acp_command(&json!({"sessionUpdate":"tool_call","toolCallId":"b","kind":"edit","status":status}));
+            let result = turn.acp_command(&json!({"sessionUpdate":"tool_call_update","toolCallId":"a",
+                "rawInput":{"command":"pytest"},"rawOutput":{"exitCode":0},"status":"completed"}));
+            assert!(matches!(result, Some(StreamEvent::CommandEnd { overlapped_edit, .. }) if overlapped_edit == (status == "completed")));
+            assert!(turn.running_tools.is_empty());
+        }
+    }
+
+    #[test]
+    fn acp_command_retains_input_across_updates_until_completion() {
+        let mut turn = Turn::default();
+        let start = json!({"sessionUpdate":"tool_call","toolCallId":"a","rawInput":{"command":"go test ./..."}});
+        assert!(turn.acp_command(&start).is_none());
+        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawInput":null,
+            "status":"completed","rawOutput":{"metadata":{"exit":1}}});
+        let event = turn.acp_command(&update).unwrap();
+        assert!(matches!(event, StreamEvent::CommandEnd {exit_code:Some(1),command,..} if command=="go test ./..."));
+        assert!(turn.acp_command(&update).is_none());
+    }
+
+    // テストバイナリ自身をスタブとして起動し、標準入出力を含めて検証する。
+    #[test]
+    fn denial_peer() {
+        let Ok(provider) = std::env::var("BELPH_TEST_DENIAL_PEER") else { return };
+        let acp = provider == "opencode";
+        let read = || -> Value {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let start = read();
+        if !acp {
+            println!("\n{}", json!({"id":start["id"],"result":{"turn":{"id":"active"}}}));
+        }
+        for id in [41, 42] {
+            let command = if id == 41 { "git push" } else { "git status" };
+            let request = if acp {
+                json!({"id":id,"method":"session/request_permission","params":{"sessionId":"books",
+                    "toolCall":{"toolCallId":id.to_string(),"title":"Bash","rawInput":{"command":command}},
+                    "options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}})
+            } else {
+                json!({"id":id,"method":"item/commandExecution/requestApproval","params":{"command":command}})
+            };
+            println!("\n{request}");
+        }
+        for _ in 0..2 {
+            let reply = read();
+            let denied = reply["id"] == 41;
+            assert!(denied || reply["id"] == 42);
+            if acp {
+                assert_eq!(reply["result"]["outcome"]["optionId"], if denied { "no" } else { "yes" });
+            } else {
+                assert_eq!(reply["result"]["decision"], if denied { "decline" } else { "accept" });
+            }
+        }
+        let steer = read();
+        assert_eq!(steer["method"], if acp { "session/prompt" } else { "turn/steer" });
+        let text = steer["params"][if acp { "prompt" } else { "input" }][0]["text"].as_str().unwrap();
+        assert!(text.contains("git push") && text.ends_with("差分だけ確認"));
+        if acp {
+            println!("{}",json!({"id":steer["id"],"result":{"stopReason":"end_turn"}}));
+            println!("{}",json!({"id":start["id"],"result":{"stopReason":"end_turn"}}));
+        } else {
+            println!("{}",json!({"id":steer["id"],"result":{"turnId":"active"}}));
+            println!("{}",json!({"method":"turn/completed","params":{"turn":{"id":"active","status":"completed"}}}));
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_denial_steers_after_both_decisions_without_waiting_for_report() {
+        for provider in [AgentProvider::OpenCode, AgentProvider::Codex] {
+            let (core, _) = crate::state::testing::core_with_sink();
+            let id = core.store.create_task(NewTask { title: "注文".into(), ..Default::default() }).unwrap().id;
+            core.store.update_task(id, crate::models::TaskPatch {status: Some(TaskStatus::Running), ..Default::default()}).unwrap();
+            let spec = RunSpec {
+                kind: RunKind::Worker(id), cwd: std::env::current_dir().unwrap(), session: SessionMode::Ephemeral,
+                scope: mcp::McpScope::Task(id), name: None, append_system_prompt: None, prompt: None,
+                model: None, stream_input: false, include_partial: false, can_ask: true,
+            };
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact","agent_rpc::tests::denial_peer","--nocapture"]).env("BELPH_TEST_DENIAL_PEER",provider.command());
+            let control = RunControl::new();
+            core.runs.try_register_task(id, control.clone()).unwrap();
+            let (mut rpc, _events) = start_rpc(&core, cmd, provider, &spec, control).unwrap();
+            rpc.prompting = true;
+            rpc.turn.session = "books".into();
+            let answer = async {
+                loop {
+                    let pending = core.store.pending_approvals().unwrap();
+                    if pending.len() == 2 {
+                        let push = pending.iter().find(|a| a.summary.contains("git push")).unwrap();
+                        let status = pending.iter().find(|a| a.summary.contains("git status")).unwrap();
+                        core.approvals.decide(&core, &push.id, false, Some("差分だけ確認".into())).unwrap();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        core.approvals.decide(&core, &status.id, true, None).unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let run = async {
+                if provider == AgentProvider::OpenCode { rpc.acp_prompt("books","確認").await }
+                else { rpc.codex_turn("books","確認").await }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(12), async { tokio::join!(run, answer) }).await.unwrap();
+            result.unwrap();
+            assert!(core.store.take_instructions(id).unwrap().is_empty());
+            assert_eq!(core.store.list_events(id, 20).unwrap().iter().filter(|e| e.kind == "instruction").count(), 1);
+            assert_eq!(core.store.awaiting_replies(id).unwrap(), 0);
+            let row = core.store.task_effort().unwrap().remove(0);
+            assert_eq!((row.decisions, row.replies), (2, 0));
+        }
+    }
+
+    #[test]
+    fn codex_steer_peer() {
+        if std::env::var_os("BELPH_TEST_STEER_PEER").is_none() { return; }
+        let read = || -> Value {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let start = read();
+        if std::env::var("BELPH_TEST_STEER_PEER").as_deref() == Ok("late") {
+            assert_eq!(start["method"], "turn/steer");
+            let next = read();
+            assert_eq!(next["method"], "release");
+            println!("\n{}", json!({"id":start["id"],"result":{"turnId":"active"}}));
+            return;
+        }
+        assert_eq!(start["method"], "turn/start");
+        println!("\n{}", json!({"id":start["id"],"result":{"turn":{"id":"active"}}}));
+        for (index, text) in ["在庫", "注文"].iter().enumerate() {
+            let request = read();
+            assert_eq!(request["method"], "turn/steer");
+            assert_eq!(request["params"]["threadId"], "books");
+            assert_eq!(request["params"]["expectedTurnId"], "active");
+            assert!(request["params"]["input"][0]["text"].as_str().unwrap().ends_with(text));
+            println!("{}", json!({"method":"turn/plan/updated","params":{"threadId":"books",
+                "plan":[{"step":"集計","status":"inProgress"}]}}));
+            let reply = if index == 0 {
+                json!({"id":request["id"],"result":{"turnId":"active"}})
+            } else {
+                json!({"id":request["id"],"error":{"code":-32602,"message":"turn ended"}})
+            };
+            println!("{reply}");
+        }
+        println!("{}", json!({"method":"turn/completed","params":{"turn":{"id":"active","status":"completed"}}}));
+    }
+
+    #[tokio::test]
+    async fn codex_late_receipt_restores_reply_wait_without_replaying_the_instruction() {
+        let (core, _) = crate::state::testing::core_with_sink();
+        let id = core.store.create_task(NewTask { title: "集計".into(), ..Default::default() }).unwrap().id;
+        core.store.update_task(id, crate::models::TaskPatch {
+            status: Some(TaskStatus::Running), session_id: Some("codex:books".into()), ..Default::default()
+        }).unwrap();
+        let spec = RunSpec {
+            kind: RunKind::Worker(id), cwd: std::env::current_dir().unwrap(), session: SessionMode::Ephemeral,
+            scope: mcp::McpScope::Task(id), name: None, append_system_prompt: None, prompt: None,
+            model: None, stream_input: false, include_partial: false, can_ask: true,
+        };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact","agent_rpc::tests::codex_steer_peer","--nocapture"]).env("BELPH_TEST_STEER_PEER","late");
+        let control = RunControl::new();
+        let (mut rpc, _events) = start_rpc(&core, cmd, AgentProvider::Codex, &spec, control).unwrap();
+        rpc.turn.session = "books".into();
+        rpc.active_turn = Some("active".into());
+        core.store.queue_instruction(id, "在庫").unwrap();
+        rpc.send_steer().await.unwrap();
+        rpc.steer.as_mut().unwrap().deadline = Some(tokio::time::Instant::now());
+        assert!(rpc.next().await.unwrap().is_null());
+        assert_eq!(core.board_cards().unwrap()[0].uncertain_instructions.len(), 1);
+        rpc.send(json!({"method":"release"})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rpc.next()).await.unwrap().unwrap();
+        let card = &core.board_cards().unwrap()[0];
+        assert!(card.uncertain_instructions.is_empty());
+        assert_eq!(card.awaiting_replies, 1);
+        assert!(core.store.take_instructions(id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn codex_steering_preserves_order_and_only_rejected_messages_reach_report() {
+        let (core, _) = crate::state::testing::core_with_sink();
+        let id = core.store.create_task(NewTask { title: "集計".into(), ..Default::default() }).unwrap().id;
+        core.store.update_task(id, crate::models::TaskPatch {status: Some(TaskStatus::Running), ..Default::default()}).unwrap();
+        let spec = RunSpec {
+            kind: RunKind::Worker(id), cwd: std::env::current_dir().unwrap(), session: SessionMode::Ephemeral,
+            scope: mcp::McpScope::Task(id), name: None, append_system_prompt: None, prompt: None,
+            model: None, stream_input: false, include_partial: false, can_ask: true,
+        };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact","agent_rpc::tests::codex_steer_peer","--nocapture"]).env("BELPH_TEST_STEER_PEER","1");
+        let control = RunControl::new();
+        let run = core.runs.try_register_task(id, control.clone()).unwrap();
+        let (mut rpc, mut events) = start_rpc(&core, cmd, AgentProvider::Codex, &spec, control).unwrap();
+        rpc.prompting = true;
+        rpc.turn.session = "books".into();
+        for text in ["在庫","注文"] {
+            orchestrator::message_task(&core,id,text.into(),TaskStatus::Running,None, None).await.unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(15),rpc.codex_turn("books","集計")).await.unwrap().unwrap();
+        assert_eq!(result["id"], "active");
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::WorkerPlan(steps))) if steps.len() == 1));
+        rpc.notification("item/completed", &json!({"threadId":"books","item":{
+            "type":"commandExecution","command":"cargo test","status":"failed","exitCode":101}}));
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::WorkerPlan(_)))));
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::CommandEnd {failed:true,exit_code:Some(101),..}))));
+        rpc.notification("item/started", &json!({"threadId":"books","item":{
+            "id":"test","type":"commandExecution","command":"cargo test"}}));
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::ToolUse {..}))));
+        for (thread, status) in [("other","completed"), ("books","failed"), ("books","completed")] {
+            rpc.notification("item/completed", &json!({"threadId":thread,"item":{
+                "type":"fileChange","changes":[{"path":"orders.rs"}],"status":status}}));
+            assert_eq!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::FilesChanged))),
+                thread == "books" && status == "completed");
+        }
+        rpc.notification("item/completed", &json!({"threadId":"books","item":{
+            "id":"test","type":"commandExecution","command":"cargo test","status":"completed","exitCode":0}}));
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::CommandEnd {overlapped_edit:true,..}))));
+        assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::ToolFinished {id, outcome:crate::stream::ToolOutcome::Ended})) if id=="test"));
+        for (status, code, expected) in [("cancelled",1,"tool_cancelled"),("failed",0,"tool_failed"),
+                ("completed",1,"tool_failed"),("completed",0,"tool_end")] {
+            let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":status,"rawOutput":{"metadata":{"exit":code}}});
+            rpc.notification("session/update",&json!({"sessionId":"other","update":update}));
+            assert!(events.try_recv().is_err());
+            rpc.notification("session/update",&json!({"sessionId":"books","update":update}));
+            assert!(matches!(events.try_recv(),Ok(RunMsg::Event(StreamEvent::ToolFinished {id,outcome})) if id=="lookup" && outcome.kind()==expected));
+        }
+        assert_eq!(core.store.take_instructions(id).unwrap(), ["注文"]);
+        assert!(core.store.take_instructions(id).unwrap().is_empty());
+        core.runs.unregister_task(id, run);
+    }
+
+    #[test]
+    fn repeat_read_requires_a_single_consistent_file_and_a_live_read_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("books.txt");
+        std::fs::write(&file,"books").unwrap();
+        let mut turn = Turn::default();
+        let request = json!({"kind":"other","status":"pending","toolCallId":"a",
+            "rawInput":{"filepath":file,"parentDir":dir.path()},"locations":[{"path":file}]});
+        assert_eq!(repeatable_read(&request),file.to_str());
+        assert!(resolve_read(file.to_str().unwrap()).is_some());
+        assert!(resolve_read(dir.path().to_str().unwrap()).is_none());
+        for (field,value) in [("kind",json!("edit")),("locations",json!([{"path":"elsewhere"}])),
+            ("_meta",json!({"opencode/child-session":"child"})),("status",json!("failed"))] {
+            let mut bad = request.clone();
+            bad[field] = value;
+            assert!(repeatable_read(&bad).is_none());
+        }
+        let mut command = request.clone();
+        command["rawInput"]["command"]=json!("test");
+        assert!(repeatable_read(&command).is_none());
+        let mut call = json!({"toolCallId":"a","kind":"read","title":"read","status":"pending","sessionUpdate":"tool_call"});
+        turn.acp_command(&call);
+        assert!(turn.pending_reads.contains("a"));
+        call["kind"]=json!("edit");
+        turn.acp_command(&call);
+        assert!(!turn.pending_reads.contains("a"));
+        let mut forged = request;
+        forged["belphRepeatRead"]=json!("forged");
+        assert!(acp_input(&forged,dir.path()).get("belphRepeatRead").is_none());
+    }
+
+    #[test]
+    fn acp_compares_all_reported_paths_with_the_launch_directory_without_opening_them() {
+        let root = std::env::current_dir().unwrap();
+        let cwd = root.join("books");
+        let book = cwd.join("orders.csv");
+        let sibling = root.join("books-old");
+        let call = json!({"rawInput":{"filepath": book,"parentDir": cwd}});
+        assert_eq!(acp_input(&call, &cwd)["belphWorkspace"]["relation"], "inside");
+        for raw in [
+            json!({"filepath": book,"parentDir": sibling}),
+            json!({"directories":[cwd,sibling],"command":"list"}),
+        ] {
+            let input = acp_input(&json!({"rawInput":raw,"belphWorkspace":{"relation":"inside"}}), &cwd);
+            assert_eq!(input["belphWorkspace"]["relation"], "outside");
+            assert_eq!(input["rawInput"], raw);
+        }
+        for path in [std::path::PathBuf::from("orders.csv"), cwd.join("../orders.csv")] {
+            let input = acp_input(&json!({"locations":[{"path":path}]}), &cwd);
+            assert_eq!(input["belphWorkspace"]["relation"], "unknown");
+        }
+        assert!(acp_input(&json!({"belphWorkspace":{"relation":"inside"}}), &cwd)["belphWorkspace"].is_null());
+    }
 
     #[test]
     fn codex_keeps_a_listed_model_and_replaces_an_unavailable_model_with_the_catalog_default() {

@@ -39,7 +39,7 @@ pub const PR_CLOSED: &str = "PR はマージかクローズされました";
 /// この head では差し戻さず、新しい push が来たら確認し直す（factory.ts の verdictOf が ok と読む）
 pub const MANUAL_OK: &str = "マージ可（人が判断）。手動で完了にしました";
 /// 確認が修正の push を待つ時の blocker の書き出し。これ以外の blocked は人が保留にしたもの
-const FIX_WAIT_PREFIX: &str = "修正待ち: ";
+pub(crate) const FIX_WAIT_PREFIX: &str = "修正待ち: ";
 /// 並びの途中の確認役の段階で、PR のレビューが通るのを待つチケットの blocker の書き出し（Belph が付ける）
 pub const REVIEW_WAIT_PREFIX: &str = "レビュー待ち: ";
 
@@ -456,11 +456,18 @@ pub fn checks_view(core: &Core) -> Result<ChecksView> {
     let mut view = ChecksView { checks: core.store.list_board_task_checks()?, links: Vec::new(), gates: Vec::new() };
     let board: BTreeMap<i64, Task> = core.store.list_board_tasks()?.into_iter().map(|t| (t.id, t)).collect();
     let mut all = None;
+    let mut observed = None;
     for g in core.store.list_pr_gates()? {
         let Some(task) = board.get(&g.task_id) else { continue };
         let latest = core.store.latest_pr_check(task.id)?;
+        let mut check_id = None;
         if let Some(c) = &latest {
-            let stale = !is_current(&g, c);
+            if observed.is_none() {
+                observed = Some(core.store.get_automaton()?);
+            }
+            let stale = !is_current(&g, c) || c.pr_url != g.pr_url || (!task.status.is_closed()
+                && !observed.as_ref().is_some_and(|state| matches_observed_head(&g, state)));
+            if !stale { check_id = Some(c.id); }
             // レビューのチケットが持つ、確認役の段階の結果として出す
             let phase = crate::phases::review_stage(task.stages()).map(|r| r.phase).or(task.phase).unwrap_or(DevPhase::Review);
             view.checks.extend(c.items.iter().map(|i| TaskCheck {
@@ -481,6 +488,7 @@ pub fn checks_view(core: &Core) -> Result<ChecksView> {
             task_id: task.id,
             pr_url: g.pr_url.clone(),
             head: g.checked_sha.clone(),
+            check_id,
             rounds: g.rounds,
             fix_task_id: g.fix_task_id,
             summary: latest.map(|c| c.summary),
@@ -537,8 +545,14 @@ fn current_check(core: &Core, g: &PrGate, task_id: i64) -> Result<Option<PrCheck
     Ok(core.store.latest_pr_check(task_id)?.filter(|c| is_current(g, c)))
 }
 
+/// 修正中などで再検品を保留していても、既に観測した push・クローズを無視しない。
+pub(crate) fn matches_observed_head(g: &PrGate, state: &crate::models::AutomatonState) -> bool {
+    state.baselines.is_empty() || state.baselines.values().rev().find_map(|obs| obs.prs.get(&g.pr_url))
+        .is_some_and(|pr| g.checked_sha.as_deref() == Some(pr.head_sha.as_str()))
+}
+
 /// 結果が今の確認のものか（確認を始め直した後に出て、確認を始めた head に対するもの）
-fn is_current(g: &PrGate, c: &PrCheck) -> bool {
+pub(crate) fn is_current(g: &PrGate, c: &PrCheck) -> bool {
     c.id > g.check_after && g.checked_sha.as_deref().is_some_and(|sha| !c.head.is_empty() && (sha.starts_with(&c.head) || c.head.starts_with(sha)))
 }
 
@@ -767,6 +781,14 @@ mod tests {
         core.store.get_task(id).unwrap().unwrap()
     }
 
+    fn expected_review(core: &Core, id: i64) -> crate::models::ExpectedReview {
+        let task = task(core, id);
+        let info = checks_view(core).unwrap().gates.into_iter().find(|g| g.task_id == id).unwrap();
+        crate::models::ExpectedReview {
+            head: info.head.unwrap(), check_id: info.check_id.unwrap(), status: task.status, updated_at: task.updated_at,
+        }
+    }
+
     /// テストの環境には claude が無いので、修正の Desktop への依頼は裏で失敗して needs_you になる。それを待つ
     async fn wait_delegation_failed(core: &Core, fix_id: i64) {
         for _ in 0..100 {
@@ -837,6 +859,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manual_verdict_is_for_the_displayed_head_check_and_decision_only() {
+        use crate::orchestrator::complete_task;
+        let (core, _) = pr_core(false);
+        see_prs(&core, &[pr("aaaaaaa1")]).await;
+        let id = gate(&core).task_id;
+        finish_two(&core, id, "aaaaaaa", CheckStatus::Ok, CheckStatus::Human);
+        pr_events(&core).await;
+        let expected = expected_review(&core, id);
+        let before = task(&core, id);
+        assert_eq!(before.status, TaskStatus::NeedsYou);
+        assert!(complete_task(&core, id, None).await.is_err());
+        for head in ["aaaaaaa", "aaaaaaa2"] {
+            let mut other = expected.clone();
+            other.head = head.into();
+            assert!(complete_task(&core, id, Some(other)).await.is_err(), "head {head} で確定してしまった");
+        }
+        let mut changed = expected.clone();
+        changed.status = TaskStatus::Blocked;
+        assert!(complete_task(&core, id, Some(changed)).await.is_err());
+        let mut old = expected.clone();
+        old.updated_at = "前の版".into();
+        assert!(complete_task(&core, id, Some(old)).await.is_err());
+
+        // 同じ head に再提出されても、チケットの版は変わらない。
+        let check = core.store.latest_pr_check(id).unwrap().unwrap();
+        core.store.add_pr_check(id, &check.pr_url, &check.head, "再確認", &check.items).unwrap();
+        assert!(complete_task(&core, id, Some(expected)).await.is_err());
+        assert_eq!(task(&core, id), before);
+        let current = expected_review(&core, id);
+        let done = complete_task(&core, id, Some(current)).await.unwrap();
+        assert_eq!(done.result.as_deref(), Some(MANUAL_OK));
+    }
+
+    #[tokio::test]
+    async fn a_stale_manual_verdict_neither_stops_a_reviewer_nor_expires_an_approval() {
+        use crate::models::{Approval, ApprovalStatus};
+        use crate::orchestrator::complete_task;
+        let (core, _) = pr_core(false);
+        see_prs(&core, &[pr("aaaaaaa1")]).await;
+        let id = gate(&core).task_id;
+        finish_two(&core, id, "aaaaaaa1", CheckStatus::Ok, CheckStatus::Human);
+        pr_events(&core).await;
+        let before = task(&core, id);
+        let expected = expected_review(&core, id);
+        let control = crate::runner::RunControl::new();
+        let run = core.runs.try_register_task(id, control.clone()).unwrap();
+        assert!(complete_task(&core, id, Some(expected.clone())).await.is_err());
+        assert!(!control.is_killed());
+        core.runs.unregister_task(id, run);
+
+        core.store.insert_approval(&Approval {
+            id: "request".into(), requester: "worker".into(), task_id: Some(id), tool_name: "Bash".into(),
+            input: json!({}), summary: "操作の承認".into(), status: ApprovalStatus::Pending,
+            created_at: crate::store::now_rfc3339(), decided_at: None,
+        }).unwrap();
+        assert!(complete_task(&core, id, Some(expected)).await.is_err());
+        assert_eq!(core.store.get_approval("request").unwrap().unwrap().status, ApprovalStatus::Pending);
+        assert_eq!(task(&core, id), before);
+    }
+
+    #[tokio::test]
+    async fn a_push_observed_during_a_fix_blocks_the_previous_manual_verdict() {
+        let (core, _) = pr_core(false);
+        see_prs(&core, &[pr("aaaaaaa1")]).await;
+        let id = gate(&core).task_id;
+        finish(&core, id, "要修正（head aaaaaaa）\n直すこと");
+        pr_events(&core).await;
+        let expected = expected_review(&core, id);
+        let fix = gate(&core).fix_task_id.unwrap();
+        core.store.update_task(fix, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        see_prs(&core, &[pr("aaaaaaa2")]).await;
+        // 修正役が実行中なので、まだレビューの対象を切り替えていない。
+        assert_eq!(gate(&core).checked_sha.as_deref(), Some("aaaaaaa1"));
+        let view = checks_view(&core).unwrap();
+        assert_eq!(view.gates[0].check_id, None);
+        assert!(view.checks.iter().any(|c| c.task_id == id && c.stale));
+        assert!(crate::orchestrator::complete_task(&core, id, Some(expected)).await.is_err());
+        assert_eq!(task(&core, id).status, TaskStatus::Blocked);
+        assert_eq!(task(&core, fix).status, TaskStatus::Running);
+    }
+
+    #[tokio::test]
     async fn manual_completion_is_kept_until_a_new_head_even_if_the_checklist_said_fix() {
         let (core, _) = desktop_core();
         see_prs(&core, &[pr("aaaaaaa1")]).await;
@@ -848,7 +952,7 @@ mod tests {
         assert_eq!(task(&core, fix_id).phase, Some(DevPhase::Review));
         wait_delegation_failed(&core, fix_id).await;
         assert_eq!(task(&core, id).status, TaskStatus::Blocked);
-        let t = crate::orchestrator::complete_task(&core, id).await.unwrap();
+        let t = crate::orchestrator::complete_task(&core, id, Some(expected_review(&core, id))).await.unwrap();
         assert_eq!((t.status, t.result.as_deref()), (TaskStatus::Done, Some(MANUAL_OK)));
 
         pr_events(&core).await;
@@ -1157,7 +1261,7 @@ mod tests {
         let id = gate(&core).task_id;
         finish_two(&core, id, "aaaaaaa1", CheckStatus::Ok, CheckStatus::Human);
         pr_events(&core).await;
-        crate::orchestrator::complete_task(&core, id).await.unwrap();
+        crate::orchestrator::complete_task(&core, id, Some(expected_review(&core, id))).await.unwrap();
         see_prs(&core, &[]).await;
         assert!(left(&core).is_none());
     }
@@ -1416,7 +1520,7 @@ mod tests {
         let v = checks_view(&core).unwrap();
         assert_eq!(v.links, vec![PrLink { task_id: b.id, gate_task_id: id }]);
         assert_eq!(v.checks.iter().map(|c| (c.task_id, c.phase, c.id.as_str(), c.head.as_deref(), c.stale)).collect::<Vec<_>>(), [(b.id, DevPhase::Implementation, "tests", None, false)]);
-        assert_eq!(v.gates, vec![GateInfo { task_id: id, pr_url: pr("x").url, head: Some("aaaaaaa1".into()), rounds: 0, fix_task_id: None, summary: None }]);
+        assert_eq!(v.gates, vec![GateInfo { task_id: id, pr_url: pr("x").url, head: Some("aaaaaaa1".into()), check_id: None, rounds: 0, fix_task_id: None, summary: None }]);
 
         finish(&core, id, "要修正（head aaaaaaa）\n- 旧クライアントの判定が無い");
         let v = checks_view(&core).unwrap();
@@ -1426,6 +1530,7 @@ mod tests {
         assert_eq!((c.phase, c.id.as_str(), c.status, c.head.as_deref(), c.stale), (DevPhase::Review, "outcome", CheckStatus::Ng, Some("aaaaaaa"), false));
         assert!(c.fix.contains("旧クライアント") && !c.at.is_empty());
         assert_eq!(v.gates[0].summary.as_deref(), Some("api と web を確認"));
+        assert_eq!(v.gates[0].check_id, Some(core.store.latest_pr_check(id).unwrap().unwrap().id));
 
         // 新しい push で確認し直している間は、前の head の結果を古いものとして出す
         see_prs(&core, &[pr("bbbbbbb2")]).await;
@@ -1433,6 +1538,7 @@ mod tests {
         let c = v.checks.iter().find(|c| c.task_id == id).unwrap();
         assert_eq!((c.head.as_deref(), c.stale), (Some("aaaaaaa"), true));
         assert_eq!(v.gates[0].head.as_deref(), Some("bbbbbbb2"));
+        assert_eq!(v.gates[0].check_id, None);
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(json["checks"][0]["taskId"], b.id);
         assert!(json["checks"][0]["head"].is_null() && json["checks"][0]["stale"] == false, "実行役の結果にも head・stale を必ず出す");

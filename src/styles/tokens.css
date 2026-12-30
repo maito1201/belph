@@ -1,15 +1,16 @@
 /* デザイントークンと共通部品。full と mini で共有する。
    方針: ダーク固定の無彩色。色は状態（要対応・実行中・ブロック・完了）を示す小さな印にだけ使う。
-   文字は Geist（英数字）＋ヒラギノ角ゴ（和文）。数値は等幅数字。 */
+   文字は Geist（英数字）＋Noto Sans JP（和文）。数値は等幅数字。 */
 
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
+@import "@fontsource-variable/noto-sans-jp";
 
 :root {
   color-scheme: dark;
 
-  --font-ui: "Geist Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
-  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-ui: "Geist Variable", "Noto Sans JP Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Noto Sans JP Variable", ui-monospace, "SF Mono", Menlo, monospace;
 
   /* 面（暗い順） */
   --bg-app: #0a0a0b;
@@ -30,8 +31,8 @@
   --fg: #ededed;
   --fg-strong: #fafafa;
   --fg-muted: #a1a1aa;
-  --fg-faint: #71717a;
-  --fg-ghost: #52525b;
+  --fg-faint: #9b9ba6;
+  --fg-ghost: #94949f;
 
   /* 状態の色。面に敷かず、ドット・アイコン・細い線にだけ使う */
   --st-needs: #fb923c;
@@ -39,7 +40,7 @@
   --st-todo: #a1a1aa;
   --st-blocked: #f87171;
   --st-done: #4ade80;
-  --st-dropped: #71717a;
+  --st-dropped: #9999a3;
   --st-info: #60a5fa;
 
   /* 状態色を背景にうっすら敷く時の濃さ */
@@ -90,9 +91,21 @@ body {
   color: var(--fg);
   font-size: 13px;
   line-height: 1.5;
-  font-feature-settings: "palt" 1;
+  line-break: strict;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+/* 和文の句読点を詰めず、短い見出しや操作名は行の長さをそろえる。 */
+:where(h1, h2, h3, h4, button, legend, summary, .drawer-title, .drawer-focus-text) {
+  text-wrap: balance;
+}
+:where(p, dd, li, .msg-text, .settings-note) {
+  text-wrap: pretty;
+}
+:where(textarea, input)::placeholder {
+  color: var(--fg-faint);
+  opacity: 1;
 }
 
 body.mode-full {
@@ -288,7 +301,7 @@ select {
   border-radius: var(--radius-xs);
   background: rgb(255 255 255 / 0.02);
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
@@ -448,7 +461,7 @@ kbd {
   border-bottom-width: 2px;
   border-radius: var(--radius-xs);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 15px;
   text-align: center;
   color: var(--fg-muted);

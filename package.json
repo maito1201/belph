@@ -11,7 +11,8 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "lint": "eslint . && tsc --noEmit",
-    "check": "pnpm lint && pnpm test && cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test"
+    "check:ui": "node scripts/ui/check.mjs",
+    "check": "pnpm lint && pnpm test && pnpm check:ui && cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test"
   },
   "dependencies": {
     "@dnd-kit/core": "6.3.1",
@@ -19,6 +20,7 @@
     "@dnd-kit/utilities": "3.2.2",
     "@fontsource-variable/geist": "^5.3.1",
     "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource-variable/noto-sans-jp": "^6.0.1",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
     "lucide-react": "^1.91.0",
@@ -40,6 +42,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.13.0",
     "jsdom": "^30.1.2",
+    "playwright-core": "^1.66.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.71.2",
     "vite": "^8.0.16",

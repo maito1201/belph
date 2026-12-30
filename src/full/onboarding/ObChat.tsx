@@ -10,6 +10,7 @@ import "../automation.css";
 import "./ob-chat.css";
 
 export interface ObChatProps {
+  chaptersInStage?: boolean;
   /** 対話の進行（useOnboarding の戻り値） */
   ob: Onboarding;
 }
@@ -24,7 +25,7 @@ const MAX_INPUT_HEIGHT = 6 * 21 + 8;
 const FLOW = 280;
 
 /** 初期設定とパーソナライズ設定の、下の帯。上から、章の行と誰の番か・発言・操作 */
-export default function ObChat({ ob }: ObChatProps) {
+export default function ObChat({ ob, chaptersInStage }: ObChatProps) {
   const { advance, back, turn, placeholder, draft } = ob;
   const logRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -111,7 +112,7 @@ export default function ObChat({ ob }: ObChatProps) {
     <section className={classes} aria-label="アシスタントとのチャット" data-turn={turn}>
       <div className="ob-rail">
         <div className="ob-col ob-rail-in">
-          <nav className="wf-crumbs ob-chapters" aria-label="章">
+          {chaptersInStage ? <h2 className="ob-edit-title">仕事の進め方</h2> : <nav className="wf-crumbs ob-chapters" aria-label="章">
             {ob.chapters.map((c, i) => {
               const later = c.later ? " is-later" : "";
               return (
@@ -131,7 +132,7 @@ export default function ObChat({ ob }: ObChatProps) {
                 </Fragment>
               );
             })}
-          </nav>
+          </nav>}
           {turn === "talk" ? (
             <span className="chat-state" role="status">
               <LoaderCircle className="spin" width={12} height={12} aria-hidden="true" />

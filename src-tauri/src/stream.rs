@@ -13,21 +13,61 @@
 
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Ended,
+    Failed,
+    Cancelled,
+}
+
+impl ToolOutcome {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Ended => "tool_end",
+            Self::Failed => "tool_failed",
+            Self::Cancelled => "tool_cancelled",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     Init { session_id: String, model: String },
     /// 新しい assistant メッセージの開始（途中文章のリセットに使う）
     MessageStart,
+    WorkerPlan(Vec<crate::models::WorkerStep>),
+    FilesChanged,
+    CommandEnd { overlapped_edit: bool, command: String, cwd: String, exit_code: Option<i64>, failed: bool },
     TextDelta { text: String },
     /// assistant メッセージの text ブロック1つ
     AssistantText { text: String },
     ToolUse { id: String, name: String, input: Value },
+    /// RPC の終了通知。成功・検証の判定には使わない。
+    ToolFinished { id: String, outcome: ToolOutcome },
     ToolResult { tool_use_id: String, is_error: bool, text: String },
     /// ターン終わりの要約（category: "completed" など。needs_action が空でなければ人の対応が要る）
     TurnSummary { category: String, detail: String, needs_action: String },
     /// 5時間枠の使用率
-    RateLimit { utilization: Option<f64> },
+    RateLimit { utilization: Option<f64>, resets_at: Option<i64> },
     Result { ok: bool, text: String, cost_usd: f64, session_id: Option<String>, permission_denials: usize },
+}
+
+/// 一部分だけ数えると進捗を誤認させるため、不正・過大な一覧は表示を解除する。
+pub fn worker_steps(entries: &Value, key: &str) -> Vec<crate::models::WorkerStep> {
+    use crate::models::{StepStatus, WorkerStep};
+    let Some(rows) = entries.as_array().filter(|a| a.len() <= 100) else { return vec![] };
+    rows.iter().map(|row| {
+        let status = match row["status"].as_str()? {
+            "pending" => StepStatus::Pending,
+            "in_progress" | "inProgress" => StepStatus::InProgress,
+            "completed" => StepStatus::Completed,
+            "cancelled" | "canceled" => StepStatus::Cancelled,
+            _ => return None,
+        };
+        let value = row[key].as_str()?.trim();
+        if value.is_empty() || value.chars().count() > 500 { return None; }
+        Some(WorkerStep { text: value.split_whitespace().collect::<Vec<_>>().join(" "), status })
+    }).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -54,6 +94,7 @@ pub fn parse_line(line: &str) -> Vec<StreamEvent> {
         Some("assistant") => parse_assistant(&v),
         Some("user") => parse_tool_results(&v),
         Some("rate_limit_event") => vec![StreamEvent::RateLimit {
+            resets_at: v.pointer("/rate_limit_info/unifiedWindows/five_hour/resetsAt").and_then(Value::as_i64),
             utilization: v.pointer("/rate_limit_info/unifiedWindows/five_hour/utilization").and_then(Value::as_f64),
         }],
         Some("result") => vec![parse_result(&v)],
@@ -98,6 +139,9 @@ fn parse_assistant(v: &Value) -> Vec<StreamEvent> {
             "text" if !subagent => {
                 let text = s(b, "text");
                 (!text.trim().is_empty()).then_some(StreamEvent::AssistantText { text })
+            }
+            "tool_use" if !subagent && b["name"] == "TodoWrite" => {
+                Some(StreamEvent::WorkerPlan(worker_steps(&b["input"]["todos"], "content")))
             }
             "tool_use" => Some(StreamEvent::ToolUse {
                 id: s(b, "id"),
@@ -157,6 +201,22 @@ pub fn is_missing_conversation(text: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plans_normalize_codex_acp_and_parent_todos_without_counting_partial_data() {
+        let codex = worker_steps(&json!([{"step":"在庫確認","status":"inProgress"}]), "step");
+        let entries = json!([{"content":"在庫確認","status":"in_progress"}]);
+        assert_eq!(codex.len(), 1);
+        assert_eq!(worker_steps(&entries, "content"), codex);
+        let mut data = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"TodoWrite","input":{"todos":entries}}
+        ]}});
+        assert_eq!(parse_line(&data.to_string()), vec![StreamEvent::WorkerPlan(codex)]);
+        data["parent_tool_use_id"] = json!("child");
+        assert!(matches!(parse_line(&data.to_string()).as_slice(), [StreamEvent::ToolUse { .. }]));
+        assert!(worker_steps(&json!([{"step":"集計","status":"completed"},{}]), "step").is_empty());
+        assert!(worker_steps(&json!([{"step":"集計","status":"unknown"}]), "step").is_empty());
+    }
 
     #[test]
     fn init_and_ignored_system_lines() {
@@ -221,8 +281,8 @@ mod tests {
     #[test]
     fn rate_limit_and_turn_summary() {
         let rl = r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1791540226}}}}"#;
-        assert_eq!(parse_line(rl), vec![StreamEvent::RateLimit { utilization: Some(0.42) }]);
-        assert_eq!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#), vec![StreamEvent::RateLimit { utilization: None }]);
+        assert_eq!(parse_line(rl), vec![StreamEvent::RateLimit { utilization: Some(0.42), resets_at: Some(1791540226) }]);
+        assert_eq!(parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#), vec![StreamEvent::RateLimit { utilization: None, resets_at: None }]);
 
         let sum = r#"{"type":"system","subtype":"post_turn_summary","status_category":"completed","status_detail":"1+1の答え: 2","needs_action":""}"#;
         assert_eq!(

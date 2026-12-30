@@ -134,6 +134,7 @@ fn report(core: &Core, name: &str, r: Result<()>) {
 
 /// 10秒ごとと、チケットが新着になった時: 間隔が来た定期のノードと、PR のレビュー・修正が終わった・チケットが新着になった出来事を流し、AI エージェントにたまった項目を渡し、順番待ちのチケットを実行役に動かす
 async fn run_tick(core: &SharedCore, clock: &mut Clock) {
+    runner::expire_rate_limit(core, chrono::Utc::now().timestamp());
     let (wf, sw) = match engine_workflow(core).and_then(|wf| Ok((wf, Sw::read(core)?))) {
         Ok(v) => v,
         Err(e) => return set_error(core, format!("オートメーションの図: {e:#}")),
@@ -565,17 +566,30 @@ repository { name nameWithOwner } comments(last: 20) { nodes { createdAt author 
 reviews(last: 20) { nodes { createdAt author { login } } } \
 commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
-/// 1回の gh api graphql で全部見る問い合わせ。チケットが持つ Issue は変数（o{i}・n{i}・i{i}）、見張る PR・Issue は URL（w{i}）で渡す
-fn query(held: &[HeldIssue], watched: &[String]) -> String {
-    let mut vars: String = (0..held.len()).map(|i| format!(", $o{i}: String!, $n{i}: String!, $i{i}: Int!")).collect();
-    vars.extend((0..watched.len()).map(|i| format!(", $w{i}: URI!")));
-    let watches: String = (0..watched.len())
+fn watch_fields(watched: &[String]) -> String {
+    (0..watched.len())
         .map(|i| {
             format!(
                 " w{i}: resource(url: $w{i}) {{ ... on PullRequest {{ state commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }} }} ... on Issue {{ state }} }}"
             )
         })
-        .collect();
+        .collect()
+}
+
+fn watch_args(watched: &[String]) -> Vec<String> {
+    let vars = (0..watched.len()).map(|i| format!("$w{i}: URI!")).collect::<Vec<_>>().join(", ");
+    let mut args = vec!["api".into(), "graphql".into(), "-f".into(), format!("query=query({vars}) {{ {} }}", watch_fields(watched))];
+    for (i, url) in watched.iter().enumerate() {
+        args.extend(["-f".into(), format!("w{i}={url}")]);
+    }
+    args
+}
+
+/// 1回の gh api graphql で全部見る問い合わせ。チケットが持つ Issue は変数（o{i}・n{i}・i{i}）、見張る PR・Issue は URL（w{i}）で渡す
+fn query(held: &[HeldIssue], watched: &[String]) -> String {
+    let mut vars: String = (0..held.len()).map(|i| format!(", $o{i}: String!, $n{i}: String!, $i{i}: Int!")).collect();
+    vars.extend((0..watched.len()).map(|i| format!(", $w{i}: URI!")));
+    let watches = watch_fields(watched);
     let issues: String = (0..held.len())
         .map(|i| {
             format!(
@@ -607,8 +621,12 @@ fn gh_args(held: &[HeldIssue], watched: &[String]) -> Vec<String> {
 }
 
 pub(crate) async fn fetch(core: &Core, held: &[HeldIssue], watched: &[String]) -> Result<Observation> {
+    parse_observation(&gh_output(core, gh_args(held, watched)).await?, held, watched)
+}
+
+async fn gh_output(core: &Core, args: Vec<String>) -> Result<String> {
     let mut cmd = tokio::process::Command::new(core.env.program("gh"));
-    cmd.args(gh_args(held, watched))
+    cmd.args(args)
         .env("PATH", &core.env.path_var)
         .current_dir(&core.env.home)
         .stdin(Stdio::null())
@@ -625,20 +643,30 @@ pub(crate) async fn fetch(core: &Core, held: &[HeldIssue], watched: &[String]) -
     if !out.status.success() && !stdout.trim_start().starts_with('{') {
         bail!("gh が失敗しました: {}", clip(String::from_utf8_lossy(&out.stderr).trim(), 200));
     }
-    parse_observation(&stdout, held, watched)
+    Ok(stdout.into_owned())
 }
 
 /// gh api graphql の出力を読む。チケットが持つ Issue が見つからない（NOT_FOUND）のは NOT_FOUND として読み、ほかのエラーは失敗にする
 pub fn parse_observation(json: &str, held: &[HeldIssue], watched: &[String]) -> Result<Observation> {
+    read_observation(json, held, watched, false)
+}
+
+fn read_observation(json: &str, held: &[HeldIssue], watched: &[String], targets_only: bool) -> Result<Observation> {
     let v: Value = serde_json::from_str(json).context("gh の出力を読めません")?;
     // チケットが持つ Issue（h{i}）のエラーはその Issue だけ見ない（権限が無い org など。PR の様子まで見られなくしない）。
     // 見つからない（NOT_FOUND）のは NOT_FOUND として残す。ほかのエラーは失敗にする
     let mut unreadable = std::collections::HashSet::new();
+    let mut unavailable = std::collections::HashMap::new();
     for e in v.get("errors").and_then(Value::as_array).into_iter().flatten() {
         let alias = e["path"][0].as_str().unwrap_or("");
         let numbered = |p: char| alias.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        // 見張る PR・Issue のエラーはその1件だけ見ない（次のハートビートでまた見る）
+        // 監視対象そのものに付いたエラーだけを記録する。CI 等の部分失敗は判定しない。
         if numbered('w') {
+            if e["path"].as_array().is_some_and(|p| p.len()==1)
+                && let Some(kind @ ("NOT_FOUND" | "FORBIDDEN")) = e["type"].as_str() {
+                unavailable.insert(alias.to_string(),kind);
+                continue;
+            }
             log::warn!("ハートビート: 見張る PR・Issue を見られません（{alias}）: {}", clip(&e.to_string(), 200));
             unreadable.insert(alias.to_string());
             continue;
@@ -667,6 +695,27 @@ pub fn parse_observation(json: &str, held: &[HeldIssue], watched: &[String]) -> 
             .to_string()
     };
     let mut obs = Observation::default();
+    for (i, url) in watched.iter().enumerate() {
+        let alias = format!("w{i}");
+        if unreadable.contains(&alias) {
+            continue;
+        }
+        let Some(node) = data.get(&alias) else { continue };
+        let state = if let Some(kind) = unavailable.get(&alias) {
+            *kind
+        } else if node.is_null() {
+            "NOT_FOUND"
+        } else if let Some(state @ ("OPEN" | "CLOSED" | "MERGED")) = node["state"].as_str() {
+            state
+        } else {
+            continue;
+        };
+        let checks = node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str().unwrap_or("").to_string();
+        obs.watched.insert(url.clone(), WatchedState { state:state.into(), checks, ..Default::default() });
+    }
+    if targets_only {
+        return Ok(obs);
+    }
     let prs = data["prs"]["nodes"].as_array().ok_or_else(|| anyhow!("gh の出力に PR の一覧がありません"))?;
     for n in prs {
         let (url, head_sha) = (text(n, "url"), text(n, "headRefOid"));
@@ -719,16 +768,6 @@ pub fn parse_observation(json: &str, held: &[HeldIssue], watched: &[String]) -> 
         })
         .collect();
     obs.held = held_map;
-    for (i, url) in watched.iter().enumerate() {
-        let alias = format!("w{i}");
-        if unreadable.contains(&alias) {
-            continue;
-        }
-        let node = &data[alias.as_str()];
-        let state = node.get("state").and_then(Value::as_str).unwrap_or("NOT_FOUND").to_string();
-        let checks = node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str().unwrap_or("").to_string();
-        obs.watched.insert(url.clone(), WatchedState { state, checks });
-    }
     Ok(obs)
 }
 
@@ -747,16 +786,53 @@ pub fn normalize_watch_url(url: &str) -> Option<String> {
     Some(format!("https://github.com/{owner}/{name}/{kind}/{n}"))
 }
 
-/// 見張る URL（重複なし・上限まで）
-fn watched_urls(watches: &[(i64, Watch)]) -> Vec<String> {
+fn remember_watches(
+    st: &mut crate::models::AutomatonState,
+    active: &std::collections::BTreeSet<String>,
+    mut watched: BTreeMap<String, WatchedState>,
+    now: &str,
+) {
+    watched.retain(|url,_| active.contains(url));
+    st.watch_history.retain(|url, _| active.contains(url));
+    for (url, sample) in &mut watched {
+        sample.unavailable_count = if sample.unavailable() {
+            sample.checks.clear();
+            st.watch_history.get(url).map_or(1,|prev| prev.unavailable_count.saturating_add(1))
+        } else { 0 };
+        st.watch_history.insert(url.clone(), crate::models::WatchSample {
+            at: now.into(), state: sample.state.clone(), checks: sample.checks.clone(),
+            unavailable_count: sample.unavailable_count,
+            needs_review: sample.unavailable_count >= crate::models::WATCH_UNAVAILABLE_LIMIT,
+        });
+    }
+    st.watched = watched;
+}
+
+/// 1 回の取得上限を超える場合は前回の続きから。失敗したバッチだけで後続を塞がない。
+fn watched_urls(core: &Core, watches: &[(i64, Watch)]) -> Result<Vec<String>> {
     let mut urls: Vec<String> = watches.iter().map(|(_, w)| w.url.clone()).collect();
     urls.sort();
     urls.dedup();
-    if urls.len() > MAX_WATCHED {
-        log::warn!("ハートビート: 見張る PR・Issue {} 件のうち、先頭 {MAX_WATCHED} 件だけ見ます", urls.len());
-        urls.truncate(MAX_WATCHED);
+    if !urls.is_empty() || {
+        let st = core.store.get_automaton()?;
+        !st.watched.is_empty() || !st.watch_history.is_empty()
+    } {
+        core.store.update_automaton(|st| {
+            // 取得に失敗しても前回の結果を新しい判断に使わない。画面用の watch_history は残す。
+            st.watched.clear();
+            st.watch_history.retain(|url,_| urls.binary_search(url).is_ok());
+            if urls.len() <= MAX_WATCHED {
+                return;
+            }
+            if let Some(last) = &st.watch_cursor {
+                let start = urls.partition_point(|url| url <= last);
+                urls.rotate_left(start);
+            }
+            urls.truncate(MAX_WATCHED);
+            st.watch_cursor = urls.last().cloned();
+        })?;
     }
-    urls
+    Ok(urls)
 }
 
 /// 5時間枠の使用率が ceiling（0-1）以上（枠を使い切って全部がエラーになるのを避ける）
@@ -823,12 +899,22 @@ impl Batch {
 fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) -> Result<Map<String, Value>> {
     let now = chrono::Local::now().fixed_offset();
     let since = |kind: &str| core.store.count_events_since_progress(t.id, kind, "");
-    let watch = core.store.get_watch(t.id)?;
-    let met = watch.as_ref().is_some_and(|w| watched.get(&w.url).is_some_and(|s| s.satisfies(w.until)));
+    let watch = if t.status == TaskStatus::Blocked { core.store.get_watch(t.id)? } else { None };
+    let observed = watch.as_ref().and_then(|w| watched.get(&w.url).map(|s| (w, s)));
+    let met = observed.is_some_and(|(w, s)| s.satisfies(w.until));
+    let setback = observed.and_then(|(w, s)| s.setback(w.until));
+    let reason = setback.zip(observed).map(|(why, (w,s))| {
+        if s.unavailable() {
+            format!("{} で{}。{}の成否は不明です。既存の権限内で URL と監視条件を確認し、移転先や代替の確認方法を検討してください。削除や完了を推定せず、権限変更が必要なら本人に相談してください",w.url,why,w.until.label())
+        } else {
+            format!("{} で{}。{}の条件は未達です。最新の状態と原因を確認し、同じ待ち条件に戻す前に次の手を判断してください", w.url, why, w.until.label())
+        }
+    });
     let idle = chrono::DateTime::parse_from_rfc3339(&t.updated_at).map(|at| (now - at).num_minutes()).unwrap_or(i64::MAX);
-    let queued = core.store.queued_work()?.iter().any(|w| w.task_id == t.id);
+    let queued = core.store.is_queued(t.id)?;
     // 別の確認役の段階でレビューを待つチケットは、PR が閉じても「待っていたことが起きた」にしない（gate::advance_reviewed が次の段階へ進める）
     let review_wait = t.status == TaskStatus::Blocked && t.blocker.as_deref().is_some_and(|b| b.starts_with(gate::REVIEW_WAIT_PREFIX));
+    let reviewing = setback.is_some() && core.agent_given.lock().unwrap().values().any(|ids| ids.contains(&t.id));
     let v = json!({
         "status": t.status.as_str(),
         "executor": t.executor.as_str(),
@@ -839,7 +925,11 @@ fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) 
         "pr_review": is_review_task(t),
         "paused": t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)),
         "planned": t.plan.is_some(),
-        "watching": review_wait || (watch.is_some() && !met),
+        "watching": review_wait || reviewing || (watch.is_some() && !met && setback.is_none()),
+        "watch_reviews": if setback.is_some() { since("watch_review")? } else { 0 },
+        "watch_failed": setback.is_some() && !review_wait,
+        "watch_reason": reason,
+        "watch_setback": setback,
         "watch_met": met && !review_wait,
         "waiting_for": watch.as_ref().map_or(String::new(), |w| format!("{} が{}", w.url, w.until.label())),
         "handed_off": since("handoff")? > 0,
@@ -856,7 +946,9 @@ fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) 
 }
 
 fn task_item(core: &Core, t: &Task, note: &str, watched: &BTreeMap<String, WatchedState>) -> Result<Item> {
-    Ok(Item { note: note.to_string(), task: Some(t.id), fields: task_fields(core, t, watched)?, manual: false })
+    let fields = task_fields(core, t, watched)?;
+    let note = if t.status == TaskStatus::Blocked && fields["watch_failed"] == true { fields["watch_reason"].as_str().unwrap_or(note) } else { note };
+    Ok(Item { note: note.to_string(), task: Some(t.id), fields, manual: false })
 }
 
 /// どの項目でも使える全体の値
@@ -1007,7 +1099,7 @@ impl<'a> Walk<'a> {
                 NodeKind::Schedule | NodeKind::Event => bail!("{}はきっかけなので、線を受け取れません", node.name()),
                 // エンジンがたどるのは平らに展開した図（engine_workflow）。階層の部品は残っていない
                 NodeKind::Function | NodeKind::FnInput | NodeKind::FnOutput => bail!("{}は階層の部品なので、展開してからたどります", node.name()),
-                NodeKind::FindTasks => {
+                NodeKind::FindTasks if !node.flag("refresh_watches") => {
                     let statuses: Vec<TaskStatus> = node.choices("statuses").iter().filter_map(|s| TaskStatus::parse(s)).collect();
                     let watched = core.store.get_automaton()?.watched;
                     let note = match node.text("note") {
@@ -1021,11 +1113,37 @@ impl<'a> Walk<'a> {
                     self.note(node, if items.is_empty() { "該当なし".into() } else { format!("{}件", items.len()) }, false);
                     self.follow(node, "out", Batch { flow: Flow::Tasks, items }).await
                 }
+                NodeKind::FindTasks => {
+                    if !node.choices("statuses").iter().any(|s| s == "blocked") {
+                        self.note(node, "ブロック中のチケットは対象外", false);
+                        return Ok(false);
+                    }
+                    let urls = watched_urls(core, &core.store.list_watches()?)?;
+                    if urls.is_empty() {
+                        self.note(node, "監視対象なし", false);
+                        return Ok(false);
+                    }
+                    self.note(node, format!("監視先 {}件を確認中", urls.len()), false);
+                    runlog::progress(core, &mut self.run);
+                    let output = gh_output(core, watch_args(&urls)).await?;
+                    let obs = read_observation(&output, &[], &urls, true)?;
+                    let active = core.store.list_watches()?.into_iter().map(|(_, w)| w.url).collect();
+                    let st = core.store.update_automaton(|st| remember_watches(st, &active, obs.watched, &now_rfc3339()))?;
+                    core.emit_tasks();
+                    let mut items = Vec::new();
+                    for t in core.store.list_tasks(Some(&[TaskStatus::Blocked]), false)? {
+                        if core.store.get_watch(t.id)?.is_some_and(|w| st.watched.contains_key(&w.url)) {
+                            items.push(task_item(core, &t, &node.text("note"), &st.watched)?);
+                        }
+                    }
+                    self.note(node, format!("{}件確認", items.len()), false);
+                    self.follow(node, "out", Batch { flow: Flow::Tasks, items }).await
+                }
                 NodeKind::GithubChanges => {
                     self.note(node, "GitHub を見ている", false);
                     runlog::progress(core, &mut self.run);
                     let held = held_issues(&core.store.list_tasks(None, false)?);
-                    let watched = watched_urls(&core.store.list_watches()?);
+                    let watched = watched_urls(core, &core.store.list_watches()?)?;
                     let obs = fetch(core, &held, &watched).await.context("GitHub を見られませんでした")?;
                     self.observed(node, &batch.note(), obs).await
                 }
@@ -1132,6 +1250,7 @@ impl<'a> Walk<'a> {
         let note = if own.trim().is_empty() { note } else { own.as_str() };
         // 見張りは比べる様子に入れない（待っている状態になったかだけを見る）
         let watched = std::mem::take(&mut obs.watched);
+        let active: std::collections::BTreeSet<_> = core.store.list_watches()?.into_iter().map(|(_, w)| w.url).collect();
         let now = now_rfc3339();
         let filter = DiffFilter::of(node);
         let mut changes = Vec::new();
@@ -1151,9 +1270,12 @@ impl<'a> Walk<'a> {
                 }
             };
             st.baselines.insert(node.id.clone(), settled);
-            st.watched = watched;
+            remember_watches(st, &active, watched, &now);
             st.last_beat_at = Some(now.clone());
         })?;
+        if !active.is_empty() {
+            core.emit_tasks();
+        }
         core.update_engine(|e| e.last_beat_at = Some(now));
         self.note(node, if changes.is_empty() { "変化なし".into() } else { format!("変化 {}件", changes.len()) }, !changes.is_empty());
         if changes.is_empty() {
@@ -1286,6 +1408,10 @@ pub fn on_settled(core: &SharedCore, task_id: i64, kind: &str) {
             return Ok(());
         }
         let Some(t) = core.store.get_task(task_id)? else { return Ok(()) };
+        if matches!(t.status, TaskStatus::NeedsYou | TaskStatus::Blocked) && t.status.as_str() == kind
+            && core.runs.defer_settlement(task_id, t.status) {
+            return Ok(());
+        }
         let watched = core.store.get_automaton()?.watched;
         let mut w = Walk::new(core, &wf, sw);
         let mut r = Ok(false);
@@ -1297,6 +1423,9 @@ pub fn on_settled(core: &SharedCore, task_id: i64, kind: &str) {
             }
         }
         w.finish();
+        if matches!(r, Ok(true)) {
+            core.store.arrived.notify_one();
+        }
         r.map(drop)
     })() {
         log::warn!("#{task_id} を止まった時の流れに回せません: {e:#}");
@@ -1378,6 +1507,11 @@ fn enqueue(core: &Core, node: &Node, batch: Batch) -> bool {
             _ => false,
         };
         match queue.iter_mut().find(|i| same(i)) {
+            Some(i) if i.fields.get("watch_failed") == Some(&Value::Bool(true)) || item.fields.get("watch_failed") == Some(&Value::Bool(true)) => {
+                let manual = i.manual;
+                *i = item;
+                i.manual |= manual;
+            }
             Some(i) => i.manual |= item.manual,
             None => queue.push(item),
         }
@@ -1433,7 +1567,15 @@ async fn flush_agents(core: &SharedCore, wf: &Workflow, sw: Sw, only: Option<&[S
         {
             continue;
         }
-        let queued = core.agent_queue.lock().unwrap().remove(&node.id).unwrap_or_default();
+        let mut queued = core.agent_queue.lock().unwrap().remove(&node.id).unwrap_or_default();
+        // 待っている間に復旧・停止・監視先変更があった時は、古い失敗を理由に起こさない。
+        queued.retain(|i| current_watch_request(core, i).unwrap_or_else(|e| {
+            errors.push(format!("監視結果の再確認: {e:#}"));
+            false
+        }));
+        if queued.is_empty() {
+            continue;
+        }
         match run_one(core, node, &queued) {
             Ok(true) => started += 1,
             Ok(false) => {
@@ -1449,6 +1591,19 @@ async fn flush_agents(core: &SharedCore, wf: &Workflow, sw: Sw, only: Option<&[S
         bail!("{}", errors.join(" / "));
     }
     Ok(started)
+}
+
+fn current_watch_request(core: &Core, item: &Item) -> Result<bool> {
+    if item.fields.get("watch_reason").and_then(Value::as_str) != Some(&item.note) {
+        return Ok(true);
+    }
+    let Some(id) = item.task else { return Ok(false) };
+    let Some(t) = core.store.get_task(id)? else { return Ok(false) };
+    if t.status != TaskStatus::Blocked || !pushable(core, &t)? {
+        return Ok(false);
+    }
+    let current = task_fields(core, &t, &core.store.get_automaton()?.watched)?;
+    Ok(current["watch_failed"] == true && current["watch_reason"] == item.fields["watch_reason"])
 }
 
 /// AI エージェントを1回起こす。渡すチケットが全部、実行中・完了・消えていたら起こさない
@@ -1512,6 +1667,9 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
     }
     for (id, why) in &tasks {
         core.store.add_event(*id, "drive", &format!("{name}に渡す: {why}"))?;
+        if queued.iter().any(|i| i.task == Some(*id) && i.fields.get("watch_reason").and_then(Value::as_str) == Some(why)) {
+            core.store.add_event(*id, "watch_review", why)?;
+        }
         if is_planner(node) {
             core.store.add_event(*id, PLAN_ASKED, &format!("{name}が段階を決める"))?;
         }
@@ -1610,29 +1768,40 @@ fn upstream<'a>(wf: &'a Workflow, id: &str, kind: NodeKind) -> Vec<&'a Node> {
 }
 
 /// チケットが、遂行の条件（5時間枠の使用率と、足したルール）を今満たしているか
-fn gate_open(core: &Core, gate: &Node, t: &Task) -> Result<bool> {
-    if rate_limited(core, gate.num("rate_ceiling") / 100.0) {
-        return Ok(false);
+fn usage_wait(core: &Core, ceiling: f64) -> Option<String> {
+    let engine = core.engine.lock().unwrap();
+    let usage = engine.rate_limit_utilization.filter(|u| *u >= ceiling / 100.0)?;
+    let expiry = engine.rate_limit_expires_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|at| format!(" · {} に再判定", at.with_timezone(&chrono::Local).format("%H:%M"))).unwrap_or_default();
+    Some(format!("5時間枠 {:.0}% 使用 · 上限 {ceiling}%{expiry}", usage * 100.0))
+}
+
+fn gate_wait(core: &Core, gate: &Node, t: &Task) -> Result<Option<String>> {
+    if let Some(reason) = usage_wait(core, gate.num("rate_ceiling")) {
+        return Ok(Some(reason));
     }
-    if gate.rules().is_empty() {
-        return Ok(true);
+    if !gate.rules().is_empty() {
+        let item = task_item(core, t, "", &core.store.get_automaton()?.watched)?;
+        if !filter_holds(gate, &item, &global_fields(core)?) {
+            return Ok(Some(format!("条件待ち · {}", gate.name())));
+        }
     }
-    let item = task_item(core, t, "", &core.store.get_automaton()?.watched)?;
-    Ok(filter_holds(gate, &item, &global_fields(core)?))
+    Ok(None)
 }
 
 /// チケットの会話で作業させる AI エージェント: 流れてきたチケットを、項目の値で埋めた指示ごと順番待ちに入れる。
 /// すでに順番待ちのチケット（推進役や別の実行役が先に決めた）は置き換えない。入れた・入っていたら true
 fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<bool> {
-    let waiting: Vec<i64> = core.store.queued_work()?.iter().map(|w| w.task_id).collect();
     let mut taken = false;
+    let mut added = false;
     for item in items {
         let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
-        if !sw.agent || t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(t.id) {
+        if !sw.agent || t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(t.id)
+            || t.blocker.as_deref().is_some_and(|s| s.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)) {
             continue;
         }
         taken = true;
-        if waiting.contains(&t.id) {
+        if core.store.is_queued(t.id)? {
             continue;
         }
         // 前の「チケットを操作」が指示を決めていればそれを、無ければこのノードの指示を使う
@@ -1640,63 +1809,102 @@ fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<boo
             Some(decided) => decided.to_string(),
             None => fill(core, &node.text("prompt"), item),
         };
-        core.store.queue_work(t.id, &node.id, instructions.trim())?;
+        if item.fields.get("watch_met") == Some(&Value::Bool(true)) {
+            let Some(watch) = core.store.get_watch(t.id)? else { continue };
+            if item.fields["waiting_for"] != format!("{} が{}",watch.url,watch.until.label())
+                || !core.store.queue_watch_work(t.id,&node.id,instructions.trim(),&watch)? { continue; }
+        } else {
+            core.store.queue_work(t.id, &node.id, instructions.trim())?;
+        }
+        added = true;
         core.store.add_event(t.id, "drive", &format!("{}に渡す: {}", node.name(), item.note))?;
+    }
+    if added {
+        core.emit_tasks();
     }
     Ok(taken)
 }
 
 /// 順番待ちのチケットを、ボードの並び順で実行役に動かす。同時実行の上限・待たせる時刻（やり直し）・5時間枠はここで守る。動かした数を返す
 async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize> {
+    use crate::models::{StartupCause, StartupWait};
     let queue = core.store.queued_work()?;
+    let mut waits = BTreeMap::new();
+    let mut startup = BTreeMap::new();
     if queue.is_empty() {
+        if !core.engine.lock().unwrap().worker_waits.is_empty() {
+            core.update_engine(|e| {
+                e.worker_waits.clear();
+                e.startup_waits.clear();
+            });
+        }
         return Ok(0);
     }
     let now = chrono::Local::now().fixed_offset();
     let max_parallel = core.store.get_settings()?.max_parallel;
     let mut started = 0;
+    let mut removed = false;
     for w in queue {
         let id = w.task_id;
         let Some(t) = core.store.get_task(id)? else { continue };
+        if t.updated_at != w.task_updated_at {
+            continue;
+        }
         // 順番待ちに入れたノードが図に残っているか。実行役でなくなったノード（指示を決める部品に変わった昔の実行役）と
         // 推進役が入れたチケットは、図の最初の実行役が、その条件で引き受ける
         let listed = w.worker == PUSHED || wf.nodes.iter().any(|n| n.id == w.worker && n.enabled);
         let node = wf.nodes.iter().find(|n| n.id == w.worker && n.enabled && is_worker(n)).or_else(|| wf.nodes.iter().find(|n| n.enabled && is_worker(n)));
         // 終わった・人の担当になった・ほかで始まったチケットと、図から外されたノードが入れたチケットは順番待ちから外す
-        if t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(id) || !listed {
-            core.store.unqueue_work(id)?;
+        if t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(id) || !listed
+            || t.blocker.as_deref().is_some_and(|s| s.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)) {
+            removed |= core.store.take_queued_work(&w)?;
             continue;
         }
         // 図の「遂行の条件」: 実行役の前にある条件を、全部満たすまで待つ
         let gates = node.map(|n| gates_before(wf, &n.id)).unwrap_or_default();
-        let mut open = true;
         for gate in &gates {
-            open = open && gate_open(core, gate, &t)?;
+            if let Some(reason) = gate_wait(core, gate, &t)? {
+                waits.insert(id, reason);
+                break;
+            }
         }
-        if !open {
+        if waits.contains_key(&id) {
             continue;
         }
         // 踏む段階がまだ決まっていない新着は始めない（計画役が決めるのを待つ。PR のレビュー・修正は自分の段階を持って生まれる）。
         // 図に計画役が無ければ待っても決まらないので、人に回す
         if t.plan.is_none() && t.status == TaskStatus::Todo && !gate::is_gate_or_fix(&t) {
-            if !wf.nodes.iter().any(|n| n.enabled && is_planner(n)) {
-                core.store.unqueue_work(id)?;
+            if !wf.nodes.iter().any(|n| n.enabled && is_planner(n)) && core.store.take_queued_work(&w)? {
                 ask_human_to_plan(core, &t, prompts::PLAN_NO_PLANNER)?;
             }
             continue;
         }
         // 使用率の上限は、遂行の条件があればそこで見ている。無い実行役は、自分の上限で待つ
-        let limited = gates.is_empty() && rate_limited(core, node.map_or(95.0, |n| n.num("rate_ceiling")) / 100.0);
+        if gates.is_empty() && let Some(reason) = usage_wait(core, node.map_or(95.0, |n| n.num("rate_ceiling"))) {
+            waits.insert(id, reason);
+            continue;
+        }
         let due = w.not_before.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).is_none_or(|at| at <= now);
-        if !sw.agent || !due || limited {
+        if !sw.agent || !due {
             continue;
         }
         // このマシンで動かす実行役だけが枠を使う（Claude Desktop の会話は使わない）
         let here = orchestrator::executor_for(core, t.executor)? == Executor::Background && !(t.executor == Executor::Desktop && t.session_id.is_some());
-        if here && (runner::ensure_ready(core).is_err() || core.runs.running_task_ids().len() as i64 >= max_parallel) {
-            continue;
+        if here {
+            // フォルダーや手順が一時的に使えなくても、指示・監視先・再開時刻を失わない。
+            if let Err((cause, error)) = runner::ensure_ready(core)
+                .map_err(|e| (StartupCause::Agent, e))
+                .and_then(|_| orchestrator::task_cwd(core, &t).map_err(|e| (StartupCause::Workspace, e)))
+                .and_then(|_| orchestrator::poteto_mode_for(core, &t).map_err(|e| (StartupCause::Pstack, e))) {
+                startup.insert(id, StartupWait { cause, updated_at: t.updated_at.clone() });
+                waits.insert(id, format!("起動待ち · {error}"));
+                continue;
+            }
+            if core.runs.running_task_ids().len() as i64 >= max_parallel {
+                waits.insert(id, format!("同時実行の上限 · {max_parallel} 件が実行中"));
+                continue;
+            }
         }
-        core.store.unqueue_work(id)?;
         // 図の「開発の段階」: 再開させる指示に、チケットの今の段階と、まだ満たしていない受け入れ要件を添える
         // （新しく着手するチケットは、最初の指示が段階の決まりを全て持っている）
         let staged = node.is_some_and(|n| !upstream(wf, &n.id, NodeKind::Stages).is_empty()) && !w.instructions.trim().is_empty();
@@ -1704,10 +1912,15 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
             Some(brief) => format!("{}\n\n{brief}", w.instructions.trim()),
             None => w.instructions.clone(),
         };
+        if !Sw::read(core)?.agent { continue; }
+        if !core.store.claim_work(&w)? {
+            if w.watch_resume.is_some() { waits.insert(id,"監視条件の再確認待ち".into()); }
+            continue;
+        }
         if let Some(n) = node {
             core.worker_of.lock().unwrap().insert(id, (n.id.clone(), n.name()));
         }
-        let r = work(core, &t, &instructions).await;
+        let r = work(core, &t, &instructions, w.watch_resume.is_some()).await;
         core.worker_of.lock().unwrap().remove(&id);
         match r {
             Ok(()) => {
@@ -1729,6 +1942,19 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
             }
         }
     }
+    if removed {
+        core.emit_tasks();
+    }
+    let changed = {
+        let engine = core.engine.lock().unwrap();
+        engine.worker_waits != waits || engine.startup_waits != startup
+    };
+    if changed {
+        core.update_engine(|e| {
+            e.worker_waits = waits;
+            e.startup_waits = startup;
+        });
+    }
     Ok(started)
 }
 
@@ -1740,9 +1966,9 @@ pub(crate) fn queue_resume(core: &Core, id: i64, instructions: &str) -> Result<(
 }
 
 /// 実行役に、この指示でチケットの仕事をさせる（会話があれば続きから）。待っていた PR・Issue は見るのをやめる
-async fn work(core: &SharedCore, t: &Task, instructions: &str) -> Result<()> {
+async fn work(core: &SharedCore, t: &Task, instructions: &str, watch_claimed: bool) -> Result<()> {
     let id = t.id;
-    if let Some(w) = core.store.get_watch(id)? {
+    if !watch_claimed && let Some(w) = core.store.get_watch(id)? {
         core.store.set_watch(id, None)?;
         core.store.add_event(id, "unblock", &format!("待っていた {} を見るのをやめて、実行役に渡した", w.url))?;
     }
@@ -1801,11 +2027,34 @@ async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> 
                 }
                 let message = fill(core, &node.text("message"), item);
                 let message = message.trim();
+                let question;
+                let message = if message.is_empty() && item.fields.get("watch_failed") == Some(&Value::Bool(true)) {
+                    let url = core.store.get_watch(t.id)?.map(|w| w.url).unwrap_or_default();
+                    let reason = item.fields["watch_setback"].as_str().unwrap_or("監視条件が変わった");
+                    question = format!("{reason}ため（{url}）、自動で進め方を決められませんでした。監視先の URL や再開条件を指定してください。");
+                    &question
+                } else if message.is_empty() && t.status == TaskStatus::Blocked {
+                    let reason = t.blocker.as_deref().filter(|v| !v.trim().is_empty())
+                        .or_else(|| (!t.status_line.trim().is_empty()).then_some(t.status_line.as_str()))
+                        .unwrap_or("再開条件が分かりません");
+                    question = format!("作業が止まっています。{}。再開できる条件や別の進め方を教えてください。", reason.trim().trim_end_matches('。'));
+                    &question
+                } else { message };
                 let text = if message.is_empty() { format!("{}が人に回す", node.name()) } else { message.to_string() };
                 core.store.add_event(t.id, "handoff", &text)?;
                 if t.status != TaskStatus::NeedsYou || !message.is_empty() {
                     let needs = if message.is_empty() { t.needs.clone().unwrap_or_default() } else { message.to_string() };
-                    core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.clone()), ..Default::default() })?;
+                    // 障害の報告はそのまま判断材料になる。別の質問に以前の回答案は付けない。
+                    let brief = if t.status == TaskStatus::Blocked && node.text("message").trim().is_empty() {
+                        t.brief.clone().map(|mut b| {
+                            b.choices.clear();
+                            b
+                        })
+                    } else { None };
+                    core.store.update_task(t.id, TaskPatch {
+                        status: Some(TaskStatus::NeedsYou), needs: Some(needs.clone()), brief,
+                        blocker: Some(String::new()), ..Default::default()
+                    })?;
                     core.emit_tasks();
                     // 人に知らせる。チケットを付けずに出す（付けると出来事「チケットが要対応・ブロックになった」がまた図に流れる）
                     if t.status != TaskStatus::NeedsYou {
@@ -1911,11 +2160,12 @@ fn pushable(core: &Core, t: &Task) -> Result<bool> {
     }
     if t.status == TaskStatus::Blocked
         && let Some(w) = core.store.get_watch(t.id)?
-        && !core.store.get_automaton()?.watched.get(&w.url).is_some_and(|s| s.satisfies(w.until))
+        && (t.blocker.as_deref().is_some_and(|b| b.starts_with(gate::REVIEW_WAIT_PREFIX))
+            || !core.store.get_automaton()?.watched.get(&w.url).is_some_and(|s| s.satisfies(w.until) || s.setback(w.until).is_some()))
     {
         return Ok(false); // トークンを使わずに見張っている（待っていたことが起きたら扱える）
     }
-    if core.store.queued_work()?.iter().any(|w| w.task_id == t.id) {
+    if core.store.is_queued(t.id)? {
         return Ok(false); // 実行役に動かすと決まっている
     }
     // 人に回した後は、人の返事（前進）があるまで人のもの
@@ -1931,10 +2181,10 @@ fn retry(core: &Core, id: i64, message: &str, backoff_min: i64) -> Result<()> {
         core.store.add_event(id, "error", message)?;
     }
     core.store.add_event(id, "retry", &format!("{wait} 分後にやり直す（{}回目）", n + 1))?;
-    core.store.set_not_before(id, Some(at))?;
     core.store.update_task(
         id,
         TaskPatch {
+            retry_at: Some(at),
             status: Some(TaskStatus::Blocked),
             blocker: Some(format!("一時的なエラーのため、{wait}分後にやり直す")),
             activity: Some(String::new()),
@@ -1952,7 +2202,7 @@ pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor:
     let t = orchestrator::get_task(core, id)?;
     // 新着で AI が担当するチケットにも、最初の指示を渡せる
     let fresh = t.status == TaskStatus::Todo && t.executor == Executor::Background && !t.status.is_closed() && !core.runs.is_task_running(id);
-    if !fresh && !pushable(core, &t)? {
+    if (!fresh && !pushable(core, &t)?) || core.store.pending_approvals()?.iter().any(|a| a.task_id == Some(id)) {
         bail!("#{id} は推進役が再開させられる状態ではありません（実行中・完了・PR レビュー・手動で停止・人に回した後・実行役に渡し済みなど）");
     }
     let instructions = instructions.trim();
@@ -1975,21 +2225,43 @@ pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor:
 }
 
 /// 推進役の道具: 人にしかできないことだけを人に回す
-pub fn hand_off_task(core: &Core, id: i64, needs: &str) -> Result<Task> {
+pub fn hand_off_task(core: &Core, id: i64, needs: &str, node: &str, mut brief: crate::models::ReportBrief) -> Result<Task> {
     let t = orchestrator::get_task(core, id)?;
-    if t.status.is_closed() || core.runs.is_task_running(id) {
-        bail!("#{id} は実行中か終わっています");
+    if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id)
+        || t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX))
+        || core.store.pending_approvals()?.iter().any(|a| a.task_id == Some(id))
+    {
+        bail!("#{id} は実行中・終了・手動停止・承認待ちのため人に回せません");
     }
     let needs = needs.trim();
     if needs.is_empty() {
         bail!("needs が空です。人にしかできないことを具体的に書いてください");
     }
-    core.store.add_event(id, "handoff", &format!("推進役が人に回す: {needs}"))?;
+    let version = core.engine.lock().unwrap().assessing.get(node)
+        .and_then(|tasks| tasks.get(&id)).cloned().unwrap_or(t.updated_at);
+    // 同じ問いなら実行役が集めた材料を残す。別の問いに以前の回答案を使わない。
+    let same = t.status == TaskStatus::NeedsYou && t.needs.as_deref().map(str::trim) == Some(needs);
+    let report = if same && brief.evidence.is_none() && brief.next_step.is_none() && brief.choices.is_empty() {
+        t.brief
+    } else {
+        if same && let Some(previous) = t.brief {
+            brief.verification = previous.verification;
+            brief.evidence = brief.evidence.or(previous.evidence);
+            brief.next_step = brief.next_step.or(previous.next_step);
+            if brief.choices.is_empty() {
+                brief.choices = previous.choices;
+            }
+        }
+        Some(brief)
+    };
     let updated = core.store.update_task(
         id,
-        TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), blocker: Some(String::new()), ..Default::default() },
+        TaskPatch {
+            handoff_from: Some(version), brief: report,
+            status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), blocker: Some(String::new()),
+            ..Default::default()
+        },
     )?;
-    core.store.unqueue_work(id)?;
     refresh_drive_stats(core);
     core.emit_tasks();
     core.toast("needs_you", format!("#{id} {needs}"), Some(id));
@@ -2302,6 +2574,173 @@ mod tests {
         assert!(parse_observation(r#"{"data":{"prs":{"nodes":[]}}}"#, &[], &[]).is_err(), "アサインの一覧が無い");
     }
 
+    #[test]
+    fn worker_claim_rejects_a_replaced_deferred_cancelled_or_stale_job() {
+        let (core, _) = core_with_sink();
+        let t = stuck(&core, "入荷", TaskStatus::Blocked, Executor::Background);
+        let store = &core.store;
+        let next = || store.queued_work().unwrap().pop().unwrap();
+        store.queue_work(t.id, PUSHED, "全商品").unwrap();
+        let old = next();
+        store.queue_work(t.id, PUSHED, "書籍だけ").unwrap();
+        assert!(!store.take_queued_work(&old).unwrap());
+        let revised = next();
+        assert_eq!(revised.instructions, "書籍だけ");
+        store.set_not_before(t.id, Some("2030-01-01T00:00:00Z".into())).unwrap();
+        assert!(!store.take_queued_work(&revised).unwrap());
+        let deferred = next();
+        store.unqueue_work(t.id).unwrap();
+        assert!(!store.take_queued_work(&deferred).unwrap());
+        store.queue_work(t.id, PUSHED, "書籍だけ").unwrap();
+        let old = next();
+        store.update_task(t.id, TaskPatch { status_line: Some("変更あり".into()), ..Default::default() }).unwrap();
+        assert!(!store.take_queued_work(&old).unwrap());
+        let current = next();
+        assert!(store.take_queued_work(&current).unwrap());
+        assert!(!store.take_queued_work(&current).unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "rustc で実行役の代役を一時ディレクトリにビルドする"]
+    async fn restored_workspace_delivers_the_queued_instruction_once() {
+        use crate::{env::ClaudeEnv, events::RecordingSink, store::Store};
+        use std::{sync::Arc, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let exe = home.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(home.join("worker.rs"), r#"
+            fn main() {
+                use std::io::Write;
+                let mut log = std::fs::OpenOptions::new().create(true).append(true).open("received").unwrap();
+                writeln!(log, "{}", std::env::args().last().unwrap()).unwrap();
+                drop(log);
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+        "#).unwrap();
+        assert!(std::process::Command::new("rustc").current_dir(home)
+            .args(["worker.rs", "-o"]).arg(&exe).status().unwrap().success());
+        let env = ClaudeEnv { claude_path: Some(exe), home: home.into(), ..ClaudeEnv::for_tests() };
+        let core = Core::new(Store::open_in_memory().unwrap(), Arc::new(RecordingSink::default()), env, home.into());
+        core.mcp.set(crate::mcp::McpEndpoint { port: 1 }).ok().unwrap();
+        agent_on(&core);
+        let t = stuck(&core, "注文", TaskStatus::Running, Executor::Background);
+        core.store.queue_instruction(t.id, "対象は西側の棚").unwrap();
+        core.store.queue_instruction(t.id, "東側も集計").unwrap();
+        core.store.update_task(t.id, TaskPatch {status:Some(TaskStatus::Blocked), interrupted:true, ..Default::default()}).unwrap();
+        let cwd = home.join("shop");
+        core.store.update_task(t.id, TaskPatch { cwd: Some(cwd.to_string_lossy().into_owned()), ..Default::default() }).unwrap();
+        core.store.queue_work(t.id, PUSHED, "書籍の在庫だけ確認").unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert!(core.store.is_queued(t.id).unwrap());
+        let q = core.store.board_cards().unwrap().pop().unwrap().instruction_queue;
+        assert_eq!(q.len(),2);
+        core.store.edit_instruction(t.id,q[0].id,0,"retry_instruction","対象は北側の棚").unwrap();
+        core.store.withdraw_instruction(t.id,q[1].id).unwrap();
+        assert!(core.store.is_queued(t.id).unwrap());
+        std::fs::create_dir(&cwd).unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert!(!core.store.is_queued(t.id).unwrap());
+        assert!(core.engine.lock().unwrap().worker_waits.is_empty());
+        let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(cwd.join("received")) && !text.is_empty() {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        orchestrator::stop_task(&core, t.id, None).await.unwrap();
+        let prompt = prompt.unwrap();
+        assert_eq!(prompt.matches("書籍の在庫だけ確認").count(), 1);
+        assert_eq!(prompt.matches("対象は北側の棚").count(), 1);
+        assert!(!prompt.contains("対象は西側の棚"));
+        assert!(!prompt.contains("東側も集計"));
+    }
+
+    #[tokio::test]
+    async fn missing_workspace_and_pstack_preserve_the_job_until_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::state::testing::core_with_fake_claude(dir.path(), "");
+        core.mcp.set(crate::mcp::McpEndpoint { port: 1 }).ok().unwrap();
+        agent_on(&core);
+        core.store.update_settings(crate::models::SettingsPatch {
+            pstack: Some(true), max_parallel: Some(1), ..Default::default()
+        }).unwrap();
+        // 枠を埋めておく。前提条件が整った後も実際のプロセスは起こさない。
+        let run = core.runs.try_register_task(999, runner::RunControl::new()).unwrap();
+        let t = stuck(&core, "入荷", TaskStatus::Blocked, Executor::Background);
+        let cwd = dir.path().join("shop");
+        core.store.update_task(t.id, TaskPatch { cwd: Some(cwd.to_string_lossy().into_owned()), ..Default::default() }).unwrap();
+        let watch = Watch { url: PR_URL.into(), until: WatchUntil::Merged };
+        core.store.set_watch(t.id, Some(&watch)).unwrap();
+        core.store.queue_work(t.id, PUSHED, "書籍だけ").unwrap();
+        core.store.set_not_before(t.id, Some("2020-01-01T00:00:00Z".into())).unwrap();
+        let queued = core.store.queued_work().unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        let root = dir.path().join("plugin");
+        let mode = root.join("skills/poteto-mode");
+        for expected in ["作業ディレクトリ", "pstack", "SKILL.md", "worker.md", "同時実行の上限"] {
+            assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+            let reason = core.engine.lock().unwrap().worker_waits[&t.id].clone();
+            assert!(reason.contains(expected), "{reason}");
+            let startup = core.engine.lock().unwrap().startup_waits.get(&t.id).cloned();
+            use crate::models::StartupCause;
+            assert_eq!(startup.as_ref().map(|s| s.cause), match expected {
+                "作業ディレクトリ" => Some(StartupCause::Workspace),
+                "pstack" | "SKILL.md" | "worker.md" => Some(StartupCause::Pstack),
+                _ => None,
+            });
+            if let Some(wait) = startup {
+                assert_eq!(wait.updated_at, queued[0].task_updated_at);
+                assert_eq!(serde_json::to_value(&wait).unwrap()["updatedAt"], queued[0].task_updated_at);
+            }
+            assert_eq!(core.store.queued_work().unwrap(), queued);
+            assert_eq!(core.store.get_watch(t.id).unwrap().unwrap().url, PR_URL);
+            assert_eq!(core.store.get_task(t.id).unwrap().unwrap().blocker, t.blocker);
+            if expected == "作業ディレクトリ" {
+                std::fs::create_dir_all(&cwd).unwrap();
+            } else if expected == "pstack" {
+                std::fs::create_dir_all(&mode).unwrap();
+                std::fs::write(mode.join("SKILL.md"), "  ").unwrap();
+                let plugins = dir.path().join(".claude/plugins");
+                std::fs::create_dir_all(&plugins).unwrap();
+                let installed = json!({"plugins":{"pstack@cursor-plugins":[{"installPath":root}]}});
+                std::fs::write(plugins.join("installed_plugins.json"), installed.to_string()).unwrap();
+            } else if expected == "SKILL.md" {
+                std::fs::write(mode.join("SKILL.md"), "手順").unwrap();
+                // worker.md を含まない旧版は利用できる。
+                assert!(orchestrator::poteto_mode_for(&core, &t).unwrap().is_some());
+                std::fs::write(mode.join("worker.md"), vec![b'a'; 128 * 1024 + 1]).unwrap();
+            } else if expected == "worker.md" {
+                std::fs::write(mode.join("worker.md"), "実行手順").unwrap();
+            }
+        }
+        core.runs.unregister_task(999, run);
+        orchestrator::stop_task(&core, t.id, None).await.unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert!(core.engine.lock().unwrap().worker_waits.is_empty());
+        assert!(core.engine.lock().unwrap().startup_waits.is_empty());
+        assert!(!core.store.is_queued(t.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_clears_watch_and_rejects_stale_automatic_work() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "待つ", TaskStatus::Blocked, Executor::Background);
+        core.store.set_watch(t.id, Some(&Watch { url: PR_URL.into(), until: WatchUntil::Merged })).unwrap();
+        orchestrator::stop_task(&core, t.id, None).await.unwrap();
+        assert!(core.store.get_watch(t.id).unwrap().is_none());
+        core.store.queue_work(t.id, "worker", "進めて").unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        assert_eq!(flush_workers(&core, &wf, Sw::read(&core).unwrap()).await.unwrap(), 0);
+        assert!(core.store.queued_work().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn the_worker_queue_drops_what_can_no_longer_be_worked_and_keeps_what_must_wait() {
         let (core, _) = core_with_sink();
@@ -2359,6 +2798,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_resumes_after_rate_reset_without_a_new_provider_event() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let task = stuck(&core, "待つ", TaskStatus::Blocked, Executor::Desktop);
+        core.store.update_task(task.id, TaskPatch { session_id: Some("s".into()), ..Default::default() }).unwrap();
+        core.store.queue_work(task.id, "worker", "進めて").unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        let expiry = chrono::Utc::now().timestamp() + 600;
+        let provider = core.store.get_settings().unwrap().agent_provider;
+        runner::update_rate_limit(&core, provider, 0.99, Some(expiry * 1000));
+        runner::expire_rate_limit(&core, expiry - 1);
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert!(core.engine.lock().unwrap().worker_waits[&task.id].contains("99%"));
+        runner::expire_rate_limit(&core, expiry);
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+        assert!(core.engine.lock().unwrap().worker_waits.is_empty());
+        runner::update_rate_limit(&core, provider, 1.0, None);
+        assert!(core.engine.lock().unwrap().rate_limit_expires_at.is_some());
+        runner::expire_rate_limit(&core, expiry + 5 * 3600);
+        assert_eq!(core.engine.lock().unwrap().rate_limit_utilization, None);
+    }
+
+    #[tokio::test]
     async fn the_gate_before_the_worker_holds_tasks_until_its_conditions_hold() {
         let (core, _) = core_with_sink();
         agent_on(&core);
@@ -2377,6 +2840,7 @@ mod tests {
         let wf = gate(&core, json!({ "rules": [{ "field": "title", "op": "contains", "value": "急ぎ" }] }));
         assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
         assert_eq!(queued_work(&core), vec![(t.id, "worker".to_string())]);
+        assert!(core.engine.lock().unwrap().worker_waits[&t.id].contains("条件待ち"));
         // 5時間枠の使用率が、遂行の条件で決めた値以上の間も待つ（実行役の上限 95% より手前で止められる）
         core.update_engine(|e| e.rate_limit_utilization = Some(0.7));
         let wf = gate(&core, json!({ "rate_ceiling": 60 }));
@@ -2681,6 +3145,29 @@ mod tests {
     }
 
     #[test]
+    fn blocked_handoff_explains_why_it_stopped_and_keeps_the_evidence() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "入荷状況", TaskStatus::Blocked, Executor::Background);
+        core.store.update_task(t.id, TaskPatch {
+            brief: Some(crate::models::ReportBrief {
+                reported_at: crate::store::now_rfc3339(),
+                evidence: Some("入荷日が未登録".into()), ..Default::default()
+            }),
+            ..Default::default()
+        }).unwrap();
+        for _ in 0..2 {
+            core.store.add_event(t.id, "push", "次の一手").unwrap();
+        }
+        core.toast("blocked", "x", Some(t.id));
+        let task = core.store.get_task(t.id).unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::NeedsYou);
+        assert!(task.needs.unwrap().contains("api#1 のマージ待ち"));
+        assert_eq!(task.brief.unwrap().evidence.as_deref(), Some("入荷日が未登録"));
+        assert!(task.blocker.is_none());
+    }
+
+    #[test]
     fn pushing_without_progress_has_a_ceiling_then_the_human_owns_it() {
         let (core, _) = core_with_sink();
         agent_on(&core);
@@ -2720,15 +3207,28 @@ mod tests {
     }
 
     #[test]
+    fn a_late_handoff_cannot_replace_a_manual_pause_or_a_running_task() {
+        let (core, _) = core_with_sink();
+        let t = stuck(&core, "書籍の在庫", TaskStatus::Running, Executor::Desktop);
+        assert!(hand_off_task(&core, t.id, "古い依頼", "pusher", Default::default()).is_err());
+        core.store.update_task(t.id, TaskPatch {
+            status: Some(TaskStatus::Blocked), blocker: Some(orchestrator::STOPPED_BLOCKER_SUFFIX.into()), ..Default::default()
+        }).unwrap();
+        assert!(hand_off_task(&core, t.id, "古い依頼", "pusher", Default::default()).is_err());
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Blocked);
+        assert_eq!(core.store.count_events_since_progress(t.id, "handoff", "").unwrap(), 0);
+    }
+
+    #[test]
     fn handing_off_narrows_the_ask_and_does_not_loop_back_to_the_pusher() {
         let (core, sink) = core_with_sink();
         agent_on(&core);
         let t = stuck(&core, "承認待ち", TaskStatus::NeedsYou, Executor::Background);
-        let h = hand_off_task(&core, t.id, "PR #1080 を approve してマージしてください").unwrap();
+        let h = hand_off_task(&core, t.id, "PR #1080 を approve してマージしてください", "pusher", Default::default()).unwrap();
         assert_eq!((h.status, h.needs.as_deref()), (TaskStatus::NeedsYou, Some("PR #1080 を approve してマージしてください")));
         assert!(sink.names().iter().any(|n| n == crate::events::TOAST), "人には知らせる");
         assert_eq!(queued(&core, "pusher"), vec![], "人に回したものを推進役に戻さない");
-        assert!(hand_off_task(&core, t.id, " ").is_err());
+        assert!(hand_off_task(&core, t.id, " ", "pusher", Default::default()).is_err());
     }
 
     #[tokio::test]
@@ -2743,8 +3243,8 @@ mod tests {
         core.store.set_watch(human.id, Some(&merged)).unwrap();
         core.store.set_watch(other.id, Some(&Watch { url: "https://github.com/o/r/pull/8".into(), until: WatchUntil::Merged })).unwrap();
         let mut obs = Observation::default();
-        obs.watched.insert(PR_URL.into(), WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
-        obs.watched.insert("https://github.com/o/r/pull/8".into(), WatchedState { state: "OPEN".into(), checks: "SUCCESS".into() });
+        obs.watched.insert(PR_URL.into(), WatchedState { unavailable_count: 0, state: "MERGED".into(), checks: "SUCCESS".into() });
+        obs.watched.insert("https://github.com/o/r/pull/8".into(), WatchedState { unavailable_count: 0, state: "OPEN".into(), checks: "SUCCESS".into() });
         beat(&core, obs).await;
 
         // 待っていたことを書いた指示で、実行役に続きをさせる
@@ -2755,6 +3255,228 @@ mod tests {
         assert_eq!(core.store.get_task(other.id).unwrap().unwrap().status, TaskStatus::Blocked, "まだ満たさないものは待つ");
         // 見張りは比べる様子に入れない
         assert!(core.store.get_automaton().unwrap().baselines["github"].watched.is_empty());
+        let sample = || core.store.board_cards().unwrap().into_iter().find(|c| c.task.id == other.id).unwrap().watch_sample.unwrap();
+        let saved = sample();
+        assert_eq!(saved.state, "OPEN");
+        beat(&core, Observation::default()).await;
+        assert_eq!(sample(), saved);
+        assert!(core.store.get_automaton().unwrap().watched.is_empty(), "以前の結果で再開しない");
+    }
+
+    #[tokio::test]
+    async fn watch_reservation_requires_current_evidence_and_preserves_other_instructions() {
+        let (core,_) = core_with_sink();
+        agent_on(&core);
+        let s = &core.store;
+        let watch = Watch {url:PR_URL.into(),until:WatchUntil::ChecksPassed};
+        let ticket = || {
+            let t = stuck(&core,"在庫照合",TaskStatus::Blocked,Executor::Background);
+            s.set_watch(t.id,Some(&watch)).unwrap();
+            t.id
+        };
+        let id = ticket();
+        let other = ticket();
+        let observed = |checks:&str| {
+            let mut obs = Observation::default();
+            obs.watched.insert(PR_URL.into(),WatchedState {state:"OPEN".into(),checks:checks.into(),..Default::default()});
+            obs
+        };
+        beat(&core,observed("SUCCESS")).await;
+        let reservation = || s.queued_work().unwrap().into_iter().find(|w|w.task_id==id).unwrap();
+        let old = reservation();
+        assert_eq!(old.watch_resume.as_ref(),Some(&watch));
+        s.queue_work(other,PUSHED,"別の指示").unwrap();
+        orchestrator::recover_on_startup(&core).unwrap();
+        assert!(!s.claim_work(&old).unwrap());
+        assert!(s.get_automaton().unwrap().watch_history.contains_key(PR_URL));
+        beat(&core,observed("SUCCESS")).await;
+        beat(&core,Observation::default()).await;
+        assert!(!s.claim_work(&old).unwrap());
+        assert!(s.is_queued(id).unwrap());
+        beat(&core,observed("FAILURE")).await;
+        assert!(!s.claim_work(&old).unwrap());
+        assert!(!s.is_queued(id).unwrap());
+        assert_eq!(s.get_watch(id).unwrap(),Some(watch.clone()));
+        assert_eq!(instructions(&core,other),"別の指示");
+        assert!(queued_work(&core).iter().all(|(t,_)|*t!=id));
+        assert!(queued(&core,"pusher").iter().any(|(t,_)|*t==id));
+        beat(&core,observed("SUCCESS")).await;
+        let changed = reservation();
+        s.set_watch(id,Some(&Watch {url:PR_URL.into(),until:WatchUntil::Merged})).unwrap();
+        assert!(!s.claim_work(&changed).unwrap());
+        assert!(!s.is_queued(id).unwrap());
+        s.set_watch(id,Some(&watch)).unwrap();
+        beat(&core,observed("SUCCESS")).await;
+        let ready = reservation();
+        assert!(s.claim_work(&ready).unwrap());
+        assert!(!s.claim_work(&ready).unwrap());
+        assert!(s.get_watch(id).unwrap().is_none());
+        for _ in 0..40 { s.add_event(id,"progress","照合中").unwrap(); }
+        let events = s.events_with_replies(id,1,true).unwrap();
+        let decisions:Vec<_> = events.iter().filter(|e|e.kind.starts_with("watch_")).collect();
+        assert_eq!(decisions.len(),2);
+        assert_eq!(decisions[0].kind,"watch_recheck");
+        assert!(decisions[0].text.contains("FAILURE"));
+        assert_eq!(decisions[1].kind,"watch_ready");
+        assert!(decisions[1].text.contains("SUCCESS") && decisions[1].text.contains(PR_URL));
+    }
+
+    #[tokio::test]
+    async fn unavailable_watch_rechecks_then_replans_without_inventing_completion() {
+        let (core,_) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core,"入荷確認",TaskStatus::Blocked,Executor::Background);
+        let watch = Watch {url:ISSUE_URL.into(),until:WatchUntil::Closed};
+        core.store.set_watch(t.id,Some(&watch)).unwrap();
+        let sample = || core.store.board_cards().unwrap().into_iter().find(|c|c.task.id==t.id).unwrap().watch_sample.unwrap();
+        let observed = |state:&str| {
+            let mut obs = Observation::default();
+            obs.watched.insert(ISSUE_URL.into(),WatchedState {state:state.into(),..Default::default()});
+            obs
+        };
+        beat(&core,observed("NOT_FOUND")).await;
+        assert_eq!(sample().unavailable_count,1);
+        beat(&core,Observation::default()).await;
+        assert_eq!(sample().unavailable_count,1);
+        beat(&core,observed("FORBIDDEN")).await;
+        assert!(!sample().needs_review);
+        assert!(queued(&core,"pusher").is_empty());
+        beat(&core,observed("NOT_FOUND")).await;
+        assert_eq!(sample().unavailable_count,3);
+        assert!(sample().needs_review);
+        assert!(queued_work(&core).is_empty());
+        let req = core.agent_queue.lock().unwrap()["pusher"][0].clone();
+        assert!(req.note.contains("成否は不明") && req.note.contains(ISSUE_URL));
+        assert!(current_watch_request(&core,&req).unwrap());
+        beat(&core,observed("OPEN")).await;
+        assert_eq!(sample().unavailable_count,0);
+        assert!(!current_watch_request(&core,&req).unwrap());
+        assert!(queued_work(&core).is_empty());
+        beat(&core,observed("NOT_FOUND")).await;
+        assert_eq!(sample().unavailable_count,1);
+        assert!(!current_watch_request(&core,&req).unwrap());
+        beat(&core,observed("CLOSED")).await;
+        assert!(queued_work(&core).iter().any(|(id,_)| *id==t.id));
+    }
+
+    #[test]
+    fn missing_fields_and_nested_errors_do_not_count_as_unavailable_targets() {
+        let urls = vec![PR_URL.to_string(),ISSUE_URL.to_string()];
+        for data in [r#"{"data":{"w0":{}}}"#,
+            r#"{"data":{"w0":{"state":"OPEN"},"w1":null},"errors":[{"path":["w0","commits"],"type":"FORBIDDEN"},{"path":["w1"],"type":"RATE_LIMITED"}]}"#] {
+            assert!(read_observation(data,&[],&urls,true).unwrap().watched.is_empty());
+        }
+        let old: WatchedState = serde_json::from_str(r#"{"state":"NOT_FOUND","checks":""}"#).unwrap();
+        assert!(old.setback(WatchUntil::Merged).is_none());
+        let prior: crate::models::WatchSample = serde_json::from_str(r#"{"state":"OPEN","checks":"","at":"previous"}"#).unwrap();
+        assert_eq!(prior.unavailable_count,0);
+    }
+
+    #[tokio::test]
+    async fn failed_checks_and_closed_unmerged_prs_are_replanned_without_claiming_success() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let ticket = |until| {
+            let t = stuck(&core, "入荷処理", TaskStatus::Blocked, Executor::Background);
+            core.store.set_watch(t.id, Some(&Watch { url: PR_URL.into(), until })).unwrap();
+            t
+        };
+        let ci = ticket(WatchUntil::ChecksPassed);
+        let merge = ticket(WatchUntil::Merged);
+        let paused = ticket(WatchUntil::ChecksPassed);
+        core.store.update_task(paused.id, TaskPatch {
+            blocker: Some(orchestrator::STOPPED_BLOCKER_SUFFIX.into()), ..Default::default()
+        }).unwrap();
+        let observed = |state: &str, checks: &str| {
+            let mut obs = Observation::default();
+            obs.watched.insert(PR_URL.into(), WatchedState { unavailable_count: 0, state: state.into(), checks: checks.into() });
+            obs
+        };
+        for state in ["NOT_FOUND", "OPEN"] {
+            beat(&core, observed(state, "PENDING")).await;
+            assert!(queued(&core, "pusher").is_empty());
+        }
+        for checks in ["FAILURE", "ERROR"] {
+            beat(&core, observed("OPEN", checks)).await;
+            let q = queued(&core, "pusher");
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].0, ci.id);
+            assert!(q[0].1.contains("CI が失敗") && q[0].1.contains(PR_URL));
+            assert!(queued_work(&core).is_empty());
+        }
+        let request = core.agent_queue.lock().unwrap()["pusher"][0].clone();
+        assert!(current_watch_request(&core, &request).unwrap());
+        beat(&core, observed("OPEN", "PENDING")).await;
+        assert!(!current_watch_request(&core, &request).unwrap());
+        assert!(push_task(&core, ci.id, "再開", None).await.is_err());
+        beat(&core, observed("CLOSED", "SUCCESS")).await;
+        assert!(queued_work(&core).is_empty());
+        let q = queued(&core, "pusher");
+        assert_eq!(q.len(), 2);
+        for t in [ci, merge] {
+            assert!(q.iter().any(|(id, reason)| *id == t.id && reason.contains("未マージ")));
+            push_task(&core, t.id, "後継の PR を調べる", None).await.unwrap();
+            assert!(instructions(&core, t.id).contains("後継の PR"));
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_reassessment_is_bounded_and_does_not_act_on_a_failed_fetch() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let t = stuck(&core, "在庫確認", TaskStatus::Blocked, Executor::Background);
+        core.store.set_watch(t.id, Some(&Watch { url: PR_URL.into(), until: WatchUntil::Merged })).unwrap();
+        let mut obs = Observation::default();
+        obs.watched.insert(PR_URL.into(), WatchedState { unavailable_count: 0, state: "CLOSED".into(), checks: String::new() });
+        beat(&core, obs.clone()).await;
+        let request = core.agent_queue.lock().unwrap().remove("pusher").unwrap().remove(0);
+        watched_urls(&core, &core.store.list_watches().unwrap()).unwrap();
+        assert!(!current_watch_request(&core, &request).unwrap());
+        assert!(core.store.get_automaton().unwrap().watch_history.contains_key(PR_URL));
+        for _ in 0..2 {
+            core.store.add_event(t.id, "watch_review", &request.note).unwrap();
+        }
+        core.agent_given.lock().unwrap().insert("pusher".into(), vec![t.id]);
+        beat(&core, obs.clone()).await;
+        assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status, TaskStatus::Blocked);
+        core.agent_given.lock().unwrap().clear();
+        beat(&core, obs).await;
+        assert!(queued(&core, "pusher").is_empty());
+        let current = core.store.get_task(t.id).unwrap().unwrap();
+        assert_eq!(current.status, TaskStatus::NeedsYou);
+        assert!(current.needs.unwrap().contains("未マージ"));
+    }
+
+    #[test]
+    fn watch_batches_cover_every_url_even_if_a_batch_fails() {
+        let (core, _) = core_with_sink();
+        let mut watches: Vec<_> = (1..=(MAX_WATCHED * 2 + 3) as i64).map(|id| (id, Watch {
+            url: format!("https://github.com/acme/book/pull/{id}"), until: WatchUntil::Merged,
+        })).collect();
+        watches.push(watches[0].clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let batch = watched_urls(&core, &watches).unwrap();
+            assert_eq!(batch.len(), MAX_WATCHED);
+            seen.extend(batch);
+        }
+        assert_eq!(seen.len(), watches.len() - 1);
+        watches.truncate(1);
+        assert_eq!(watched_urls(&core, &watches).unwrap(), [watches[0].1.url.clone()]);
+    }
+
+    #[test]
+    fn targeted_watch_reads_only_the_requested_resources() {
+        let urls = vec![PR_URL.to_string(), ISSUE_URL.to_string()];
+        let args = watch_args(&urls);
+        assert!(args[3].contains("resource(url: $w1)") && args[3].contains("statusCheckRollup"));
+        assert!(!args[3].contains("search(") && !args[3].contains("viewer") && !args[3].contains(PR_URL));
+        assert_eq!(args[5], format!("w0={PR_URL}"));
+        let data = r#"{"data":{"w0":{"state":"OPEN","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},"w1":null},"errors":[{"path":["w1"],"type":"FORBIDDEN"}]}"#;
+        let obs = read_observation(data, &[], &urls, true).unwrap();
+        assert_eq!(obs.watched[ISSUE_URL].state, "FORBIDDEN");
+        assert!(obs.watched[PR_URL].setback(WatchUntil::ChecksPassed).is_some());
+        assert!(parse_observation(data, &[], &urls).is_err());
     }
 
     #[test]
@@ -2769,9 +3491,9 @@ mod tests {
           "w1":{"state":"OPEN"},"w2":null},
           "errors":[{"type":"NOT_FOUND","path":["w2"],"message":"x"}]}"#;
         let o = parse_observation(json, &[], &watched).unwrap();
-        assert_eq!(o.watched[PR_URL], WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
-        assert_eq!(o.watched[ISSUE_URL], WatchedState { state: "OPEN".into(), checks: String::new() });
-        assert!(!o.watched.contains_key("https://github.com/o/gone/pull/1"), "見られない見張りは1件だけ飛ばす");
+        assert_eq!(o.watched[PR_URL], WatchedState { unavailable_count: 0, state: "MERGED".into(), checks: "SUCCESS".into() });
+        assert_eq!(o.watched[ISSUE_URL], WatchedState { unavailable_count: 0, state: "OPEN".into(), checks: String::new() });
+        assert_eq!(o.watched["https://github.com/o/gone/pull/1"].state,"NOT_FOUND");
     }
 
     #[test]
@@ -2785,9 +3507,9 @@ mod tests {
         assert!(parse_watch(Some(PR_URL), None).is_err(), "片方だけは断る");
         assert!(parse_watch(Some(ISSUE_URL), Some("merged")).is_err(), "Issue はマージされない");
         assert_eq!(parse_watch(Some(ISSUE_URL), Some("closed")).unwrap().unwrap().until, WatchUntil::Closed);
-        let open = WatchedState { state: "OPEN".into(), checks: "SUCCESS".into() };
+        let open = WatchedState { unavailable_count: 0, state: "OPEN".into(), checks: "SUCCESS".into() };
         assert!(open.satisfies(WatchUntil::ChecksPassed) && !open.satisfies(WatchUntil::Merged) && !open.satisfies(WatchUntil::Closed));
-        let closed = WatchedState { state: "CLOSED".into(), checks: String::new() };
+        let closed = WatchedState { unavailable_count: 0, state: "CLOSED".into(), checks: String::new() };
         assert!(closed.satisfies(WatchUntil::Closed) && !closed.satisfies(WatchUntil::Merged));
     }
 
@@ -3086,7 +3808,7 @@ mod tests {
         let fields = task_fields(&core, &t, &watched).unwrap();
         assert_eq!((fields["watching"].as_bool(), fields["watch_met"].as_bool(), fields["planned"].as_bool()), (Some(true), Some(false), Some(true)));
         // PR が閉じても「待っていたことが起きた」にはしない（次の段階へ進めるのは gate::advance_reviewed）
-        watched.insert(PR_URL.to_string(), WatchedState { state: "MERGED".into(), checks: "SUCCESS".into() });
+        watched.insert(PR_URL.to_string(), WatchedState { unavailable_count: 0, state: "MERGED".into(), checks: "SUCCESS".into() });
         let fields = task_fields(&core, &t, &watched).unwrap();
         assert_eq!((fields["watching"].as_bool(), fields["watch_met"].as_bool()), (Some(true), Some(false)));
         assert!(!pushable(&core, &t).unwrap());

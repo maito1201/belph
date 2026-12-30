@@ -94,6 +94,22 @@ describe("MiniApp: 承認待ち", () => {
     expect(bubble()).toHaveTextContent(/#9 メジャー更新を含めるか決めてください/);
   });
 
+  it("ミニ表示のまま代替手順を添えて却下できる", async () => {
+    const client = await mount();
+    await arm();
+    fireEvent.click(screen.getByRole("button", { name: "理由を添える" }));
+    expect(screen.queryByRole("button", { name: "許可" })).toBeNull();
+    const submit = screen.getByRole("button", { name: "却下する" });
+    expect(submit).toBeDisabled();
+    const box = screen.getByRole("textbox", { name: "却下の理由や代替手順" });
+    fireEvent.click(box);
+    fireEvent.change(box, { target: { value: " 差分だけ確認 " } });
+    fireEvent.click(submit);
+    await flush();
+    expect(calls(client, "decideApproval")[0].args).toEqual(["a-1", false, "差分だけ確認"]);
+    expect(calls(client, "setMode")).toEqual([]);
+  });
+
   it("却下は allow=false で送る", async () => {
     const client = await mount();
     await arm();
@@ -204,6 +220,34 @@ describe("MiniApp: 知らせ", () => {
 });
 
 describe("MiniApp: 要対応と一言", () => {
+  it("自動再試行待ちはブロック通知を抑え、自動運転を切ると知らせる", async () => {
+    const s = calm();
+    const t = s.tasks.find(t => t.status === "blocked")!;
+    t.queued = true;
+    s.tasks = [t];
+    s.settings.autopilot = true;
+    const client = await mount(s);
+    act(() => client.emit("toast", { kind: "blocked", taskId: t.id, text: "確認が必要です" }));
+    expect(bubble()).toHaveTextContent("Belph が対応中 1件");
+    expect(bubble()).not.toHaveTextContent("ブロック");
+    act(() => client.emit("settings-changed", { ...s.settings, autopilot: false }));
+    expect(bubble()).toHaveTextContent("確認が必要です");
+  });
+
+  it("推進役に渡った質問の通知を抑え、判断せず終了したら再び提示する", async () => {
+    const s = calm();
+    const t = s.tasks.find((t) => t.status === "needs_you")!;
+    s.engine.agents = { pusher: "推進役" };
+    s.engine.assessing = { pusher: { [t.id]: t.updatedAt } };
+    const client = await mount(s);
+    act(() => client.emit("toast", { kind: "needs_you", taskId: t.id, text: "回答してください" }));
+    expect(bubble()).toHaveTextContent("Belph が対応中 1件");
+    expect(screen.queryByText("回答してください")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(TOAST_MS));
+    act(() => client.emit("engine-changed", { ...s.engine, agents: {}, assessing: {} }));
+    expect(bubble()).toHaveTextContent(`#${t.id}`);
+  });
+
   it("needs_you は優先度の高いものを出し、複数なら件数を添える", async () => {
     const s = calm();
     const base = s.tasks.find((t) => t.status === "needs_you")!;
@@ -250,7 +294,7 @@ describe("MiniApp: 操作", () => {
   it("「ボードを開く」ボタンは1回だけ開く（吹き出しのクリックと二重にならない）", async () => {
     const client = await mount(calm());
     // 吹き出しの中の文字ボタン（ロゴのボタンも同じ名前なので、文字で区別する）
-    fireEvent.click(screen.getByText("ボードを開く", { selector: "button" }));
+    fireEvent.click(screen.getByRole("button", { name: "ボードを開く" }));
     expect(calls(client, "setMode")).toHaveLength(1);
   });
 

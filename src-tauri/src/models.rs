@@ -146,7 +146,11 @@ impl<'de> Deserialize<'de> for DevPhase {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(default)]
+    pub pstack_active: bool,
     pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<ReportBrief>,
     /// チケットに書く短い題（目安20字）
     pub title: String,
     /// 依頼内容・背景・完了条件（markdown）
@@ -187,6 +191,113 @@ pub struct Task {
     /// この仕事が踏む段階の並び。仕事ごとに決め、段階の決まり（名前・作業フロー・注意点・受け入れ要件・誰が確かめるか）を写して持つ
     /// （設定の型を後で変えても、進行中の仕事は変わらない）。None はまだ決めていない、空は段階を踏まないと決めた
     pub plan: Option<Vec<PhaseRule>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Verification {
+    #[serde(default, rename = "checkId", alias = "check_id", skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    pub method: String,
+    pub outcome: VerificationOutcome,
+    pub observation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Passed,
+    Failed,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportedFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_check_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_exited_at: Option<String>,
+    pub id: i64,
+    pub method: String,
+    pub observation: String,
+    pub at: String,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResolutionKind {
+    Matched,
+    Reported,
+    Explained,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolutionSummary {
+    pub matched: usize,
+    pub reported: usize,
+    pub explained: usize,
+    pub latest: String,
+    pub kind: ResolutionKind,
+}
+
+impl ReportedFailure {
+    pub fn resolution<'a>(&self, brief: Option<&'a ReportBrief>, reviewed: &[i64]) -> Option<(ResolutionKind, &'a str)> {
+        let b = brief?;
+        let mut same = b.verification.iter().filter(|v| v.method == self.method
+            && (self.check_id.is_none() || (self.current_check_id.is_some() && v.check_id == self.current_check_id)));
+        if same.clone().any(|v| v.outcome == VerificationOutcome::Failed) {
+            return None;
+        }
+        if let Some(v) = same.find(|v| v.outcome == VerificationOutcome::Passed) {
+            let kind = if v.check_id.is_some() { ResolutionKind::Matched } else { ResolutionKind::Reported };
+            return Some((kind, &v.observation));
+        }
+        b.evidence.as_deref().filter(|s| reviewed.contains(&self.id) && !s.trim().is_empty())
+            .map(|reason| (ResolutionKind::Explained, reason))
+    }
+}
+
+impl VerificationOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "成功",
+            Self::Failed => "失敗",
+            Self::Unverified => "未確認",
+        }
+    }
+}
+
+/// 報告された事実と予定。古いチケット・従来の報告では存在しない。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportBrief {
+    #[serde(default)]
+    pub handoff: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification: Vec<Verification>,
+    pub reply: Option<String>,
+    pub reported_at: String,
+    pub evidence: Option<String>,
+    pub next_step: Option<String>,
+    pub choices: Vec<DecisionChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionChoice {
+    pub label: String,
+    pub consequence: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+impl ReportBrief {
+    pub fn answer_context(&self) -> serde_json::Value {
+        serde_json::json!({ "evidence":self.evidence, "nextStep":self.next_step, "choices":self.choices })
+    }
 }
 
 impl Task {
@@ -230,6 +341,37 @@ pub struct NewTask {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPatch {
+    /// 人が画面で確認した検品の版。手動のマージ可判定と同じ取引で照合する。
+    #[serde(skip)]
+    pub expected_review: Option<ExpectedReview>,
+    /// 推進役が判断した時点の版。人への引き継ぎと履歴の追加を同じ取引で確定する。
+    #[serde(skip)]
+    pub handoff_from: Option<String>,
+    #[serde(skip)]
+    pub reset_worker_steps: bool,
+    #[serde(skip)]
+    pub pstack_active: Option<bool>,
+    #[serde(skip)]
+    pub pstack_via_mcp: bool,
+    #[serde(skip)]
+    pub worker_report: bool,
+    #[serde(skip)]
+    pub brief_history: Option<(String, Option<serde_json::Value>)>,
+    #[serde(skip)]
+    pub continued_answer_id: Option<i64>,
+    #[serde(skip)]
+    pub reviewed_operation_ids: Vec<i64>,
+    #[serde(skip)]
+    pub reviewed_failure_ids: Vec<i64>,
+    #[serde(skip)]
+    pub reply_to_ids: Option<Vec<i64>>,
+    #[serde(skip)]
+    pub reply_progress: Option<String>,
+    /// アプリ・会話が途切れ、次の実行で指示を再送する。
+    pub interrupted: bool,
+    pub brief: Option<ReportBrief>,
+    /// 一時障害による自動再試行のときだけ、次の実行に未送信の追加指示を引き継ぐ。
+    pub retry_at: Option<String>,
     pub title: Option<String>,
     pub detail: Option<String>,
     pub status: Option<TaskStatus>,
@@ -250,10 +392,49 @@ pub struct TaskPatch {
     pub plan: Option<Vec<PhaseRule>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewedAnswer {
+    pub id: i64,
+    pub at: String,
+    pub question: String,
+    pub answer: String,
+    pub reason: String,
+    pub superseded: bool,
+    pub report: Option<serde_json::Value>,
+}
+
 /// タスクの履歴1行（チケットの裏面に出す）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_progress: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_kind: Option<ResolutionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_record: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_answer: Option<ReviewedAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_guide: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_start_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later_answer_id: Option<i64>,
+    #[serde(default)]
+    pub awaiting_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_event_id: Option<i64>,
     pub id: i64,
     pub task_id: i64,
     pub at: String,
@@ -488,6 +669,8 @@ pub enum Verifier {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhaseRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pstack_playbook: Option<String>,
     pub phase: DevPhase,
     /// 画面と指示に出す名前
     #[serde(default)]
@@ -583,6 +766,16 @@ pub struct PrLink {
     pub gate_task_id: i64,
 }
 
+/// 人が確認した PR の head・検品結果と、判断を待っていたチケットの版。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedReview {
+    pub head: String,
+    pub check_id: i64,
+    pub status: TaskStatus,
+    pub updated_at: String,
+}
+
 /// PR のレビューの今の様子（画面が文を読み解かずに head と回数を出せるように）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -592,6 +785,8 @@ pub struct GateInfo {
     pub pr_url: String,
     /// 最後に確認を始めた head
     pub head: Option<String>,
+    /// 今回の確認で提出された結果。再確認中は前回の結果で確定できない。
+    pub check_id: Option<i64>,
     /// 要修正で直しに回した回数
     pub rounds: i64,
     pub fix_task_id: Option<i64>,
@@ -721,6 +916,21 @@ pub struct OnboardingTurn {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupCause {
+    Agent,
+    Workspace,
+    Pstack,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupWait {
+    pub cause: StartupCause,
+    pub updated_at: String,
+}
+
 /// 秘書・収集の実行状態（ミニ表示の吹き出しに使う）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -735,8 +945,19 @@ pub struct EngineState {
     pub onboarding_turn: Option<OnboardingTurn>,
     /// 動いている AI エージェント（オートメーションのノードの id → 名前）
     pub agents: std::collections::BTreeMap<String, String>,
+    /// 次の一手を判断中のノード → 渡したチケットとその時点の更新日時。判断後・改訂後の質問には適用しない。
+    #[serde(default)]
+    pub assessing: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
     /// Claude の5時間枠の使用率 0.0-1.0（不明なら None）
     pub rate_limit_utilization: Option<f64>,
+    /// 5時間枠の観測値の有効期限（Unix 秒）
+    pub rate_limit_expires_at: Option<i64>,
+    /// 直近の実行条件の判定で、着手できなかったチケットとその理由
+    #[serde(default)]
+    pub worker_waits: std::collections::BTreeMap<i64, String>,
+    /// 通常の順番待ちと区別する。理由の本文は worker_waits にある。
+    #[serde(default)]
+    pub startup_waits: std::collections::BTreeMap<i64, StartupWait>,
     /// 直近のエンジンのエラー（claude が見つからない等）。無ければ None
     pub last_error: Option<String>,
     /// Automaton Engine が最後に GitHub を見た時刻（RFC3339）
@@ -751,7 +972,31 @@ pub struct EngineState {
     pub nodes: std::collections::BTreeMap<String, String>,
 }
 
-/// 直近7日の推進の記録。人が手を入れた回数が減り、AI が自分で進めた回数が増えるほど推進力が高い
+/// ボードの仕事ごとの実績。本文や承認の入力は集計結果に含めない。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEffort {
+    pub task_id: i64,
+    pub replies: i64,
+    pub decisions: i64,
+    pub repeated_paths: i64,
+    pub repeated_questions: i64,
+    pub answer_continuations: i64,
+    pub check_recoveries: i64,
+    pub operation_incidents: i64,
+    pub operation_reconciliations: i64,
+    pub assisted_since_issue: bool,
+    pub repeat_reads: i64,
+    pub revoked_reads: i64,
+    pub manual: i64,
+    pub unsent: i64,
+    pub handoffs: i64,
+    pub retries: i64,
+    pub resumes: i64,
+    pub result_at: Option<String>,
+}
+
+/// 直近7日の推進の記録。同じ仕事のやり直しを含むイベントの回数。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveStats {
@@ -771,7 +1016,11 @@ pub struct DriveStats {
 /// 実行役の順番待ち（store の task_drive）
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueuedWork {
+    /// 監視条件の成立により作られた予約のみ。起動直前に再確認する。
+    pub watch_resume: Option<Watch>,
     pub task_id: i64,
+    /// 予約一覧を読んだ時のチケットの版。起動直前にも照合する。
+    pub task_updated_at: String,
     /// 動かすと決めた AI エージェントのノードの id。推進役の push_task なら "push"
     pub worker: String,
     /// 実行役に渡す指示（空なら Belph の既定の指示）
@@ -830,27 +1079,64 @@ impl WatchUntil {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchedState {
-    /// PR: OPEN / MERGED / CLOSED、Issue: OPEN / CLOSED。見つからなければ NOT_FOUND
+    #[serde(default)]
+    pub unavailable_count: u32,
+    /// PR: OPEN / MERGED / CLOSED、Issue: OPEN / CLOSED。対象単位の取得不可は NOT_FOUND / FORBIDDEN
     pub state: String,
     /// PR の最新コミットの statusCheckRollup（Issue は ""）
     pub checks: String,
 }
 
+pub const WATCH_UNAVAILABLE_LIMIT: u32 = 3;
+
 impl WatchedState {
+    pub fn unavailable(&self) -> bool {
+        matches!(self.state.as_str(), "NOT_FOUND" | "FORBIDDEN")
+    }
+
+    /// 監視条件を満たしていないが、同じ条件を待ち続けても進まない場合。
+    pub fn setback(&self, until: WatchUntil) -> Option<&'static str> {
+        if self.unavailable() && self.unavailable_count >= WATCH_UNAVAILABLE_LIMIT {
+            return Some("監視先の取得不可が続いた");
+        }
+        match (until, self.state.as_str(), self.checks.as_str()) {
+            (WatchUntil::Merged | WatchUntil::ChecksPassed, "CLOSED", _) => Some("PR が未マージで閉じられた"),
+            (WatchUntil::ChecksPassed, "OPEN", "FAILURE" | "ERROR") => Some("CI が失敗した"),
+            _ => None,
+        }
+    }
+
     /// 待っている状態になったか
     pub fn satisfies(&self, until: WatchUntil) -> bool {
         match until {
             WatchUntil::Merged => self.state == "MERGED",
             WatchUntil::Closed => matches!(self.state.as_str(), "MERGED" | "CLOSED"),
-            WatchUntil::ChecksPassed => self.checks == "SUCCESS" || self.state == "MERGED",
+            WatchUntil::ChecksPassed => self.state == "MERGED" || (self.state == "OPEN" && self.checks == "SUCCESS"),
         }
     }
+}
+
+/// 画面に出す最終観測。自動再開の判定には今回の取得結果だけを使う。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchSample {
+    #[serde(default)]
+    pub unavailable_count: u32,
+    #[serde(default)]
+    pub needs_review: bool,
+    pub at: String,
+    pub state: String,
+    pub checks: String,
 }
 
 /// Automaton Engine の保存する状態（automaton.rs）。再起動しても同じ変化で二度起こさない・定期の間隔を守る
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomatonState {
+    #[serde(default)]
+    pub watch_cursor: Option<String>,
+    #[serde(default)]
+    pub watch_history: std::collections::BTreeMap<String, WatchSample>,
     pub last_beat_at: Option<String>,
     pub last_wake_at: Option<String>,
     pub last_wake_reason: Option<String>,
@@ -1020,12 +1306,162 @@ pub struct IssueStatus {
     pub others_at: String,
 }
 
+/// 実行中の自己申告。受け入れ判定・段階とは独立。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStep {
+    pub text: String,
+    pub status: StepStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadReplies {
+    pub first_id: i64,
+    pub last_id: i64,
+    pub count: i64,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepMessage {
+    pub index: usize,
+    pub id: i64,
+    pub kind: String,
+    pub reply_event_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadGrant {
+    pub id: String,
+    pub path: String,
+    pub uses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusChange {
+    pub at: String,
+    pub previous: TaskStatus,
+    pub current: TaskStatus,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckDigest {
+    pub through: i64,
+    pub failures: i64,
+    pub recoveries: i64,
+    pub at: String,
+    pub label: String,
+    pub recovered: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusDigest {
+    pub previous: TaskStatus,
+    pub count: i64,
+    pub through: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstructionStatus {
+    pub revision: i64,
+    pub id: i64,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveOperation {
+    pub label: String,
+    pub started_at: String,
+    pub long_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationIssue {
+    pub id: i64,
+    pub label: String,
+    pub at: String,
+    pub outcome: String,
+}
+
+/// 実行役への内部プロンプトを含めず、待機の根拠だけをボードに渡す。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardTask {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_progress: std::collections::BTreeMap<i64, i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub step_messages: Vec<StepMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_summary: Option<ResolutionSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_failures: Vec<ReportedFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_report: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reviewed_operations: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_operations: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operation_issues: Vec<OperationIssue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_digest: Option<StatusDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_digest: Option<CheckDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_since: Option<String>,
+    /// 同じ会話での実行役交代を画面から判別する番号。MCP 接続先の UUID は含めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_operations: Vec<ActiveOperation>,
+    /// 未送信・受信未確認の追加指示。本文はチケットを開いた時だけ取得する。
+    pub missed_instructions: Vec<i64>,
+    pub uncertain_instructions: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status_changes: Vec<StatusChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_grants: Vec<ReadGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_context: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_replies: Option<UnreadReplies>,
+    pub awaiting_replies: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instruction_queue: Vec<InstructionStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed_checks: Vec<crate::observed::Check>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_steps: Vec<WorkerStep>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worker_steps: Vec<WorkerStep>,
+    #[serde(flatten)]
+    pub task: Task,
+    pub queued: bool,
+    pub retry_at: Option<String>,
+    pub watch: Option<Watch>,
+    pub watch_sample: Option<WatchSample>,
+}
+
 /// 画面の初期表示に必要な全部
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     /// 未完了の全件 + 直近7日の完了・取り下げ
-    pub tasks: Vec<Task>,
+    pub tasks: Vec<BoardTask>,
     pub approvals: Vec<Approval>,
     /// 直近200件、古い順
     pub chat: Vec<ChatMessage>,
@@ -1050,4 +1486,123 @@ pub struct Toast {
     pub kind: String,
     pub text: String,
     pub task_id: Option<i64>,
+}
+
+/// チケットのコード差分の状態
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffState {
+    /// 変更されたファイルがある
+    Ready,
+    /// 変更されたファイルがない、またはまだ着手していない
+    Empty,
+    /// 作業ディレクトリが Git のリポジトリではない
+    NotGit,
+    /// 作業ディレクトリが見つからない
+    MissingDir,
+    /// 変更の記録がない（この機能より前に実行された仕事など）
+    Unavailable,
+    /// 取得に失敗した
+    Error,
+}
+
+impl DiffState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiffState::Ready => "ready",
+            DiffState::Empty => "empty",
+            DiffState::NotGit => "not_git",
+            DiffState::MissingDir => "missing_dir",
+            DiffState::Unavailable => "unavailable",
+            DiffState::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "ready" => DiffState::Ready,
+            "empty" => DiffState::Empty,
+            "not_git" => DiffState::NotGit,
+            "missing_dir" => DiffState::MissingDir,
+            "unavailable" => DiffState::Unavailable,
+            "error" => DiffState::Error,
+            _ => return None,
+        })
+    }
+}
+
+/// 変更の種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Unknown,
+}
+
+/// 差分の1行
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    /// "add" | "del" | "context" | "meta"
+    pub kind: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+/// 差分のひとかたまり
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+/// 変更されたファイル1つ分の差分
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+    /// 変更後のパス（削除されたファイルは元のパス）
+    pub path: String,
+    /// 名前が変わった時だけ元のパス
+    pub old_path: Option<String>,
+    pub status: DiffStatus,
+    pub binary: bool,
+    pub additions: u64,
+    pub deletions: u64,
+    /// 差分が大きい時は省く（truncated を参照）
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// チケットの仕事で加わったコード差分
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDiff {
+    pub task_id: i64,
+    pub state: DiffState,
+    pub message: Option<String>,
+    pub repo_root: Option<String>,
+    /// 実行中のチケットで、今の作業ツリーとの差を返したもの
+    pub live: bool,
+    /// 同じ作業ツリーを別のチケットも記録していて、変更の帰属を区別できない
+    #[serde(default)]
+    pub shared_worktree: bool,
+    /// 差分が大きいので、ファイル一覧と行数だけ
+    pub truncated: bool,
+    pub files: Vec<DiffFile>,
+    pub additions: u64,
+    pub deletions: u64,
+    /// 着手時の状態を記録した時刻
+    pub captured_at: Option<String>,
+    /// この差分を計算・記録した時刻
+    pub updated_at: Option<String>,
 }

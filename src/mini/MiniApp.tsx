@@ -2,12 +2,12 @@
 // 吹き出しの中身は優先順に1つだけ: 承認待ち > 直近の知らせ > 要対応 > 全体の一言。
 
 import { useEffect, useRef, useState, type ComponentType, type MouseEvent, type SVGProps } from "react";
-import { ArrowUpRight, Ban, CircleAlert, CircleCheck, CirclePlus, Info, ShieldAlert, TriangleAlert } from "lucide-react";
+import { Ban, CircleAlert, CircleCheck, CirclePlus, Info, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { BelphClient } from "../api/client";
 import type { Approval, Snapshot, Task, Toast, ToastKind } from "../api/types";
 import BelphMark from "../components/BelphMark";
 import { APPROVAL_ARM_MS, approvalDetail } from "../lib/approval";
-import { computeOverview, type Overview } from "../lib/overview";
+import { handlingStep, computeOverview, type Overview } from "../lib/overview";
 import { useBelph } from "../state/useBelph";
 import "./mini.css";
 
@@ -67,18 +67,6 @@ export default function MiniApp({ client }: { client: BelphClient }) {
         className={`mini-bubble mini-bubble--${bubble.kind}${enter ? " mini-bubble--enter" : ""}`}
         onClick={openBoard}
       >
-        <button
-          type="button"
-          className="mini-open"
-          onClick={(e) => {
-            e.stopPropagation();
-            openBoard();
-          }}
-          aria-label="ボードを開く"
-        >
-          <ArrowUpRight width={12} height={12} aria-hidden />
-          ボードを開く
-        </button>
         <BubbleBody bubble={bubble} client={client} />
       </div>
       <div className="mini-mascot">
@@ -101,10 +89,14 @@ function pickBubble(snapshot: Snapshot | null, overview: Overview | null, toasts
     const task = snapshot.tasks.find((t) => t.id === approval.taskId);
     return { kind: "approval", approval, task, rest: pending.length - 1 };
   }
-  const latest = toasts[toasts.length - 1];
+  const latest = [...toasts].reverse().find((toast) => {
+    if (toast.taskId == null || (toast.kind !== "needs_you" && toast.kind !== "blocked")) return true;
+    const t = snapshot.tasks.find((task) => task.id === toast.taskId);
+    return !t || (t.status === toast.kind && !handlingStep(snapshot, t));
+  });
   if (latest) return { kind: "toast", toast: latest };
   const needs = snapshot.tasks
-    .filter((t) => t.status === "needs_you")
+    .filter((t) => t.status === "needs_you" && !handlingStep(snapshot, t))
     .sort((a, b) => b.priority - a.priority || Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
   if (needs.length > 0) return { kind: "needs", task: needs[0], count: needs.length, overview };
   return { kind: "headline", overview };
@@ -164,6 +156,7 @@ function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   // 吹き出しが承認カードに差し替わった瞬間のクリックで、読まずに許可しないよう少し待ってから受け付ける
+  const [reason, setReason] = useState<string | null>(null);
   const [armed, setArmed] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setArmed(true), APPROVAL_ARM_MS);
@@ -174,7 +167,7 @@ function ApprovalCard({
     setBusy(true);
     setFailed(false);
     client
-      .decideApproval(approval.id, allow)
+      .decideApproval(approval.id, allow, allow ? undefined : reason?.trim() || undefined)
       .catch((err) => {
         console.error("decideApproval failed", err);
         setFailed(true);
@@ -202,14 +195,26 @@ function ApprovalCard({
         <summary>全文</summary>
         <pre>{approvalDetail(approval)}</pre>
       </details>
-      <div className="mini-approval__actions">
-        <button type="button" className="btn btn-ghost btn-s" disabled={busy || !armed} onClick={decide(false)}>
-          却下
-        </button>
-        <button type="button" className="btn btn-primary btn-s" disabled={busy || !armed} onClick={decide(true)}>
-          許可
-        </button>
-      </div>
+      {reason !== null ? (
+        <div className="mini-approval__actions" onClick={(e) => e.stopPropagation()}>
+          <input className="mini-approval__reason" autoFocus disabled={busy} aria-label="却下の理由や代替手順"
+            placeholder="代わりの進め方" value={reason} onChange={(e) => setReason(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape" && !e.nativeEvent.isComposing && !busy) setReason(null); }} />
+          <button type="button" className="btn btn-ghost btn-s" disabled={busy} onClick={() => setReason(null)}>戻る</button>
+          <button type="button" className="btn btn-danger btn-s" disabled={busy || !armed || !reason.trim()} onClick={decide(false)}>却下する</button>
+        </div>
+      ) : (
+        <div className="mini-approval__actions">
+          {task?.executor === "background" && <button type="button" className="btn btn-ghost btn-s" disabled={busy || !armed}
+            onClick={(e) => { e.stopPropagation(); setReason(""); }}>理由を添える</button>}
+          <button type="button" className="btn btn-ghost btn-s" disabled={busy || !armed} onClick={decide(false)}>
+            却下
+          </button>
+          <button type="button" className="btn btn-primary btn-s" disabled={busy || !armed} onClick={decide(true)}>
+            許可
+          </button>
+        </div>
+      )}
       {failed && <p className="inline-error mini-error">承認の送信に失敗しました</p>}
     </div>
   );
@@ -223,6 +228,7 @@ export function withoutLeadingEmoji(text: string): string {
 function Stats({ overview }: { overview: Overview }) {
   const items: [string, number, string][] = [
     ["実行中", overview.running, "st-running"],
+    ["対応中", overview.handling, "st-running"],
     ["新着", overview.todo, "st-todo"],
     ["ブロック", overview.blocked, "st-blocked"],
     ["本日完了", overview.doneToday, "st-done"],

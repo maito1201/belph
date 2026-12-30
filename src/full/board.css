@@ -1,27 +1,120 @@
 /* タスクボード（列・タスクカード・承認カード）。色は tokens.css の変数だけを使う。
    接頭辞: bcol- 列 / tcard- タスクカード / tslot- 並べ替え枠 / appr- 承認カード */
 
+.startup-waits {
+  position: sticky;
+  left: 0;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--bg-raised);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.startup-waits summary { cursor: pointer; padding: 9px 12px; }
+.startup-waits summary strong { margin-right: 12px; color: var(--fg-strong); }
+.startup-waits summary span { margin-left: 12px; color: var(--fg-muted); }
+.startup-waits > div { max-height: 32vh; overflow: auto; padding: 0 12px 12px; }
+.startup-waits section { padding: 10px 0; border-top: 1px solid var(--line); }
+.startup-waits p { margin: 4px 0 8px; }
+.startup-waits section button { display: block; text-align: left; padding: 3px 0; }
+
+.board-updates {
+  position: sticky;
+  left: 0;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: var(--bg-raised);
+  font-size: 13px;
+  white-space: normal;
+}
+.board-updates > summary { display: flex; padding: 9px 12px; cursor: pointer; line-height: 1.6; }
+.board-updates > summary::before { flex: none; }
+.board-updates > summary strong { flex: none; white-space: nowrap; }
+.board-updates > summary span { display: inline-block; margin-left: 12px; }
+.board-updates > summary .update-preview {
+  min-width: 0;
+  vertical-align: bottom;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.board-updates > summary span, .update-ticket span, .board-updates footer { color: var(--fg-muted); }
+.board-updates .delivery-count { color: var(--st-blocked); font-weight: 600; }
+.update-filter {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  padding: 0 12px 9px; font-size: 12px; color: var(--fg-muted);
+}
+.update-filter select {
+  margin-left: 8px; padding: 4px 6px; border: 1px solid var(--line);
+  border-radius: var(--radius-s); color: var(--fg-strong); background: var(--bg-panel); font: inherit;
+}
+.update-list { max-height: 46vh; overflow-y: auto; }
+.update-row { border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.update-ticket {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 4px 12px;
+  text-align: left;
+  padding: 9px 12px;
+  white-space: normal;
+}
+.update-ticket span:first-of-type { text-align: right; }
+.update-ticket span:not(:first-of-type) { grid-column: 1 / -1; }
+.update-ticket:hover, .update-ticket[aria-current="true"] { background: var(--bg-hover); }
+.update-ticket:focus-visible { outline-offset: -2px; }
+.update-ticket[aria-current="true"] { box-shadow: inset 2px 0 var(--fg-muted); }
+.board-updates footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  font-size: 12px;
+  border-top: 1px solid var(--line);
+}
+.board-updates footer span { margin-right: auto; }
+
 /* ---------- 列 ---------- */
 
 .bcols {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  min-height: 100%;
 }
 
-.bcol {
+.bcol-stack, .bcol {
   flex: 1 1 0;
   min-width: 196px;
-  max-width: 340px;
+  max-width: 460px;
   display: flex;
   flex-direction: column;
 }
 
+.bcol-stack { min-width: 216px; }
+.bcol-stack > .bcol { flex: none; min-width: 0; }
+
+.board-wrap { container-type: inline-size; }
+@container (max-width: 970px) {
+  .board:has(.bcols) { padding-inline: 12px; }
+  .bcols { gap: 8px; }
+  .bcols > .bcol-stack { min-width: 196px; }
+  .bcols > .bcol:not(.bcol-collapsed) { min-width: 165px; }
+  .bcol-collapsed .bcol-expand { padding: 0 7px; gap: 5px; }
+  .bcol-expand .bcol-chevron { display: none; }
+  .bcols .tcard { padding-inline: 9px; }
+}
+
 .bcol-head {
-  position: sticky;
-  top: 0;
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -37,7 +130,7 @@
   line-height: 1;
 }
 
-/* 見出しのアイコンは回さない（カード側で回る） */
+/* 見出しのアイコンは回さない */
 .bcol-head .spin {
   animation: none;
 }
@@ -59,7 +152,7 @@
   border: 1px solid var(--line-strong);
   border-radius: 50%;
   color: var(--fg-faint);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .bcol-phase {
@@ -96,16 +189,6 @@
   flex-direction: column;
   gap: 8px;
   padding-bottom: 16px;
-}
-
-.bcol-empty {
-  margin: 0;
-  padding: 14px 12px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius-m);
-  color: var(--fg-faint);
-  font-size: 12px;
-  text-align: center;
 }
 
 /* 畳んだ完了列 */
@@ -156,6 +239,103 @@
   font-size: 12px;
 }
 
+/* 要対応は一つの一覧。仕事名より判断の内容に広く幅を取る */
+.board:has(.board-content) { padding-top: 0; scroll-padding-top: 38px; }
+.board-content { padding-top: 12px; }
+.board:has(.board-content) .startup-waits { margin-top: 12px; }
+.board-empty { color: var(--fg-muted); font-size: 14px; }
+.attention-list { margin-bottom: 18px; }
+.attention-list .bcol { max-width: none; min-width: 0; }
+.attention-list .bcol-head { font-size: 14px; color: var(--fg-strong); margin-bottom: 6px; }
+.attention-list .bcol-count { color: var(--st-needs); }
+.attention-list .bcol-body {
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--st-needs);
+  border-radius: var(--radius-s);
+  padding: 0;
+  background: var(--bg-card);
+}
+/* 少数の依頼では行を途中で切らず、ボード全体だけをスクロールする。 */
+.attention-list .bcol-body:has(> :nth-child(4)) {
+  max-height: max(230px, 40vh);
+  overflow: auto;
+}
+.attention-list .bcol-body > * { flex: none; }
+.attention-list .bcol-body > * + * { border-top: 1px solid var(--line); }
+.attention-list .tcard {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) minmax(0, 1.8fr) 100px;
+  grid-template-rows: auto auto;
+  gap: 0 16px;
+  align-items: center;
+  padding: 12px 16px;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.attention-list .tcard:hover,
+.attention-list .tcard[aria-current="true"] { background: var(--bg-hover); }
+.board .attention-list .tcard[aria-current="true"]:not(:focus-visible) {
+  outline: none;
+  box-shadow: inset 3px 0 var(--st-needs);
+  background: color-mix(in srgb, var(--st-needs) 7%, var(--bg-card));
+}
+.board .attention-list .tcard:is([aria-current="true"], :focus-visible) { outline-offset: -2px; }
+.attention-list .tcard-meta {
+  grid-area: 1 / 1 / 3 / 2;
+  height: auto;
+  align-items: flex-start;
+  flex-direction: column;
+}
+.attention-list .tcard-ago { margin: 0; }
+.attention-list .tcard-focus-text { text-wrap: balance; word-break: auto-phrase; }
+.attention-list .tcard-title { grid-area: 1 / 2 / 3 / 3; color: var(--fg-muted); }
+.attention-list .tcard .tcard-focus {
+  grid-area: 1 / 3 / 3 / 4;
+  border: none;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.attention-list .tcard:has(:is(.tcard-sub, .tcard-automatic)) .tcard-focus { grid-row-end: 2; }
+.attention-list .tcard .tcard-focus.is-mono { font-size: 13px; }
+.attention-list :is(.tcard-sub, .tcard-automatic) { grid-area: 2 / 3 / 3 / 4; margin-top: 3px; }
+.attention-list :is(.tcard-foot, .approval-ticket > .tcard-answer) {
+  grid-area: 1 / 4 / 3 / 5;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 0;
+}
+.attention-list .approval-ticket > .tcard-answer { flex-direction: row; justify-content: flex-end; align-items: center; }
+.attention-list .tcard-answer { font-size: 13px; }
+@container (max-width: 760px) {
+  .attention-list .tcard {
+    grid-template-columns: minmax(0, 1fr) 100px;
+    grid-template-rows: auto auto auto;
+    gap: 4px 10px;
+    padding: 10px 12px;
+  }
+  .attention-list .tcard-meta { grid-area: 1 / 2; flex-flow: row wrap; justify-content: end; }
+  .attention-list .tcard-title { grid-area: 1 / 1; font-size: 12px; }
+  .attention-list .tcard .tcard-focus,
+  .attention-list .tcard:has(:is(.tcard-sub, .tcard-automatic)) .tcard-focus { grid-area: 2 / 1; }
+  .attention-list :is(.tcard-sub, .tcard-automatic) { grid-area: 3 / 1; margin: 0; }
+  .attention-list :is(.tcard-foot, .approval-ticket > .tcard-answer) { grid-area: 2 / 2 / 4 / 3; }
+  .board-content .bcols { flex-wrap: wrap; }
+  .board-content .bcols > :is(.bcol-stack, .bcol:not(.bcol-collapsed)) { min-width: min(210px, 100%); max-width: none; }
+}
+@container (max-width: 490px) {
+  .board-updates > summary .update-preview small { display: none; }
+  .attention-list .tcard { padding: 8px 10px; gap: 2px 8px; }
+  .attention-list { margin-bottom: 12px; }
+  .board-content .bcols { flex-direction: column; }
+  .board-content .bcols > * { width: 100%; }
+}
+
 /* ---------- 並べ替え枠 ---------- */
 
 .tslot {
@@ -166,11 +346,25 @@
   z-index: 10;
 }
 
+.board :is(.tcard, .appr)[aria-current="true"] {
+  outline: 1px solid var(--fg-muted);
+  outline-offset: 1px;
+}
+
 .tslot.is-dragging .tcard {
   border-color: var(--line-strong);
   background: var(--bg-raised);
   box-shadow: var(--shadow-card-hover);
   cursor: grabbing;
+}
+
+.tcard .tcard-answer {
+  align-items: center;
+  gap: 5px;
+  color: var(--st-needs);
+  font-size: 12px;
+  font-weight: 600;
+  margin-left: auto;
 }
 
 /* ---------- タスクカード ---------- */
@@ -206,36 +400,39 @@
   min-width: 0;
 }
 
-/* 1行目: 状態・番号・取得元・優先度・更新からの経過 */
+/* 通常の列は件名と番号を同じ行に置き、進捗と理由に横幅を残す。 */
+.bcols .tcard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px 10px;
+}
+.bcols .tcard-meta { grid-area: 1 / 2; }
+.bcols .tcard-title { grid-area: 1 / 1; }
+.bcols .tcard-desc > span { grid-column: 1 / -1; }
+.bcols .tcard-id { color: var(--fg-faint); }
+.bcols .tcard-focus-text { word-break: auto-phrase; }
+
+/* 番号・優先度・更新からの経過 */
 .tcard-meta {
   align-items: center;
   gap: 6px;
   height: 16px;
   color: var(--fg-faint);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
 }
 
-.tcard-meta .status-icon {
-  flex: none;
-}
-
 .tcard-meta .pill {
-  height: 16px;
+  min-height: 18px;
   padding: 0 4px;
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .tcard-id {
   font-family: var(--font-mono);
   color: var(--fg-muted);
-}
-
-.tcard-src {
-  display: inline-flex;
-  align-items: center;
-  color: var(--fg-faint);
 }
 
 .tcard-ago {
@@ -245,11 +442,9 @@
 
 /* 2行目: 題 */
 .tcard .tcard-title {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow: hidden;
+  display: block;
+  text-wrap: balance;
+  word-break: auto-phrase;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.45;
@@ -269,17 +464,22 @@
 }
 
 .tcard-focus-label {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   line-height: 1.3;
 }
+.tcard-focus-needs_you .tcard-focus-label,
+.tcard-focus-blocked .tcard-focus-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 
 .tcard-focus-text {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
-  overflow: hidden;
+  display: block;
+  text-wrap: balance;
   overflow-wrap: anywhere;
 }
 
@@ -301,23 +501,17 @@
   color: var(--st-blocked);
 }
 
-.tcard-focus-running {
-  border-left-color: var(--st-running);
-  animation: tcard-pulse 1.8s var(--ease) infinite;
-}
-
 .tcard-focus-running .tcard-focus-text {
-  display: block;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 
 .tcard-focus.is-mono {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
-/* 新着・完了・取りやめは線を引かない */
+/* 対応や停止理由にだけ線を引く */
+.tcard-focus-running,
 .tcard-focus-todo,
 .tcard-focus-done,
 .tcard-focus-dropped {
@@ -325,20 +519,13 @@
   border-left: none;
 }
 
-@keyframes tcard-pulse {
-  50% {
-    border-left-color: color-mix(in srgb, var(--st-running) 35%, transparent);
-  }
-}
-
 /* 3行目の補足: 最新の一言 */
 .tcard .tcard-sub {
   display: block;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
   font-size: 12px;
-  color: var(--fg-faint);
+  color: var(--fg-muted);
 }
 
 /* 4行目: 実行役・期限・費用 */
@@ -378,21 +565,10 @@
   opacity: 1;
 }
 
-.tcard-cost {
-  margin-left: auto;
-  color: var(--fg-faint);
-  font-size: 11px;
-}
-
 /* 完了・取りやめは一段沈める */
 .tcard-done .tcard-title,
 .tcard-dropped .tcard-title {
   color: var(--fg-muted);
-}
-
-.tcard-done .tcard-foot,
-.tcard-dropped .tcard-foot {
-  opacity: 0.75;
 }
 
 /* ---------- 承認カード ---------- */
@@ -422,7 +598,7 @@
 }
 
 .appr-label {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--st-needs);
   white-space: nowrap;
@@ -434,7 +610,7 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--fg-faint);
 }
@@ -446,15 +622,26 @@
   border-radius: var(--radius-s);
   background: var(--bg-input);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+.appr-read {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.appr-read bdi { font-family: var(--font-mono); }
+.appr-read label { cursor: pointer; }
+.appr-read small { color: var(--fg-muted); }
+
 .appr-detail {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--fg-faint);
 }
 
@@ -477,7 +664,7 @@
   border-radius: var(--radius-s);
   background: var(--bg-input);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--fg-muted);
   white-space: pre-wrap;
@@ -519,8 +706,12 @@
   margin: 0;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tcard-focus-running {
-    animation: none;
-  }
+.tcard-automatic {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
+.tcard-automatic svg { flex: none; }

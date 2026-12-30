@@ -1,8 +1,9 @@
 import { X } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { BelphClient } from "../api/client";
+import type { BelphClient, PstackCatalog } from "../api/client";
 import { AGENT_PROVIDER_LABELS, type AgentModel, type AgentProvider, type Settings } from "../api/types";
 import { useAction } from "./useAction";
+import "./settings-pstack.css";
 
 export interface SettingsDialogProps {
   settings: Settings;
@@ -96,7 +97,7 @@ const SWITCHES: { key: SwitchKey; label: string; note: string }[] = [
   {
     key: "pstack",
     label: "pstack を使う",
-    note: "オン: 実行担当が pstack の poteto-mode で進めます（トークン消費が増えます）。オフ: 通常の手順で進めます。",
+    note: "次の着手・再開から、完了報告に検証の成功が1件以上必要です。トークン消費が増えます。",
   },
   {
     key: "desktopSessions",
@@ -110,10 +111,72 @@ export function availableSwitches(userAgent: string) {
   return /Windows/.test(userAgent) ? SWITCHES.filter((s) => s.key !== "desktopSessions") : SWITCHES;
 }
 
+function PstackDetails({ catalog, provider }: { catalog: PstackCatalog; provider: AgentProvider }) {
+  const groups = [
+    { label: "作業別の手順", entries: catalog.playbooks ?? [] },
+    { label: "利用できる補助手順", entries: catalog.guides },
+  ];
+  return (
+    <details className="pstack-details">
+      <summary>手順と連携の詳細</summary>
+      <p>pstack {catalog.version ?? "版不明"} · poteto-mode 検出済み · worker.md {catalog.worker ? "あり" : "なし"}</p>
+      <p>
+        {provider === "claude_code"
+          ? "Claude Code はプラグインの手順を読み込みます。"
+          : `${AGENT_PROVIDER_LABELS[provider]} は Belph 経由でプラグインの手順を取得します。`}
+        手順の取得で操作の権限は変わりません。
+      </p>
+      {groups.map(({ label, entries }) => entries.length > 0 && (
+        <section key={label}>
+          <h4>{label} {entries.length}件</h4>
+          <dl>
+            {entries.map(({ name, when }) => (
+              <div key={name}>
+                <dt>{when}</dt>
+                <dd>{name}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ))}
+    </details>
+  );
+}
+
+function PstackProblem({ enabled, error, retry }: { enabled: boolean; error: string; retry(): void }) {
+  const install = error.match(/`(claude plugin install pstack@[\w-]+)`/)?.[1];
+  return (
+    <div className="pstack-problem">
+      <p id="pstack-state" role={enabled ? "alert" : "status"}>
+        {install ? "pstack プラグインが未導入か無効です。" : error}
+        {enabled && " 復旧まで pstack をオフにできます。"}
+      </p>
+      <button type="button" className="link-btn" onClick={retry}>再確認</button>
+      {install && (
+        <details>
+          <summary>プラグインの導入方法</summary>
+          <p>Claude Code で pstack を有効にしてください。未導入の場合は端末で次を実行します。</p>
+          <code>{install}</code>
+        </details>
+      )}
+    </div>
+  );
+}
+
 /** pstack・Claude Desktop の使い方を変える。業務の説明・自走方針・オートメーション・段階の型は、
  * ここから入るパーソナライズ設定の対話で、アシスタントに頼んで変える */
 export default function SettingsDialog({ settings, client, onClose, onPersonalize }: SettingsDialogProps) {
   const toggle = useAction();
+  const [pstack, setPstack] = useState<{ catalog?: PstackCatalog; error?: string }>({});
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    client.checkPstack().then(
+      (catalog) => live && setPstack({ catalog }),
+      (error) => live && setPstack({ error: String(error) || "pstack を確認できませんでした。" }),
+    );
+    return () => { live = false; };
+  }, [client, attempt]);
   const modelSetting = MODEL_SETTING[settings.agentProvider];
 
   useEffect(() => {
@@ -164,17 +227,18 @@ export default function SettingsDialog({ settings, client, onClose, onPersonaliz
               saving={toggle.pending}
               onSelect={(model) => void toggle.run(() => client.updateSettings({ [modelSetting]: model }))}
             />
-            {settings.agentProvider === "claude_code" && availableSwitches(navigator.userAgent).map((s) => {
+            {availableSwitches(navigator.userAgent).filter((s) => s.key === "pstack" || settings.agentProvider === "claude_code").map((s) => {
               const on = settings[s.key];
               return (
-                <div key={s.key} className="settings-switch">
+                <div key={s.key} className={s.key === "pstack" ? "settings-switch settings-pstack" : "settings-switch"}>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={on}
                     aria-label={s.label}
                     className="switch"
-                    disabled={toggle.pending}
+                    disabled={toggle.pending || (s.key === "pstack" && !on && !pstack.catalog)}
+                    aria-describedby={s.key === "pstack" ? "pstack-state" : undefined}
                     onClick={() => void toggle.run(() => client.updateSettings({ [s.key]: !on }))}
                   >
                     <span className="switch-track" aria-hidden="true">
@@ -182,14 +246,24 @@ export default function SettingsDialog({ settings, client, onClose, onPersonaliz
                     </span>
                     {s.label}
                   </button>
-                  <p className="settings-note">{s.note}</p>
+                  {s.key !== "pstack" ? <p className="settings-note">{s.note}</p> : pstack.catalog ? (
+                    <>
+                      <p id="pstack-state" className="settings-note">{s.note}</p>
+                      <PstackDetails catalog={pstack.catalog} provider={settings.agentProvider} />
+                    </>
+                  ) : pstack.error ? (
+                    <PstackProblem enabled={on} error={pstack.error} retry={() => {
+                      setPstack({});
+                      setAttempt(n => n + 1);
+                    }} />
+                  ) : <p className="settings-note" id="pstack-state" role="status">pstack を確認中…</p>}
                 </div>
               );
             })}
           </section>
-          {onPersonalize && <section className="settings-section" aria-label="オートメーション">
-            <h3>オートメーション</h3>
-            <p className="settings-note">Belphのオートメーションの振る舞いをエージェントと対話しながら変更します。</p>
+          {onPersonalize && <section className="settings-section" aria-label="仕事の進め方">
+            <h3>仕事の進め方</h3>
+            <p className="settings-note">業務の説明、自走方針、オートメーション、開発の段階を変更できます。</p>
             <div>
               <button type="button" className="btn btn-primary btn-s" onClick={onPersonalize}>
                 設定する

@@ -13,6 +13,7 @@ mod gate;
 mod history;
 mod mcp;
 mod models;
+mod observed;
 mod orchestrator;
 mod phases;
 mod prompts;
@@ -24,6 +25,7 @@ mod state;
 mod startup_agent;
 mod store;
 mod stream;
+mod taskdiff;
 mod windows;
 #[cfg(windows)]
 mod winproc;
@@ -75,17 +77,27 @@ pub fn run() {
             commands::get_snapshot,
             commands::get_agent_models,
             commands::check_agent_model,
+            commands::check_pstack,
             commands::send_chat,
             commands::onboarding_say,
             commands::finish_onboarding,
             commands::decide_approval,
+            commands::revoke_read,
+            commands::get_task_effort,
             commands::get_task_events,
+            commands::get_task_diff,
             commands::get_pr_check,
             commands::get_checks,
             commands::get_automation_runs,
             commands::set_task_plan,
             commands::move_task,
             commands::stop_task,
+            commands::message_task,
+            commands::acknowledge_delivery_issue,
+            commands::acknowledge_changes,
+            commands::read_replies,
+            commands::edit_instruction,
+            commands::withdraw_instruction,
             commands::complete_task,
             commands::open_in_desktop,
             commands::update_settings,

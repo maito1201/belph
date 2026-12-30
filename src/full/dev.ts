@@ -2,6 +2,7 @@
 // 段階の並びは仕事ごとに違う。PR のレビュー（検品のチケット）は、別のレビュアーが確かめる段階として同じ行に載せる。
 // PR ビューは同じ行から、PR を持つ行だけを PR 1本＝1行として並べる。画面から切り離してテストする。
 
+import type { ExpectedReview } from "../api/client";
 import type { ChecksView, CheckStatus, PhaseRule, Task, TaskCheck } from "../api/types";
 import { compareOpen } from "./board";
 
@@ -59,6 +60,8 @@ export interface StageCell {
 }
 
 export interface PrInfo {
+  /** 画面で確認した判定対象。表示用の短い head や、過去のチェックからは補わない。 */
+  expectedReview?: ExpectedReview;
   url: string | null;
   /** repo#番号 */
   label: string;
@@ -214,10 +217,17 @@ export function buildPipeline(tasks: Task[], library: PhaseRule[], view: ChecksV
     const open = fixes.filter(isOpen);
     const fix = open[open.length - 1] ?? null;
     const info = view?.gates.find((g) => g.taskId === gate.id);
+    const manual = gate.status === "needs_you" ||
+      (gate.status === "blocked" && gate.blocker?.startsWith(FIX_WAIT_PREFIX) && info?.fixTaskId != null);
     const [label, ...title] = gate.title.replace(/^(?:レビュー|検品) /, "").split(" ");
     const head = info?.head?.slice(0, 7) ?? verdictHead(gate.result ?? "") ?? /head ([0-9a-f]{7})/.exec(gate.statusLine)?.[1] ?? null;
     return {
-      pr: { url, label, title: title.join(" ") || null, head, rounds: info?.rounds ?? fixes.length, summary: info?.summary ?? null },
+      pr: {
+        url, label, title: title.join(" ") || null, head, rounds: info?.rounds ?? fixes.length, summary: info?.summary ?? null,
+        expectedReview: manual && info?.head && info.checkId != null && info.prUrl === url
+          ? { head: info.head, checkId: info.checkId, updatedAt: gate.updatedAt, status: gate.status }
+          : undefined,
+      },
       fix,
       review: reviewStateOf(gate, fix),
     };

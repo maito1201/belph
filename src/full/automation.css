@@ -26,6 +26,7 @@
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
 }
 
 .wf-toolbar .btn svg {
@@ -52,12 +53,14 @@
   border-radius: var(--radius-m);
   background: var(--bg-raised);
   box-shadow: var(--shadow-pop);
+  max-height: calc(100vh - 130px);
+  overflow-y: auto;
 }
 
 .wf-menu-head {
   margin: 0 0 4px;
   color: var(--fg-faint);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -202,9 +205,9 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-xs);
   color: var(--fg-faint);
-  font-size: 10.5px;
   font-weight: 500;
   line-height: 16px;
+  font-size: 12px;
 }
 
 .wf-live {
@@ -213,7 +216,7 @@
   gap: 5px;
   margin-left: auto;
   color: var(--fg-faint);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .wf-dot {
@@ -238,6 +241,8 @@
   line-height: 1.35;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .wf-node-sub {
@@ -246,7 +251,7 @@
   gap: 6px;
   margin-top: 1px;
   color: var(--fg-muted);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .wf-node-sub > span {
@@ -418,7 +423,7 @@
   color: var(--fg-faint);
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* 部品の種類の色。チケットの状態の色（要対応・実行中・ブロック・完了・情報）とは別の色にする */
@@ -475,9 +480,9 @@
 
 .wf-chip.c-ai {
   border-color: transparent;
-  background: color-mix(in srgb, var(--wf-ai) 22%, transparent);
-  color: var(--wf-ai);
   font-weight: 600;
+  background: color-mix(in srgb, var(--wf-ai) 10%, transparent);
+  color: #ff99d4;
 }
 
 .wf-chip.c-action {
@@ -511,7 +516,7 @@
 
 .wf-field-note {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .wf-flow {
@@ -587,7 +592,7 @@
   top: 50%;
   right: 14px;
   color: var(--fg-faint);
-  font-size: 10px;
+  font-size: 12px;
   white-space: nowrap;
   pointer-events: none;
   transform: translateY(-50%);
@@ -672,7 +677,7 @@ button.wf-crumb:hover {
   background: var(--bg-raised);
   color: var(--fg);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   cursor: pointer;
 }
 
@@ -688,7 +693,7 @@ button.wf-crumb:hover {
   max-width: 96px;
   overflow: hidden;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   text-overflow: ellipsis;
 }
 
@@ -699,7 +704,7 @@ button.wf-crumb:hover {
   max-width: 96px;
   overflow: hidden;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
   text-overflow: ellipsis;
   pointer-events: none;
@@ -747,10 +752,11 @@ button.wf-crumb:hover {
 
 /* 記録を選ぶ・乗せると、通った所だけを残して、ほかを引かせる */
 .has-trace .wf-node:not(.on-trace, .is-running) {
-  opacity: 0.32;
+  border-color: var(--line);
+  box-shadow: none;
 }
 
-.has-trace .wf-edge:not(.on-trace) {
+.has-trace .wf-edge:not(.on-trace) .wf-edge-line {
   opacity: 0.25;
 }
 
@@ -915,19 +921,8 @@ button.wf-crumb:hover {
   color: var(--st-running);
 }
 
-/* 今している事の文: 左から右へ光が通る */
-.wf-doing,
 .rl-item.is-running .rl-text {
-  background: linear-gradient(100deg, var(--fg-muted) 40%, #fff 50%, var(--fg-muted) 60%) 100% 0 / 250% 100%;
-  background-clip: text;
-  color: transparent;
-  animation: wf-shimmer 2.4s linear infinite;
-}
-
-@keyframes wf-shimmer {
-  to {
-    background-position: -25% 0;
-  }
+  color: var(--fg);
 }
 
 /* 定期のノード: 次に動くまでの、過ぎた分 */
@@ -971,9 +966,91 @@ button.wf-crumb:hover {
   }
 
   .wf-node.is-running::before,
-  .wf-node.is-running::after,
-  .wf-doing,
-  .rl-item.is-running .rl-text {
+  .wf-node.is-running::after {
     animation: none;
   }
+}
+
+/* 全体図では名前と稼働状態を優先。各ポートの名前は接続先の設定とホバーで読める。 */
+.wf-canvas .wf-port-in-label,
+.wf-canvas .wf-port-out-label,
+.ob-flow .wf-canvas .wf-node-sub {
+  display: none;
+}
+
+.wf-node .wf-enter {
+  margin-left: auto;
+}
+
+.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: calc(3px * var(--inv));
+  padding: 4px 12px;
+}
+
+.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node-title {
+  font-size: calc(14px * var(--inv));
+  margin: 0;
+}
+
+.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node-head {
+  order: 1;
+}
+
+.wf-canvas[data-zoom]:not([data-zoom="normal"]) :is(.wf-kind, .wf-chip, .wf-node-sub > span),
+.wf-canvas[data-zoom="small"] :is(.wf-node-sub, .wf-node-head) {
+  display: none;
+}
+
+.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-live {
+  margin-left: 0;
+  font-size: calc(12px * var(--inv));
+}
+
+.wf-canvas[data-zoom="compact"] .wf-enter {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  transform: translateY(-50%);
+  font-size: calc(12px * var(--inv));
+  padding: 3px 7px;
+}
+
+.wf-canvas[data-zoom="compact"] .wf-enter svg {
+  display: none;
+}
+
+.wf-canvas[data-zoom="compact"] .wf-node:has(.wf-enter) .wf-node-title {
+  margin-right: calc(36px * var(--inv));
+}
+
+.wf-close {
+  float: right;
+  margin: 10px 12px 0 4px;
+}
+
+.wf-area.is-scrollable {
+  overflow: auto;
+  background-attachment: local;
+  scroll-padding: 16px;
+  touch-action: pan-x pan-y;
+}
+
+.wf-area.is-scrollable .wf-canvas {
+  margin: 0 64px 64px 0;
+}
+
+.wf-node-title {
+  word-break: auto-phrase;
+}
+
+.wf-node-sub:empty {
+  display: none;
+}
+
+.wf-area .wf-canvas[data-zoom="small"] .wf-node-title {
+  font-size: calc(12px * var(--inv));
+  text-align: center;
 }

@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, Plus, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
-import type { BelphClient } from "../api/client";
+import { useEffect, useRef, useState } from "react";
+import type { BelphClient, PstackCatalog } from "../api/client";
 import type { DevPhase, PhaseRule, Verifier } from "../api/types";
 import ChecklistItems, { fromDraft, toDraft, type Draft } from "./ChecklistItems";
 import { REVIEW_TYPE } from "./dev";
@@ -39,6 +39,14 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
   const [draft, setDraft] = useState<RuleDraft[]>(() => rules.map((r) => ({ ...r, acceptance: r.acceptance.map(toDraft) })));
   const [current, setCurrent] = useState<DevPhase>(initial ?? rules[0]?.phase ?? "");
   const save = useAction();
+  const [books, setBooks] = useState<PstackCatalog["playbooks"]>();
+  useEffect(() => {
+    let live = true;
+    client.checkPstack().then(catalog => {
+      if (live) setBooks(catalog.playbooks ?? []);
+    }, () => { if (live) setBooks([]); });
+    return () => { live = false; };
+  }, [client]);
   // この編集で使った段階の id（消したものも覚えておく）
   const used = useRef(new Set(rules.map((r) => r.phase)));
   const at = Math.max(
@@ -85,8 +93,8 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
           <h2>{name}</h2>
           <p className="prc-note">
             {task
-              ? "この仕事は、ここに並べた段階を左から順に進みます。段階を終える時に受け入れ要件を項目ごとに確かめ、全て満たすまで次の段階へは進みません。型から足すことも、この仕事だけの段階を書くこともできます。並びを空にすると、段階を踏まない仕事になります。"
-              : "仕事が生まれた時に、その仕事がどの段階を踏むかを仕事ごとに決めます。ここは、その時に使える段階の型（作業フロー・注意点・受け入れ要件）の置き場です。型を変えても、すでに段階の決まった仕事は変わりません。確かめるのは、作業した実行役（根拠を出す）か、別の会話のレビュアー（PR を確かめる）です。"}
+              ? "左から順に進み、各段階の受け入れ要件を満たすと次へ進みます。"
+              : "段階ごとの手順と受け入れ要件を決めます。変更はこれから段階を決める仕事に適用されます。"}
           </p>
         </div>
         <div className="prc-actions">
@@ -94,7 +102,7 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
             閉じる
           </button>
           <button type="button" className="btn btn-primary btn-s" onClick={() => void onSave()} disabled={save.pending}>
-            保存
+            {task && !draft.length ? "段階なしで保存" : "保存"}
           </button>
         </div>
       </header>
@@ -148,7 +156,7 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
           </select>
         )}
       </div>
-      {!rule && <p className="prc-note">{task ? "段階がありません（段階を踏まない仕事）。型から足すか、段階を書いて足してください。" : "型がありません。「型を足す」で作ってください。"}</p>}
+      {!rule && <p className="prc-note">{task ? "型から選ぶか、この仕事だけの段階を追加できます。" : "型がありません。「型を足す」で作ってください。"}</p>}
       {rule && (
       <div id="phr-panel" role="tabpanel" aria-labelledby={`phr-tab-${rule.phase}`} className="phr-panel">
         <div className="phr-stage-bar">
@@ -164,7 +172,7 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
               value={rule.verifier}
               disabled={locked}
               title={locked ? lockedNote : undefined}
-              onChange={(e) => update({ verifier: e.target.value as Verifier })}
+              onChange={(e) => update({ verifier: e.target.value as Verifier, pstackPlaybook: undefined })}
             >
               <option value="worker">作業した実行役（項目ごとに根拠を出す）</option>
               <option value="reviewer">別の会話のレビュアー（出ている PR を確かめる。1つの仕事に1つまで）</option>
@@ -187,6 +195,18 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
           </span>
         </div>
         {locked && <p className="prc-note">{lockedNote}。名前・作業フロー・注意点・受け入れ要件は変えられます。</p>}
+        {rule.verifier === "worker" && (!!books?.length || !!rule.pstackPlaybook) &&
+          <label className="phr-field">
+            <span>pstack の作業別手順</span>
+            <select className="prc-input" aria-label={`${label}の pstack 手順`}
+              value={rule.pstackPlaybook ?? ""} onChange={e => update({ pstackPlaybook: e.target.value || undefined })}>
+              <option value="">実行役に選択を任せる</option>
+              {rule.pstackPlaybook && !books?.some(book => book.name === rule.pstackPlaybook) &&
+                <option value={rule.pstackPlaybook}>{rule.pstackPlaybook}（{books ? "未検出" : "確認中"}）</option>}
+              {books?.map(book => <option key={book.name} value={book.name}>{book.when} · {book.name.slice(9)}</option>)}
+            </select>
+            <small>pstack を使う実行で、この段階の手順を自動で渡します。{!task && "保存後にこの型を使う仕事に反映されます。"}</small>
+          </label>}
         <label className="phr-field">
           <span>作業フローの基本</span>
           <textarea

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 /// stderr はこの長さの末尾だけ保持する（終了時のエラー文に使う）
 const STDERR_TAIL_BYTES: usize = 4096;
@@ -141,7 +141,7 @@ const SECRETARY_EFFORT: &str = "low";
 /// 秘書に持たせる組み込みツール（MCP の Belph ツールは別。遅延読み込みされた時に探すための ToolSearch だけ）
 const SECRETARY_TOOLS: &str = "ToolSearch";
 
-/// claude に渡す引数。mcp_config は McpEndpoint::config_json の戻り値
+/// claude に渡す引数。mcp_config は CLI が読み込む設定ファイルのパス
 pub fn build_args(spec: &RunSpec, mcp_config: &str) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
     let mut push = |k: &str, v: &str| {
@@ -206,17 +206,81 @@ pub enum RunMsg {
     Exited { code: Option<i32>, stderr_tail: String, killed: bool },
 }
 
+/// 実行ターンが所有し、画面からは許可ごとの番号で解除する。
+#[derive(Debug, Default)]
+pub(crate) struct ReadGrants(Mutex<HashMap<String, (PathBuf, crate::models::ReadGrant)>>);
+
+impl ReadGrants {
+    pub fn set(&self, file: String, resolved: PathBuf) {
+        let entry = crate::models::ReadGrant {
+            id: uuid::Uuid::new_v4().to_string(), path: file.clone(), uses: 0,
+        };
+        self.0.lock().unwrap().insert(file, (resolved, entry));
+    }
+
+    pub fn contains(&self, file: &str) -> bool {
+        self.0.lock().unwrap().contains_key(file)
+    }
+
+    pub fn forget(&self, file: &str) {
+        self.0.lock().unwrap().remove(file);
+    }
+
+    // 解決先の確認中に利用者が取り消した場合は受理しない。
+    pub fn authorize(&self, file: &str, resolved: Option<PathBuf>) -> bool {
+        let mut entries = self.0.lock().unwrap();
+        if let Some((original, grant)) = entries.get_mut(file)
+            && resolved.as_ref() == Some(original) {
+            grant.uses += 1;
+            return true;
+        }
+        entries.remove(file);
+        false
+    }
+
+    fn revoke(&self, id: &str) -> Option<String> {
+        let mut entries = self.0.lock().unwrap();
+        let path = entries.values().find(|(_, g)| g.id == id)?.1.path.clone();
+        entries.remove(&path);
+        Some(path)
+    }
+}
+
 /// 実行の停止スイッチと終了の知らせ
 #[derive(Debug, Default)]
 pub struct RunControl {
+    /// 会話の再開でもプロセスごとに変わる。アプリを再起動しても番号を再利用しない。
+    generation: std::sync::OnceLock<uuid::Uuid>,
     killed: AtomicBool,
     exited: AtomicBool,
     kill: Notify,
+    pub(crate) instruction: Notify,
+    operations: Mutex<Vec<crate::models::ActiveOperation>>,
+    quiet_since: Mutex<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    pub(crate) reads: Mutex<std::sync::Weak<ReadGrants>>,
 }
 
 impl RunControl {
     pub fn new() -> Arc<RunControl> {
         Arc::new(RunControl::default())
+    }
+
+    pub(crate) fn generation(&self) -> uuid::Uuid {
+        *self.generation.get_or_init(uuid::Uuid::new_v4)
+    }
+
+    pub(crate) fn set_operations(&self, operations: Vec<crate::models::ActiveOperation>) -> bool {
+        let mut current = self.operations.lock().unwrap();
+        if *current == operations { return false; }
+        *current = operations;
+        true
+    }
+
+    pub(crate) fn set_quiet(&self, since: Option<chrono::DateTime<chrono::FixedOffset>>) -> bool {
+        let mut current = self.quiet_since.lock().unwrap();
+        if *current == since { return false; }
+        *current = since;
+        true
     }
 
     pub fn kill(&self) {
@@ -261,8 +325,8 @@ pub struct Running {
     pub input: Option<mpsc::UnboundedSender<String>>,
 }
 
-fn spawn_claude(mut cmd: Command, spec: &RunSpec, mcp_config: &str, control: Arc<RunControl>) -> Result<Running> {
-    cmd.args(build_args(spec, mcp_config));
+fn spawn_claude(mut cmd: Command, spec: &RunSpec, mcp_config: McpConfig, control: Arc<RunControl>) -> Result<Running> {
+    cmd.args(build_args(spec, &mcp_config.path.to_string_lossy()));
     let Process { mut rx, stdin } = spawn_process(cmd, AgentProvider::ClaudeCode, spec, spec.stream_input, control)?;
     let input = stdin.map(|mut stdin| {
         let (tx, mut messages) = mpsc::unbounded_channel::<String>();
@@ -277,6 +341,7 @@ fn spawn_claude(mut cmd: Command, spec: &RunSpec, mcp_config: &str, control: Arc
     });
     let (tx, events) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let _config = mcp_config;
         while let Some(msg) = rx.recv().await {
             match msg {
                 ProcessMsg::Line(line) => {
@@ -420,9 +485,27 @@ pub fn ensure_ready(core: &Core) -> Result<AgentProvider> {
     Ok(provider)
 }
 
-pub fn update_rate_limit(core: &Core, provider: AgentProvider, utilization: f64) {
-    if core.store.get_settings().is_ok_and(|s| s.agent_provider == provider) {
-        core.update_engine(|s| s.rate_limit_utilization = Some(utilization));
+pub fn update_rate_limit(core: &Core, provider: AgentProvider, utilization: f64, resets_at: Option<i64>) {
+    let now = chrono::Utc::now().timestamp();
+    let expiry = resets_at.map(|t| if t >= 1_000_000_000_000 { t / 1000 } else { t }).unwrap_or(now + 5 * 3600);
+    if expiry > now && core.store.get_settings().is_ok_and(|s| s.agent_provider == provider) {
+        core.update_engine(|s| {
+            s.rate_limit_utilization = Some(utilization);
+            s.rate_limit_expires_at = Some(expiry);
+        });
+    }
+}
+
+/// 使用率の上限で全員が待っていると、新しい使用率イベントは来ない。時計で古い観測値を外す。
+pub fn expire_rate_limit(core: &Core, now: i64) {
+    let expired = |expiry: Option<i64>| expiry.is_some_and(|t| t <= now);
+    if expired(core.engine.lock().unwrap().rate_limit_expires_at) {
+        core.update_engine(|s| {
+            if expired(s.rate_limit_expires_at) {
+                s.rate_limit_expires_at = None;
+                s.rate_limit_utilization = None;
+            }
+        });
     }
 }
 
@@ -435,15 +518,29 @@ pub fn spawn_with_core(core: &crate::state::SharedCore, provider: AgentProvider,
     let cmd = core.env.agent_command(provider)?;
     let endpoint = endpoint(core)?;
     if provider != AgentProvider::ClaudeCode {
-        return crate::agent_rpc::spawn(core, cmd, provider, spec, &endpoint.url(&spec.scope), control);
+        return crate::agent_rpc::spawn(core, cmd, provider, spec, &endpoint.run_url(&spec.scope, &control), control);
     }
-    let config = write_mcp_config(&core.data_dir.join("mcp"), &spec.scope, &endpoint.config_json(&spec.scope))?;
-    spawn_claude(cmd, spec, &config.to_string_lossy(), control)
+    let config = write_mcp_config(&core.data_dir.join("mcp"), &spec.scope, &endpoint.config_json(&spec.scope, &control))?;
+    spawn_claude(cmd, spec, config, control)
+}
+
+struct McpConfig {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl Drop for McpConfig {
+    fn drop(&mut self) {
+        if self.temporary && let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("実行役の接続設定を削除できませんでした: {e}");
+        }
+    }
 }
 
 /// MCP 設定（Bearer トークンを含む）を本人だけが読めるファイルに書き、そのパスを返す。
 /// コマンドライン引数に JSON を直接載せると、同じ Mac の他ユーザーからも ps で見えるため
-pub fn write_mcp_config(dir: &std::path::Path, scope: &McpScope, json: &str) -> Result<PathBuf> {
+fn write_mcp_config(dir: &std::path::Path, scope: &McpScope, json: &str) -> Result<McpConfig> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -458,17 +555,22 @@ pub fn write_mcp_config(dir: &std::path::Path, scope: &McpScope, json: &str) -> 
         McpScope::Secretary => "hisho".to_string(),
         McpScope::StartupCheck => "startup-check".to_string(),
         McpScope::Agent(node) => format!("agent-{node}"),
-        McpScope::Task(id) => format!("task-{id}"),
+        // 以前のプロセスが設定を読み直しても、新しい実行の URL は渡らない。
+        McpScope::Task(id) => format!("task-{id}-{}", uuid::Uuid::new_v4()),
         McpScope::Desktop => "desktop".to_string(),
     };
     let path = dir.join(format!("{name}.json"));
     let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
+    let temporary = matches!(scope, McpScope::Task(_));
+    open.write(true).create(true).truncate(true).create_new(temporary);
     #[cfg(unix)]
     open.mode(0o600);
     let mut f = open.open(&path)?;
-    f.write_all(json.as_bytes())?;
-    Ok(path)
+    let config = McpConfig { path, temporary };
+    let result = f.write_all(json.as_bytes());
+    drop(f);
+    result?;
+    Ok(config)
 }
 
 /// stream-json 入力の1メッセージ（改行付き）
@@ -477,14 +579,25 @@ pub fn user_message_line(text: &str) -> String {
     format!("{v}\n")
 }
 
+/// 枠を外したら待機中の回答を起こす。回答処理が終わるか取り消されたら推進役の判定に戻す。
+struct PendingReply {
+    released: oneshot::Sender<()>,
+    finished: oneshot::Receiver<()>,
+}
+
 struct TaskRun {
     run_id: u64,
+    /// report がプロセス終了より先に届いた。実行枠を解放してから図に流す。
+    settlement: Option<crate::models::TaskStatus>,
+    reply: Option<PendingReply>,
     control: Arc<RunControl>,
 }
 
 #[derive(Default)]
 struct Inner {
     tasks: HashMap<i64, TaskRun>,
+    /// 報告は段階の照合・監視の更新も伴う。停止と同じチケットの報告だけを直列化する。
+    reports: HashMap<i64, std::sync::Weak<Mutex<()>>>,
     /// 動いている AI エージェント（ノードの id）
     agents: std::collections::HashSet<String>,
 }
@@ -501,6 +614,90 @@ impl RunRegistry {
 
     pub fn is_task_running(&self, task_id: i64) -> bool {
         self.inner.lock().unwrap().tasks.contains_key(&task_id)
+    }
+
+    pub(crate) fn run_id(&self, task_id: i64) -> Option<u64> {
+        self.inner.lock().unwrap().tasks.get(&task_id).map(|run| run.run_id)
+    }
+
+    pub(crate) fn is_current_run(&self, task_id: i64, run_id: u64) -> bool {
+        self.run_id(task_id) == Some(run_id)
+    }
+
+    /// 実行枠の解放後や別の実行への切り替え後に、前のプロセスの要求を通さない。
+    pub(crate) fn accepts_worker(&self, task_id: i64, generation: uuid::Uuid) -> bool {
+        self.inner.lock().unwrap().tasks.get(&task_id).is_some_and(|run| {
+            let ctl = &run.control;
+            !ctl.is_killed() && !ctl.has_exited() && ctl.generation() == generation
+        })
+    }
+
+    /// 受け付けてから保存までに停止・再開した場合も、古い要求を新しい実行に混ぜない。
+    /// 承認は保存までをこの区間で行い、ユーザーの決定を待つ前に必ず解放する。
+    pub(crate) fn with_worker_request<T>(
+        &self, task_id: i64, generation: Option<uuid::Uuid>, f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let lock = self.report_lock(task_id);
+        let _guard = lock.lock().unwrap();
+        if let Some(generation) = generation && !self.accepts_worker(task_id, generation) {
+            anyhow::bail!("#{task_id} の実行は終了しています。前の実行からの要求を破棄しました");
+        }
+        f()
+    }
+
+    pub(crate) fn report_lock(&self, task_id: i64) -> Arc<Mutex<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(lock) = inner.reports.get(&task_id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        inner.reports.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        inner.reports.insert(task_id, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn current_reads(&self, task_id: i64) -> Option<Arc<ReadGrants>> {
+        let control = self.inner.lock().unwrap().tasks.get(&task_id)?.control.clone();
+        if control.is_killed() || control.has_exited() { return None; }
+        control.reads.lock().unwrap().upgrade()
+    }
+
+    pub(crate) fn read_grants(&self, task_id: i64) -> Vec<crate::models::ReadGrant> {
+        let Some(reads) = self.current_reads(task_id) else { return vec![] };
+        let mut result: Vec<_> = reads.0.lock().unwrap().values().map(|(_, g)| g.clone()).collect();
+        result.sort_by(|a, b| a.path.cmp(&b.path));
+        result
+    }
+
+    pub(crate) fn revoke_read(&self, task_id: i64, id: &str) -> Option<String> {
+        self.current_reads(task_id)?.revoke(id)
+    }
+
+    pub(crate) fn active_operations(&self, task: &crate::models::Task) -> Vec<crate::models::ActiveOperation> {
+        if task.status != crate::models::TaskStatus::Running || task.executor != crate::models::Executor::Background {
+            return vec![];
+        }
+        let inner = self.inner.lock().unwrap();
+        let Some(run) = inner.tasks.get(&task.id) else { return vec![] };
+        if run.control.is_killed() || run.control.has_exited() { return vec![]; }
+        run.control.operations.lock().unwrap().clone()
+    }
+
+    pub(crate) fn quiet_since(&self, task: &crate::models::Task) -> Option<String> {
+        if task.status != crate::models::TaskStatus::Running || task.executor != crate::models::Executor::Background {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap();
+        let control = &inner.tasks.get(&task.id)?.control;
+        if control.is_killed() || control.has_exited() { return None; }
+        let since = (*control.quiet_since.lock().unwrap())?;
+        (chrono::DateTime::parse_from_rfc3339(&task.updated_at).ok()? <= since).then(|| since.to_rfc3339())
+    }
+
+    pub(crate) fn notify_instruction(&self, task_id: i64) {
+        if let Some(run) = self.inner.lock().unwrap().tasks.get(&task_id) {
+            run.control.instruction.notify_one();
+        }
     }
 
     pub fn running_task_ids(&self) -> Vec<i64> {
@@ -521,16 +718,44 @@ impl RunRegistry {
             return None;
         }
         let run_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        inner.tasks.insert(task_id, TaskRun { run_id, control });
+        inner.tasks.insert(task_id, TaskRun { run_id, control, settlement: None, reply: None });
         Some(run_id)
     }
 
-    /// 自分の実行（run_id が一致する時）だけ外す
-    pub(crate) fn unregister_task(&self, task_id: i64, run_id: u64) {
+    pub(crate) fn reply_when_released(&self, task_id: i64) -> Result<Option<(oneshot::Receiver<()>, oneshot::Sender<()>)>> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.tasks.get(&task_id).is_some_and(|r| r.run_id == run_id) {
-            inner.tasks.remove(&task_id);
+        let Some(run) = inner.tasks.get_mut(&task_id) else { return Ok(None) };
+        if run.reply.as_ref().is_some_and(|reply| !reply.released.is_closed()) {
+            anyhow::bail!("このチケットの回答はすでに送信待ちです");
         }
+        let (released, ready) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        run.reply = Some(PendingReply { released, finished });
+        Ok(Some((ready, done)))
+    }
+
+    pub(crate) fn defer_settlement(&self, task_id: i64, status: crate::models::TaskStatus) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(run) = inner.tasks.get_mut(&task_id) else { return false };
+        run.settlement = Some(status);
+        true
+    }
+
+    /// 自分の実行だけ外し、同じ実行から届いた最後の停止報告と回答の待ち手を返す。
+    pub(crate) fn release_task(&self, task_id: i64, run_id: u64) -> (Option<crate::models::TaskStatus>, Option<oneshot::Receiver<()>>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.tasks.get(&task_id).is_none_or(|run| run.run_id != run_id) {
+            return (None, None);
+        }
+        let run = inner.tasks.remove(&task_id).unwrap();
+        let finished = run.reply.and_then(|reply| {
+            (!run.control.is_killed() && reply.released.send(()).is_ok()).then_some(reply.finished)
+        });
+        (run.settlement, finished)
+    }
+
+    pub(crate) fn unregister_task(&self, task_id: i64, run_id: u64) {
+        self.release_task(task_id, run_id);
     }
 
     /// 止めて外す。止めた実行の RunControl を返す（終了待ちに使う）
@@ -555,6 +780,9 @@ impl Default for RunRegistry {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod claude_test;
 
 #[cfg(test)]
 mod tests {
@@ -692,9 +920,10 @@ mod tests {
         assert!(!reg.is_task_running(1));
 
         let second = reg.try_register_task(1, RunControl::new()).unwrap();
-        reg.unregister_task(1, first); // 古い実行の終了処理が新しい実行を外さない
+        assert!(reg.defer_settlement(1, crate::models::TaskStatus::NeedsYou));
+        assert_eq!(reg.release_task(1, first).0, None);
         assert!(reg.is_task_running(1));
-        reg.unregister_task(1, second);
+        assert_eq!(reg.release_task(1, second).0, Some(crate::models::TaskStatus::NeedsYou));
         assert!(reg.running_task_ids().is_empty());
     }
 
@@ -702,8 +931,9 @@ mod tests {
     fn mcp_config_file_is_private_to_the_owner() {
         let dir = tempfile::tempdir().unwrap();
         let mcp_dir = dir.path().join("mcp");
-        let p = write_mcp_config(&mcp_dir, &McpScope::Task(7), "{\"x\":1}").unwrap();
-        assert!(p.ends_with("task-7.json"));
+        let first = write_mcp_config(&mcp_dir, &McpScope::Task(7), "{\"x\":1}").unwrap();
+        let p = first.path.clone();
+        assert!(p.file_name().unwrap().to_string_lossy().starts_with("task-7-"));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"x\":1}");
         #[cfg(unix)]
         {
@@ -711,9 +941,15 @@ mod tests {
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(&mcp_dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
-        // 上書きしても権限は変わらない
-        write_mcp_config(&mcp_dir, &McpScope::Task(7), "{}").unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
+        let next = write_mcp_config(&mcp_dir, &McpScope::Task(7), "{}").unwrap();
+        assert_ne!(p, next.path);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"x\":1}");
+        drop(first);
+        assert!(!p.exists());
+        assert_eq!(std::fs::read_to_string(&next.path).unwrap(), "{}");
+        let last_path = next.path.clone();
+        drop(next);
+        assert!(!last_path.exists());
     }
 
     #[test]

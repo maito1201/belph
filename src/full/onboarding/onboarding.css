@@ -24,7 +24,7 @@
 .ob-scene {
   position: absolute;
   inset: 0;
-  overflow: hidden;
+  overflow: auto;
 }
 
 /* 最初の拍は、アイコンの後ろの光を帯の上まで続ける */
@@ -118,7 +118,7 @@
   position: relative;
   width: 72px;
   height: 72px;
-  margin-bottom: -44px;
+  margin-bottom: 8px;
 }
 
 .ob-hello img {
@@ -155,8 +155,10 @@
 .ob-scene > .board {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  overflow: hidden;
+  overflow: visible;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 100%;
 }
 
 .ob-scene .bcols {

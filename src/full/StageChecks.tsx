@@ -54,6 +54,7 @@ export function ItemMark({ status }: { status: ItemStatus }) {
 
 export interface StageChecksProps {
   row: DevRow;
+  selectedOnly?: boolean;
   /** 開いておく段階（表の印から選んだ段階） */
   focus?: string | null;
   onOpenTask?(id: number): void;
@@ -62,7 +63,7 @@ export interface StageChecksProps {
 
 /** 1つの仕事の受け入れ要件を、段階ごと・項目ごとに出す。PR のチェックと同じく、満たす・要修正・要確認・未確認が一目で分かり、
  * 項目を開くと「何をどう確かめたか」と根拠が読める */
-export default function StageChecks({ row, focus = null, onOpenTask, onOpenUrl }: StageChecksProps) {
+export default function StageChecks({ row, selectedOnly, focus = null, onOpenTask, onOpenUrl }: StageChecksProps) {
   const shown = row.cells.filter((c) => c.state !== "skipped");
   const ng = shown.reduce((n, c) => n + (c.state === "active" ? c.ng : 0), 0);
   const human = shown.reduce((n, c) => n + (c.state === "active" ? c.human : 0), 0);
@@ -82,14 +83,16 @@ export default function StageChecks({ row, focus = null, onOpenTask, onOpenUrl }
   const where = row.closed
     ? "この仕事は終わりました"
     : `${here ? `今の段階: ${here.label}` : "段階が設定にありません"}（${passed}/${shown.length} 段階が済み）`;
+  const active = row.cells.find(c => c.phase === focus) ?? shown.find(c => c.state === "active") ?? shown[shown.length - 1];
+  const other = selectedOnly && active && active !== here ? active : null;
   const bar = shown.flatMap((c) => (c.state === "upcoming" ? c.items.map((i) => ({ ...i, status: "pending" as ItemStatus })) : c.items));
 
   return (
     <section className="ckp" aria-label={`#${row.task.id} の受け入れ要件`}>
       <header className="ckp-head">
-        <CellMark tone={tone} live={row.task.status === "running"} />
+        <CellMark tone={other ? cellTone(other) : tone} live={!other && row.task.status === "running"} />
         <div className="ckp-headline">
-          <strong>{headline}</strong>
+          <strong>{other ? other.label + " · " + CELL_LABEL[cellTone(other)] : headline}</strong>
           <span>{where}</span>
         </div>
         <span className="ckp-links">
@@ -117,7 +120,7 @@ export default function StageChecks({ row, focus = null, onOpenTask, onOpenUrl }
           )}
         </span>
       </header>
-      {bar.length > 0 && (
+      {!selectedOnly && bar.length > 0 && (
         <div className="ckp-bar" role="img" aria-label={`受け入れ要件 ${row.total} 項目中 ${row.ok} 項目を満たす`}>
           {bar.map((i, n) => (
             <span key={n} className={`ckp-seg ckp-seg-${i.status}`} />
@@ -125,15 +128,15 @@ export default function StageChecks({ row, focus = null, onOpenTask, onOpenUrl }
         </div>
       )}
       <ol className="ckp-stages">
-        {row.cells.map((c, i) => (
-          <Stage key={c.phase} cell={c} index={i} row={row} open={focus ? focus === c.phase : c.state === "active"} />
+        {row.cells.map((c, i) => selectedOnly && active !== c ? null : (
+          <Stage key={c.phase} cell={c} index={i} row={row} selectedOnly={selectedOnly} open={selectedOnly || (focus ? focus === c.phase : c.state === "active")} />
         ))}
       </ol>
     </section>
   );
 }
 
-function Stage({ cell: c, index, row, open }: { cell: StageCell; index: number; row: DevRow; open: boolean }) {
+function Stage({ cell: c, index, row, open, selectedOnly }: { selectedOnly?: boolean; cell: StageCell; index: number; row: DevRow; open: boolean }) {
   const tone = cellTone(c);
   const isReview = c.verifier === "reviewer";
   const count = c.state === "skipped" ? "" : c.items.length === 0 ? "要件なし" : c.state === "upcoming" ? `${c.items.length} 項目` : `${c.ok}/${c.items.length}`;
@@ -162,6 +165,26 @@ function Stage({ cell: c, index, row, open }: { cell: StageCell; index: number; 
       </li>
     );
   }
+  const items = (
+    <>
+      {isReview && row.pr && (
+        <p className="ckp-pr">
+          <ScanSearch width={12} height={12} aria-hidden="true" />
+          {row.pr.head && <code>head {row.pr.head}</code>}
+          {row.pr.rounds > 0 && <span className="num">修正 {row.pr.rounds}回</span>}
+          {c.stale && <span className="ckp-stale">前の push の結果です。今の head は確かめ直しています</span>}
+          {row.pr.summary && <span className="ckp-pr-summary">{row.pr.summary}</span>}
+        </p>
+      )}
+      <ul className={`ck-items${c.stale ? " is-stale" : ""}`}>
+        {c.items.map((i, n) => (
+          <Item key={`${i.id}-${n}`} item={c.state === "upcoming" ? { ...i, status: "pending", check: null } : i} />
+        ))}
+      </ul>
+    </>
+  );
+  // 開発の段階ボタンと同じ操作を直下にもう一つ作らない。
+  if (selectedOnly) return <li className="ckp-stage" aria-label={c.label + ": " + CELL_LABEL[tone]}>{items}</li>;
   return (
     <li className={`ckp-stage is-${c.state}`} aria-label={`${c.label}: ${CELL_LABEL[tone]}`}>
       {/* 表の印から段階を選び直した時に開き直す */}
@@ -170,20 +193,7 @@ function Stage({ cell: c, index, row, open }: { cell: StageCell; index: number; 
           <ChevronRight className="ckp-chevron" width={12} height={12} aria-hidden="true" />
           {head}
         </summary>
-        {isReview && row.pr && (
-          <p className="ckp-pr">
-            <ScanSearch width={12} height={12} aria-hidden="true" />
-            {row.pr.head && <code>head {row.pr.head}</code>}
-            {row.pr.rounds > 0 && <span className="num">修正 {row.pr.rounds}回</span>}
-            {c.stale && <span className="ckp-stale">前の push の結果です。今の head は確かめ直しています</span>}
-            {row.pr.summary && <span className="ckp-pr-summary">{row.pr.summary}</span>}
-          </p>
-        )}
-        <ul className={`ck-items${c.stale ? " is-stale" : ""}`}>
-          {c.items.map((i, n) => (
-            <Item key={`${i.id}-${n}`} item={c.state === "upcoming" ? { ...i, status: "pending", check: null } : i} />
-          ))}
-        </ul>
+        {items}
       </details>
     </li>
   );

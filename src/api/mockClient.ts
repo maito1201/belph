@@ -19,6 +19,7 @@ import type {
   Snapshot,
   Catalog,
   Task,
+  TaskDiff,
   TaskEvent,
   Workflow,
   WorkflowNode, PersonalizeShow } from "./types";
@@ -54,6 +55,163 @@ function task(partial: Partial<Task> & Pick<Task, "id" | "title" | "status">): T
 
 /** 段階の型から、仕事が踏む並びを作る（架空のデータ用） */
 const planOf = (...ids: string[]): PhaseRule[] => ids.map((id) => demoPhaseRules().find((r) => r.phase === id)!);
+
+/** 実行中のチケットの差分のデモ（架空。題材はネット書店の注文 API） */
+function demoRunningDiff(taskId: number): TaskDiff {
+  return {
+    taskId,
+    state: "ready",
+    message: null,
+    repoRoot: "/Users/me/project/example-app",
+    live: true,
+    truncated: false,
+    files: [
+      {
+        path: "src/orders/refund.ts",
+        oldPath: null,
+        status: "modified",
+        binary: false,
+        additions: 3,
+        deletions: 1,
+        hunks: [
+          {
+            header: "@@ -17,4 +17,6 @@ export function canRefundOrder(order: Order): boolean {",
+            oldStart: 17,
+            oldLines: 4,
+            newStart: 17,
+            newLines: 6,
+            lines: [
+              { kind: "context", oldLine: 17, newLine: 17, text: '  const paid = order.status === "paid";' },
+              { kind: "context", oldLine: 18, newLine: 18, text: "  const withinWindow = elapsedDays(order) <= 30;" },
+              { kind: "del", oldLine: 19, newLine: null, text: "  return paid && withinWindow;" },
+              { kind: "add", oldLine: null, newLine: 19, text: "  // 発送前の注文は、支払い済みなら期間内でなくても返金できる" },
+              { kind: "add", oldLine: null, newLine: 20, text: "  const notShipped = !order.shippedAt;" },
+              { kind: "add", oldLine: null, newLine: 21, text: "  return paid && (withinWindow || notShipped);" },
+              { kind: "context", oldLine: 20, newLine: 22, text: "}" },
+            ],
+          },
+        ],
+      },
+      {
+        path: "tests/orders/refund.test.ts",
+        oldPath: null,
+        status: "added",
+        binary: false,
+        additions: 4,
+        deletions: 0,
+        hunks: [
+          {
+            header: "@@ -0,0 +1,4 @@",
+            oldStart: 0,
+            oldLines: 0,
+            newStart: 1,
+            newLines: 4,
+            lines: [
+              { kind: "add", oldLine: null, newLine: 1, text: 'import { canRefundOrder } from "../../src/orders/refund";' },
+              { kind: "add", oldLine: null, newLine: 2, text: 'test("発送前なら期間外でも返金できる", () => {' },
+              { kind: "add", oldLine: null, newLine: 3, text: '  expect(canRefundOrder({ status: "paid", shippedAt: null, createdAt: "2026-01-01" })).toBe(true);' },
+              { kind: "add", oldLine: null, newLine: 4, text: "});" },
+            ],
+          },
+        ],
+      },
+      {
+        path: "docs/orders/refund.md",
+        oldPath: "docs/orders/cancel.md",
+        status: "renamed",
+        binary: false,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+      {
+        path: "assets/refund-flow.png",
+        oldPath: null,
+        status: "modified",
+        binary: true,
+        additions: 0,
+        deletions: 0,
+        hunks: [],
+      },
+    ],
+    additions: 7,
+    deletions: 1,
+    capturedAt: iso(35),
+    updatedAt: iso(2),
+  };
+}
+
+/** 終了して保存した差分のデモ（架空） */
+function demoStoredDiff(taskId: number): TaskDiff {
+  return {
+    taskId,
+    state: "ready",
+    message: null,
+    repoRoot: "/Users/me/project/example-app",
+    live: false,
+    truncated: false,
+    files: [
+      {
+        path: "package.json",
+        oldPath: null,
+        status: "modified",
+        binary: false,
+        additions: 2,
+        deletions: 2,
+        hunks: [
+          {
+            header: "@@ -10,4 +10,4 @@",
+            oldStart: 10,
+            oldLines: 4,
+            newStart: 10,
+            newLines: 4,
+            lines: [
+              { kind: "context", oldLine: 10, newLine: 10, text: '  "dependencies": {' },
+              { kind: "del", oldLine: 11, newLine: null, text: '    "date-fns": "^3.6.0",' },
+              { kind: "add", oldLine: null, newLine: 11, text: '    "date-fns": "^4.1.0",' },
+              { kind: "del", oldLine: 12, newLine: null, text: '    "zod": "^3.23.8",' },
+              { kind: "add", oldLine: null, newLine: 12, text: '    "zod": "^3.24.0",' },
+              { kind: "context", oldLine: 13, newLine: 13, text: '    "react": "^19.1.0"' },
+            ],
+          },
+        ],
+      },
+    ],
+    additions: 2,
+    deletions: 2,
+    capturedAt: iso(40),
+    updatedAt: iso(20),
+  };
+}
+
+/** デモ用の、チケットごとの変更したコード */
+export function demoTaskDiffFor(task: Task): TaskDiff {
+  if (task.id === 12) return { ...demoRunningDiff(task.id), live: task.status === "running" };
+  if (task.id === 9) return demoStoredDiff(task.id);
+  const base: TaskDiff = {
+    taskId: task.id,
+    state: "empty",
+    message: null,
+    repoRoot: null,
+    live: task.status === "running",
+    truncated: false,
+    files: [],
+    additions: 0,
+    deletions: 0,
+    capturedAt: null,
+    updatedAt: null,
+  };
+  if (task.status === "todo") {
+    return { ...base, message: "まだ着手していません。着手すると、この仕事で変更したファイルを確認できます。" };
+  }
+  if (task.status === "running") return { ...base, message: "まだ変更はありません。" };
+  if (task.status === "needs_you" || task.status === "blocked") return { ...base, message: "変更されたファイルはありません。" };
+  return {
+    ...base,
+    state: "unavailable",
+    message: "この仕事の変更の記録がありません（変更の記録を始める前に実行された仕事です）。",
+  };
+}
 
 /** PR ビューの確認用: 工程ごとに PR が並ぶレビュー・修正タスク（架空） */
 export function demoFactoryTasks(): Task[] {
@@ -236,8 +394,9 @@ export function demoChecks(): ChecksView {
     ],
     links: [{ taskId: 12, gateTaskId: 37 }],
     gates: [
-      { taskId: 31, prUrl: "https://github.com/example/api/pull/120", head: "4f2a9c1", rounds: 0, fixTaskId: null, summary: "api と web・app の呼び出し元を確認した" },
-      { taskId: 32, prUrl: "https://github.com/example/api/pull/118", head: "77d0e2a", rounds: 2, fixTaskId: 41, summary: "api と web の呼び出し元を確認した" },
+      { taskId: 31, prUrl: "https://github.com/example/api/pull/120", head: "4f2a9c1", checkId: 1, rounds: 0, fixTaskId: null, summary: "api と web・app の呼び出し元を確認した" },
+      { taskId: 32, prUrl: "https://github.com/example/api/pull/118", head: "77d0e2a", checkId: 2, rounds: 2, fixTaskId: 41, summary: "api と web の呼び出し元を確認した" },
+      { taskId: 35, prUrl: "https://github.com/example/api/pull/110", head: "1b7e3f0", checkId: 3, rounds: 3, fixTaskId: null, summary: "3回目の確認。システム全体の指摘が直っていない" },
     ],
   };
 }
@@ -398,6 +557,15 @@ export function demoSnapshot(): Snapshot {
       status: "needs_you",
       statusLine: "更新案ができました",
       needs: "メジャー更新を含めるか決めてください",
+      brief: {
+        reportedAt: iso(5),
+        evidence: "小規模な更新では注文のテストが全件通過。メジャー更新では返品のテストが2件失敗しました。",
+        nextStep: "対象を確定し、更新後に注文と返品のテストを再実行します。",
+        choices: [
+          { label: "今回は小規模な更新のみ", consequence: "既存の挙動を保てます。メジャー更新は別途対応します。", recommended: true },
+          { label: "メジャー更新も含める", consequence: "返品処理の変更と追加テストが必要です。", recommended: false },
+        ],
+      },
       source: "github",
       phase: "spec",
       // 小さめの仕事: 画面は変えないので UI/UX は踏まず、QA も踏まない
@@ -417,7 +585,7 @@ export function demoSnapshot(): Snapshot {
       id: 16,
       title: "#dev-help の質問に回答",
       status: "todo",
-      statusLine: "次に着手予定",
+      detail: "入荷通知を受け取る方法を確認して、質問のスレッドに回答する。",
       source: "slack",
       sourceUrl: "https://example.slack.com/archives/C000/p000",
     }),
@@ -598,6 +766,7 @@ export interface MockClient extends BelphClient {
 
 export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode): MockClient {
   const state: Snapshot = structuredClone(initial);
+  const instructions: (TaskEvent & { deliverySeen?: boolean })[] = [];
   const handlers: Handlers = {};
   const calls: { method: string; args: unknown[] }[] = [];
   let nextChatId = 1000;
@@ -822,6 +991,16 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
     async getSnapshot() {
       return structuredClone(state);
     },
+    async checkPstack() {
+      return { version: "0.15.50", worker: true, playbooks: [
+        { name: "playbook-feature", when: "機能追加の設計・実装・動作確認" },
+        { name: "playbook-session-pickup", when: "中断した仕事の状況を復元して再開" },
+      ], guides: [
+        { name: "ketchup", when: "前回からの変更と判断事項を要約する" },
+        { name: "why", when: "判断の根拠を確認する" },
+        { name: "blast-radius", when: "変更の影響範囲を確認する" },
+      ] };
+    },
     async getAgentModels(provider) {
       record("getAgentModels", provider);
       return {
@@ -880,30 +1059,63 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       if (collects) say("activity", "タスクを収集");
       return { ...state.settings };
     },
-    async decideApproval(id, allow, message) {
-      record("decideApproval", id, allow, message);
+    async decideApproval(id, allow, message, repeatRead) {
+      if (repeatRead) record("decideApproval", id, allow, message, true);
+      else record("decideApproval", id, allow, message);
       state.approvals = state.approvals.filter((a) => a.id !== id);
       emit("approvals-changed", structuredClone(state.approvals));
     },
+    async revokeRead(taskId, grantId) {
+      record("revokeRead", taskId, grantId);
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (!task?.readGrants?.some((grant) => grant.id === grantId)) throw new Error("この許可はすでに解除されています");
+      task.readGrants = task.readGrants.filter((grant) => grant.id !== grantId);
+      emit("tasks-changed", structuredClone(state.tasks));
+    },
+    async getTaskEffort() {
+      record("getTaskEffort");
+      return state.tasks.filter((t) => t.executor !== "human").map((t) => {
+        const sent = instructions.filter((i) => i.taskId === t.id);
+        return {
+          taskId: t.id, replies: sent.filter(i => ["instruction", "steering_instruction", "uncertain_instruction"].includes(i.kind)
+            || (i.kind === "note" && i.text.startsWith("自分:"))).length,
+          answerContinuations: 0, checkRecoveries: 0, operationIncidents: 0, operationReconciliations: 0, assistedSinceIssue: false,
+          repeatedQuestions: sent.filter(i => i.answeredQuestion).length - new Set(sent.flatMap(i => i.answeredQuestion ? [i.answeredQuestion] : [])).size,
+          unsent: sent.filter((i) => ["pending_instruction", "missed_instruction", "retry_instruction"].includes(i.kind)).length,
+          manual: calls.filter((c) => ["stopTask", "completeTask"].includes(c.method) && c.args[0] === t.id).length,
+          decisions: 0, repeatedPaths: 0, repeatReads: 0, revokedReads: calls.filter((c) => c.method === "revokeRead" && c.args[0] === t.id).length, handoffs: 0, retries: 0, resumes: 0, resultAt: t.status === "done" && t.result ? t.updatedAt : null,
+        };
+      });
+    },
     async getTaskEvents(taskId): Promise<TaskEvent[]> {
       record("getTaskEvents", taskId);
+      const task = state.tasks.find(t => t.id === taskId);
       return [
         {
           id: 1,
           taskId,
           at: iso(60),
           kind: "created",
-          text: "GitHub から収集",
+          text: task?.source === "github" ? "GitHub から収集" : "チケットを作成",
         },
-        { id: 2, taskId, at: iso(50), kind: "status", text: "着手" },
-        {
-          id: 3,
-          taskId,
-          at: iso(10),
-          kind: "progress",
-          text: "指摘3件中2件を修正済み",
-        },
+        ...(task?.status === "todo" ? [] : [
+          { id: 2, taskId, at: iso(50), kind: "status", text: "着手" },
+          {
+            id: 3,
+            taskId,
+            at: iso(10),
+            kind: "progress",
+            text: taskId === 13 ? "注文データの取得が完了" : task?.statusLine || "作業に着手",
+          },
+        ]),
+        ...instructions.filter((e) => e.taskId === taskId),
       ];
+    },
+    async getTaskDiff(taskId): Promise<TaskDiff> {
+      record("getTaskDiff", taskId);
+      const t = state.tasks.find((x) => x.id === taskId);
+      if (!t) throw new Error(`タスク #${taskId} が見つかりません`);
+      return structuredClone(demoTaskDiffFor(t));
     },
     async getChecks() {
       record("getChecks");
@@ -917,6 +1129,10 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       record("setTaskPlan", taskId, plan);
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`タスク #${taskId} が見つかりません`);
+      if (t.status === "needs_you" && t.needs?.startsWith("踏む段階が決まっていません: ")) {
+        t.status = "todo";
+        t.needs = null;
+      }
       t.plan = structuredClone(plan);
       if (!plan.some((s) => s.phase === t.phase)) t.phase = plan[0]?.phase ?? null;
       emit("tasks-changed", structuredClone(state.tasks));
@@ -937,12 +1153,89 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       emit("tasks-changed", structuredClone(state.tasks));
       return structuredClone(t);
     },
+    async acknowledgeDeliveryIssue(taskId, eventId) {
+      record("acknowledgeDeliveryIssue", taskId, eventId);
+      const task = state.tasks.find(t => t.id === taskId);
+      if (!task) return;
+      const event = instructions.find(e => e.taskId === taskId && e.id === eventId);
+      if (event) event.deliverySeen = true;
+      task.missedInstructions = task.missedInstructions?.filter(id => id !== eventId);
+      task.uncertainInstructions = task.uncertainInstructions?.filter(id => id !== eventId);
+      emit("tasks-changed", structuredClone(state.tasks));
+    },
+    async acknowledgeChanges(changeIds, checkIds = []) {
+      if (checkIds.length) record("acknowledgeChanges", changeIds, checkIds);
+      else record("acknowledgeChanges", changeIds);
+      for (const task of state.tasks) {
+        if (task.checkDigest && checkIds.includes(task.checkDigest.through)) delete task.checkDigest;
+        if (task.statusDigest && changeIds.includes(task.statusDigest.through)) delete task.statusDigest;
+      }
+      emit("tasks-changed", structuredClone(state.tasks));
+    },
+    async readReplies(taskId, through) {
+      record("readReplies", taskId, through);
+      const task = state.tasks.find((item) => item.id === taskId);
+      if (task?.unreadReplies?.lastId === through) {
+        delete task.unreadReplies;
+        emit("tasks-changed", structuredClone(state.tasks));
+      }
+    },
+    async editInstruction(taskId, eventId, revision, kind, text) {
+      record("editInstruction", taskId, eventId, revision, kind, text);
+      const event = instructions.find(e => e.id === eventId && e.taskId === taskId);
+      const task = state.tasks.find(t => t.id === taskId);
+      const entry = task?.instructionQueue?.find(i => i.id === eventId);
+      if (!task || !entry || !event || event.revision !== revision || event.kind !== kind ||
+          !["pending_instruction","retry_instruction"].includes(kind)) throw new Error("送信状況が変わりました");
+      event.text = text.trim();
+      if (event.requestedGuide && !text.includes(`pstack の ${event.requestedGuide} を参照して、`)) delete event.requestedGuide;
+      entry.revision = event.revision = revision + 1;
+      task.updatedAt = new Date().toISOString();
+      emit("tasks-changed", structuredClone(state.tasks));
+    },
+    async withdrawInstruction(taskId, eventId, revision = 0) {
+      record("withdrawInstruction", taskId, eventId, ...(revision ? [revision] : []));
+      const event = instructions.find((e) => e.id === eventId && e.taskId === taskId);
+      if ((event?.revision ?? 0) !== revision || (event?.kind !== "pending_instruction" && event?.kind !== "retry_instruction")) throw new Error("送信済みの指示は取り消せません");
+      event.kind = "withdrawn_instruction";
+      const task = state.tasks.find(t => t.id === taskId);
+      if (task) {
+        task.instructionQueue = task.instructionQueue?.filter(item => item.id !== eventId);
+        task.updatedAt = new Date().toISOString();
+        emit("tasks-changed", structuredClone(state.tasks));
+      }
+    },
+    async messageTask(taskId, message, target, decision, guide) {
+      record("messageTask", taskId, message, target.status, ...(guide ? [guide] : []));
+      const t = state.tasks.find((x) => x.id === taskId);
+      if (!t || t.status !== target.status || t.executor !== target.executor || t.sessionId !== target.sessionId ||
+        (t.status === "running" && t.activeRun !== target.activeRun) ||
+        (t.status === "blocked" && t.blocker !== target.blocker)) throw new Error("指示先または状態が変わりました");
+      if (t.status === "needs_you" && decision !== (t.brief?.reportedAt ?? t.needs)) throw new Error("質問が変わりました");
+      const pending = t.status === "running" && t.executor === "background";
+      const at = new Date().toISOString();
+      const question = t.status === "needs_you" && t.executor === "background" && t.needs?.trim();
+      instructions.push(question
+        ? { id: instructions.length + 4, taskId, at, text: "自分: " + message, kind: "note", answeredQuestion: question }
+        : { id: instructions.length + 4, taskId, at, text: message, requestedGuide: guide, revision: pending ? 0 : undefined, kind: pending ? "pending_instruction" : "instruction" });
+      if (pending) (t.instructionQueue ??= []).push({ id: instructions[instructions.length - 1].id, kind: "pending_instruction" });
+      if (!pending) Object.assign(t, { brief: null, statusLine: "指示を受けて再開", needs: null, blocker: null, queued: false, watch: null, retryAt: null });
+      Object.assign(t, { updatedAt: at, status: "running" });
+      emit("tasks-changed", structuredClone(state.tasks));
+    },
     async stopTask(taskId) {
       record("stopTask", taskId);
+      for (const event of instructions) {
+        if (event.taskId === taskId && event.kind === "pending_instruction") event.kind = "missed_instruction";
+      }
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`#${taskId} が見つかりません`);
       Object.assign(t, {
-        status: "blocked",
+        status: "blocked", instructionQueue: [],
+        missedInstructions: [...new Set([...(t.missedInstructions ?? []), ...instructions
+          .filter(e => e.taskId === taskId && e.kind === "missed_instruction" && !e.deliverySeen).map(e => e.id)])],
+        updatedAt: new Date().toISOString(), queued: false, watch: null, retryAt: null,
+        brief: null,
         statusLine: "手動で停止しました",
         blocker: "手動で停止しました。再開するときはアシスタントに伝えてください",
         activity: "",
@@ -950,14 +1243,27 @@ export function createMockClient(initial: Snapshot = demoSnapshot(), mode?: Mode
       emit("tasks-changed", structuredClone(state.tasks));
       return structuredClone(t);
     },
-    async completeTask(taskId) {
-      record("completeTask", taskId);
+    async completeTask(taskId, expectedReview) {
+      record("completeTask", taskId, ...(expectedReview ? [expectedReview] : []));
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) throw new Error(`#${taskId} が見つかりません`);
+      if (t.source === "pr_gate" || expectedReview) {
+        const gate = checks.gates.find((g) => g.taskId === taskId);
+        const canDecide = t.status === "needs_you" ||
+          (t.status === "blocked" && t.blocker?.startsWith("修正待ち: ") && gate?.fixTaskId != null);
+        if (t.source !== "pr_gate" || !canDecide || t.activeRun || !expectedReview || t.status !== expectedReview.status ||
+            !gate?.head || gate.prUrl !== t.sourceUrl || gate.head !== expectedReview.head ||
+            gate.checkId == null || gate.checkId !== expectedReview.checkId ||
+            t.updatedAt !== expectedReview.updatedAt || state.approvals.some((a) => a.taskId === taskId && a.status === "pending")) {
+          throw new Error("PR または検品の状態が変わりました。最新の状況を確認してください");
+        }
+      }
       Object.assign(t, {
         status: "done",
+        queued: false, watch: null, retryAt: null,
+        brief: null,
         statusLine: "手動で完了",
-        result: t.result || "手動で完了にしました",
+        result: expectedReview ? "マージ可（人が判断）。手動で完了にしました" : t.result || "手動で完了にしました",
         activity: "",
         needs: null,
         blocker: null,

@@ -15,6 +15,18 @@ const approval = (toolName: string, input: unknown): Approval => ({
 });
 
 describe("approvalDetail", () => {
+  it("起動時の作業フォルダーと依頼の全文を併記する", () => {
+    const input = {
+      toolCallId: "lookup",
+      belphWorkspace: { cwd: "/books", relation: "outside" },
+      rawInput: { directories: ["/orders"], patterns: ["/orders/**"], command: "ls /orders" },
+    };
+    const detail = approvalDetail(approval("OpenCode", input));
+    expect(detail).toContain("作業フォルダー  /books");
+    expect(detail).toContain("影響範囲は未確認");
+    expect(detail).toContain(JSON.stringify(input, null, 2));
+  });
+
   it("Bash は複数行のコマンドを省略せずに返す", () => {
     expect(approvalDetail(approval("Bash", { command: "cd repo\nrm -rf build", description: "x" }))).toBe(
       "cd repo\nrm -rf build",

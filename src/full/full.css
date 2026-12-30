@@ -98,6 +98,11 @@
     color 0.12s var(--ease);
 }
 
+@media (max-width: 920px) {
+  .view-switch .view-btn { padding-inline: 6px; }
+  .view-btn svg { display: none; }
+}
+
 .view-btn:hover {
   color: var(--fg);
 }
@@ -181,11 +186,20 @@
 /* ---------- 本体 ---------- */
 
 .full-main {
+  --app-surface: none;
+  --plate-face: none;
   flex: 1;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
   min-height: 0;
 }
+
+.full-main.full-width {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.topbar-right .view-btn { border-radius: var(--radius-s); }
+.topbar-right .view-btn[aria-expanded="true"] { color: var(--fg); }
 
 .board-wrap {
   position: relative;
@@ -241,7 +255,7 @@
   border-top: 1px solid var(--line);
   box-shadow: var(--rim);
   color: var(--fg-faint);
-  font-size: 11px;
+  font-size: 12px;
   min-width: 0;
 }
 
@@ -292,13 +306,13 @@
 
 .statusbar .switch {
   height: 22px;
-  font-size: 11px;
+  font-size: 12px;
   gap: 6px;
 }
 
 .statusbar .inline-error {
   margin: 0 8px 0 0;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .statusbar .statusbar-settings {
@@ -390,6 +404,10 @@
   font: inherit;
   color: var(--fg-strong);
   padding: 4px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  min-height: 32px;
 }
 
 .settings-model {
@@ -408,6 +426,10 @@
   font: inherit;
   color: var(--fg-strong);
   padding: 4px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  min-height: 32px;
 }
 
 .settings-model button {

@@ -22,7 +22,7 @@ fn to_msg(e: anyhow::Error) -> String {
 pub fn build_snapshot(core: &Core) -> anyhow::Result<Snapshot> {
     let settings = core.store.get_settings()?;
     Ok(Snapshot {
-        tasks: core.store.list_board_tasks()?,
+        tasks: core.board_cards()?,
         approvals: core.store.pending_approvals()?,
         chat: core.store.list_chat(CHAT_LIMIT)?,
         sessions: core.sessions.lock().unwrap().clone(),
@@ -46,6 +46,9 @@ pub fn apply_settings_patch(core: &Core, mut patch: SettingsPatch) -> anyhow::Re
         let old_error = core.env.agent_command(previous.agent_provider).err().map(|e| format!("{e:#}"));
         core.update_engine(|engine| {
             engine.rate_limit_utilization = None;
+            engine.rate_limit_expires_at = None;
+            engine.worker_waits.clear();
+            engine.startup_waits.clear();
             if error.is_some() || engine.last_error == old_error || engine.last_error.as_deref().is_some_and(|e| e.starts_with("アシスタント") || e.starts_with(startup_agent::ERROR_PREFIX)) {
                 engine.last_error = error;
             }
@@ -100,6 +103,12 @@ pub async fn check_agent_model(core: State<'_, SharedCore>, provider: AgentProvi
     startup_agent::check_model(core.inner(), provider).await.map_err(to_msg)
 }
 
+#[tauri::command]
+pub async fn check_pstack(core: State<'_, SharedCore>) -> CmdResult<crate::prompts::PstackCatalog> {
+    let path = crate::prompts::checked_poteto_mode(&core.env.home).map_err(to_msg)?;
+    Ok(crate::prompts::pstack_catalog(&path))
+}
+
 /// 秘書に話しかける
 #[tauri::command]
 pub async fn send_chat(core: State<'_, SharedCore>, text: String) -> CmdResult<()> {
@@ -129,14 +138,40 @@ pub async fn decide_approval(
     id: String,
     allow: bool,
     message: Option<String>,
+    repeat_read: Option<bool>,
 ) -> CmdResult<()> {
     let core = core.inner();
-    core.approvals.decide(core, &id, allow, message).map_err(to_msg)
+    if repeat_read == Some(true) {
+        core.approvals.decide_scoped(core, &id, allow, message, true)
+    } else {
+        core.approvals.decide(core, &id, allow, message)
+    }.map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn revoke_read(core: State<'_, SharedCore>, task_id: i64, grant_id: String) -> CmdResult<()> {
+    core.revoke_read(task_id, &grant_id).map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn get_task_effort(core: State<'_, SharedCore>) -> CmdResult<Vec<TaskEffort>> {
+    let core = core.inner().clone();
+    tokio::task::spawn_blocking(move || core.store.task_effort()).await.map_err(|e| e.to_string())?.map_err(to_msg)
 }
 
 #[tauri::command]
 pub async fn get_task_events(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<Vec<TaskEvent>> {
-    core.store.list_events(task_id, TASK_EVENTS_LIMIT).map_err(to_msg)
+    core.store.events_with_replies(task_id, TASK_EVENTS_LIMIT, true).map_err(to_msg)
+}
+
+/// チケットの仕事で加わったコード差分。git を動かすので別スレッドで計算する
+#[tauri::command]
+pub async fn get_task_diff(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<TaskDiff> {
+    let core = core.inner().clone();
+    tokio::task::spawn_blocking(move || crate::taskdiff::get_task_diff(&core.store, task_id))
+        .await
+        .map_err(|e| format!("差分を取得できませんでした: {e}"))?
+        .map_err(to_msg)
 }
 
 /// 検品のチケットの最新のチェックリストの結果（工場の行を開いた時に見せる）
@@ -178,6 +213,46 @@ pub async fn move_task(core: State<'_, SharedCore>, task_id: i64, before_id: Opt
     Ok(task)
 }
 
+#[tauri::command]
+pub async fn message_task(core: State<'_, SharedCore>, task_id: i64, message: String, target: orchestrator::MessageTarget, decision: Option<String>, guide: Option<String>) -> CmdResult<()> {
+    orchestrator::message_to_target(core.inner(), task_id, message, target, decision.as_deref(), guide.as_deref()).await.map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn acknowledge_delivery_issue(core: State<'_, SharedCore>, task_id: i64, event_id: i64) -> CmdResult<()> {
+    core.store.acknowledge_delivery_issue(task_id, event_id).map_err(to_msg)?;
+    core.emit_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn acknowledge_changes(core: State<'_, SharedCore>, change_ids: Vec<i64>, check_ids: Option<Vec<i64>>) -> CmdResult<()> {
+    core.store.acknowledge_changes(&change_ids, check_ids.as_deref().unwrap_or_default()).map_err(to_msg)?;
+    core.emit_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn read_replies(core: State<'_, SharedCore>, task_id: i64, through: i64) -> CmdResult<()> {
+    core.store.read_replies(task_id, through).map_err(to_msg)?;
+    core.emit_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn edit_instruction(core: State<'_, SharedCore>, task_id: i64, event_id: i64, revision: i64, kind: String, text: String) -> CmdResult<()> {
+    core.store.edit_instruction(task_id,event_id,revision,&kind,&text).map_err(to_msg)?;
+    core.emit_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn withdraw_instruction(core: State<'_, SharedCore>, task_id: i64, event_id: i64, revision: Option<i64>) -> CmdResult<()> {
+    core.store.withdraw_instruction_version(task_id,event_id,revision.unwrap_or_default()).map_err(to_msg)?;
+    core.emit_tasks();
+    Ok(())
+}
+
 /// 緊急停止（秘書を介さない直接操作）
 #[tauri::command]
 pub async fn stop_task(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<Task> {
@@ -188,8 +263,8 @@ pub async fn stop_task(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<T
 
 /// 手で完了にする（秘書を介さない直接操作）
 #[tauri::command]
-pub async fn complete_task(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<Task> {
-    orchestrator::complete_task(core.inner(), task_id).await.map_err(to_msg)
+pub async fn complete_task(core: State<'_, SharedCore>, task_id: i64, expected_review: Option<ExpectedReview>) -> CmdResult<Task> {
+    orchestrator::complete_task(core.inner(), task_id, expected_review).await.map_err(to_msg)
 }
 
 #[tauri::command]
@@ -276,7 +351,7 @@ mod tests {
 
         let snap = build_snapshot(&core).unwrap();
 
-        let ids: Vec<i64> = snap.tasks.iter().map(|t| t.id).collect();
+        let ids: Vec<i64> = snap.tasks.iter().map(|t| t.task.id).collect();
         assert!(ids.contains(&open.id) && ids.contains(&done.id), "直近の完了もボードに載る: {ids:?}");
         assert_eq!(snap.approvals, vec![approval]);
         let chat: Vec<&str> = snap.chat.iter().map(|m| m.text.as_str()).collect();

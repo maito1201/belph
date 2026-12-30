@@ -15,6 +15,62 @@ export interface Port {
 export const CATEGORIES: NodeCategory[] = ["trigger", "data", "condition", "ai", "action", "structure"];
 export const CATEGORY_LABEL: Record<NodeCategory, string> = { trigger: "きっかけ", data: "データ", condition: "条件", ai: "AI エージェント", action: "チケットの操作", structure: "階層" };
 
+/** 有効な定期実行から GitHub の監視処理まで線がつながっているか。 */
+export function watchSchedule(wf: Workflow): string | undefined {
+  const flat = flatten(wf);
+  const active = new Map(flat.nodes.filter((n) => n.enabled).map((n) => [n.id, n]));
+  const reached = new Set(flat.nodes.filter((n) => n.enabled && n.kind === "schedule").map((n) => n.id));
+  for (const id of reached) {
+    const n = active.get(id)!;
+    if (n.kind === "github_changes" || (n.kind === "find_tasks" && n.config.refresh_watches &&
+        (!Array.isArray(n.config.statuses) || (n.config.statuses as string[]).includes("blocked")))) return;
+    for (const edge of flat.edges) {
+      if (edge.from === id && active.has(edge.to)) reached.add(edge.to);
+    }
+  }
+  return "定期監視なし · オートメーションで設定";
+}
+
+/** 定期収集を独自に組んだ図に、監視先だけを読む経路を足す。既存の収集・実行役には触れない。 */
+export function withWatchBranch(wf: Workflow, defaults: Workflow): Workflow | null {
+  const existing = new Map(wf.nodes.map((n) => [n.id, n]));
+  if (wf.nodes.some((n) => n.kind === "github_changes" || (n.kind === "find_tasks" && n.config.refresh_watches))) return null;
+  const required = ["organize", "execute", "stopped", "pushable", "push_cap", "st_push", "hand_off", "pushing", "o_run"];
+  for (const id of required) {
+    const n = existing.get(id);
+    const d = defaults.nodes.find((m) => m.id === id);
+    if (!n?.enabled || n.kind !== d?.kind || n.parent !== d.parent) return null;
+  }
+  const ids = new Set(defaults.nodes.filter((n) => n.parent === "waiting" || ["waiting", "st_in"].includes(n.id)).map((n) => n.id));
+  if ([...ids].some((id) => existing.has(id))) return null;
+  const cap = existing.get("push_cap")!;
+  const rules = cap.config.rules as Rule[] | undefined;
+  if (!rules?.some((r) => r.field === "pushes" && r.op === "lt") || cap.config.match === "any") return null;
+  const limited = rules.some((r) => r.field === "watch_reviews");
+  const nodes = wf.nodes.map((n) => n !== cap || limited ? n : {
+    ...cap, title: cap.title === "AI が再開させたのが2回未満？" ? "再開・監視結果の再判断がそれぞれ2回未満？" : cap.title,
+    config: { ...cap.config, rules: [...rules, { field: "watch_reviews", op: "lt", value: 2 }] },
+  });
+  for (const original of defaults.nodes.filter((n) => ids.has(n.id))) {
+    const n = structuredClone(original);
+    if (n.id === "waiting") {
+      n.title = "監視中の PR・Issue を確認して再開する";
+      n.y = Math.max(...wf.nodes.filter((m) => m.parent === "organize").map((m) => m.y)) + 180;
+    }
+    if (n.id === "w_tick") {
+      n.kind = "schedule";
+      n.config = { every: 5, unit: "min" };
+    }
+    if (n.id === "blocked") {
+      n.title = "監視中の PR・Issue を確認";
+      n.config = { ...n.config, refresh_watches: true };
+    }
+    nodes.push(n);
+  }
+  const edges = [...wf.edges, ...defaults.edges.filter((e) => ids.has(e.from))];
+  return { nodes, edges };
+}
+
 /** 階層を作るだけで、自分では働かない部品 */
 export const isStructure = (kind: NodeKind) => kind === "function" || kind === "fn_input" || kind === "fn_output";
 export const parentOf = (n: WorkflowNode) => n.parent ?? "";
@@ -62,6 +118,29 @@ function optionLabel(spec: KindSpec, key: string, v: string): string {
 }
 
 /** 画面に出す名前。付けていなければ、出来事は選んだ出来事、それ以外は部品の名前 */
+// 既定の工程の縮小表示。名前を変更した場合は既定の意味を流用せず、種類を示す。
+const compactTitles = new Map([
+  ["5分ごとの合図", "定期"], ["チャットで収集を頼まれた", "依頼"],
+  ["GitHub で前回から変わったこと", "差分"], ["チケットの無い PR・Issue の変化？", "未登録"],
+  ["GitHub の変化", "変更"], ["変化が無かった", "変化なし"],
+  ["収集役: 新しい仕事を拾ってチケットにする", "起票"], ["5分ごとの見回り", "巡回"],
+  ["GitHub の変化に応じる", "更新"], ["待っていたことが起きた仕事を再開させる", "再開"],
+  ["新しい仕事を始める（踏む段階を決めてから）", "着手"], ["PR レビューを回す", "PR確認"],
+  ["止まった仕事の次の一手を決める", "判断"], ["エラーで止まった仕事をやり直す", "再試行"],
+  ["推進役に判断させる", "推進役"], ["静かな時に、進められることを探す", "探索"],
+  ["実行役に作業させるチケット", "実行へ"], ["PR の修正が終わったらすぐ見る", "修正後"],
+  ["遂行の条件を満たすまで待つ", "待機"], ["再開の指示に、今の段階と残りの受け入れ要件を添える", "段階"],
+  ["実行役: チケットの会話で作業する", "実行役"],
+]);
+const compactKinds: Record<NodeCategory, string> = {
+  trigger: "起点", data: "データ", condition: "条件", ai: "AI", action: "操作", structure: "工程",
+};
+
+export function compactName(name: string, spec: KindSpec): string {
+  return compactTitles.get(name) ?? (name.length <= 3 && !/^\d+$/.test(name) ? name :
+    spec.label.length <= 3 ? spec.label : compactKinds[spec.category]);
+}
+
 export const nameOf = (n: WorkflowNode, spec: KindSpec) =>
   n.title.trim() || (n.kind === "event" ? optionLabel(spec, "event", str(n, spec, "event")) : spec.label);
 
@@ -376,6 +455,7 @@ export function summarize(wf: Workflow, node: WorkflowNode, spec: KindSpec, cata
       if (str(node, spec, "event") === "settled") return list(node, spec, "statuses").map((s) => optionLabel(spec, "statuses", s)).join("・");
       return node.title.trim() ? optionLabel(spec, "event", str(node, spec, "event")) : noteLine(node);
     case "find_tasks":
+      if (node.config.refresh_watches) return "チケットの監視先だけを確認";
       return list(node, spec, "statuses").map((s) => optionLabel(spec, "statuses", s)).join("・") || "状態を選んでいません";
     case "github_changes": {
       const flags = spec.fields.filter((f) => f.kind.type === "bool");

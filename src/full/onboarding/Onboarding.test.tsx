@@ -353,7 +353,7 @@ describe("パーソナライズ設定の変更", () => {
   it("決める4つに今の内容を出し、変えた所の場面を見せてから、変えた項目に印を付ける", async () => {
     const { client, onFinish } = await open({ mode: "edit" });
     expect(cell("段階と受け入れ要件")).toHaveTextContent(/つの段階 · 受け入れ要件 \d+項目/);
-    for (const name of ["業務の説明", "自走方針", "オートメーション", "段階と受け入れ要件"]) expect(cell(name)).toHaveTextContent("保存済み");
+    for (const name of ["業務の説明", "自走方針", "オートメーション", "段階と受け入れ要件"]) expect(cell(name)).not.toHaveTextContent(/保存済み|変更あり/);
 
     const input = screen.getByRole("textbox", { name: "アシスタントへのメッセージ" });
     fireEvent.change(input, { target: { value: "テストを足さずに実装を終えてしまう" } });
@@ -369,7 +369,7 @@ describe("パーソナライズ設定の変更", () => {
 
     await next();
     expect(cell("段階と受け入れ要件")).toHaveTextContent("変更あり");
-    expect(cell("オートメーション")).toHaveTextContent("保存済み");
+    expect(cell("オートメーション")).not.toHaveTextContent(/保存済み|変更あり/);
 
     press("もう無い");
     await settle();
