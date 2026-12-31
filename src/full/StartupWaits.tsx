@@ -21,8 +21,8 @@ export default function StartupWaits({ snapshot, onOpenTask, onSettings }: {
       <div>
         {groups.map(({ cause, reason, tasks }) => (
           <section key={cause + reason} aria-label={`${labels[cause]}で起動待ち ${tasks.length}件`}>
-            <strong>{labels[cause]} · {tasks.length}件</strong>
-            <p>{reason}</p>
+            {groups.length > 1 && <strong>{labels[cause]} · {tasks.length}件</strong>}
+            <p className="startup-reason">{reason}</p>
             {tasks.sort(compareOpen).map(t => (
               <button key={t.id} type="button" className="link-btn" onClick={() => onOpenTask(t.id)}>
                 #{t.id} {t.title} の詳細
@@ -30,7 +30,6 @@ export default function StartupWaits({ snapshot, onOpenTask, onSettings }: {
             ))}
           </section>
         ))}
-        <p>予約は残っています。再開を止めるにはチケットの詳細を開いてください。</p>
         {groups.some(g => g.cause !== "workspace") && (
           <button type="button" className="btn btn-s" aria-haspopup="dialog" onClick={onSettings}>実行役と pstack の設定を開く</button>
         )}

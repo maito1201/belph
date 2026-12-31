@@ -216,6 +216,28 @@
   text-overflow: ellipsis;
 }
 
+.chat-consult {
+  overflow-y: auto;
+  padding: clamp(14px, 2vw, 26px);
+  gap: 16px;
+}
+.consult-head h2 {
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+  margin: 0 0 8px;
+}
+.chat-consult .composer-target {
+  justify-content: space-between;
+  align-items: start;
+  font-size: 16px;
+  font-weight: 600;
+}
+.chat-consult .composer-target .num { font-size: 13px; }
+.chat-consult .chat-compose { padding: 0; }
+.chat-consult .composer textarea { min-height: 88px; }
+.chat-consult .composer-hint { white-space: normal; overflow: visible; }
+
 .composer-target {
   display: flex;
   align-items: center;
@@ -225,9 +247,10 @@
   color: var(--fg);
 }
 .composer-target > span {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  text-wrap: pretty;
 }
 .composer-target .num { color: var(--fg-muted); }
 .composer-target .icon-btn { width: 24px; height: 24px; flex: none; }

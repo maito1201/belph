@@ -10,7 +10,7 @@ import ObChat from "./ObChat";
 import ObDoc from "./ObDoc";
 import ObFlow from "./ObFlow";
 import ObFour from "./ObFour";
-import ObHand from "./ObHand";
+import ObHand, { HandNavigation } from "./ObHand";
 import ObStages from "./ObStages";
 import type { ObFlowProps, ObScene, ObStagesProps, OnboardingProps, Personalization } from "./types";
 import { useOnboarding } from "./useOnboarding";
@@ -159,7 +159,7 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
   const [still] = useState(reducedMotion);
   const defaults = snapshot.defaultAutoPrompts;
 
-  /** 自走方針は、空なら既定の文で数え、比べる */
+  /** 自走方針は、空なら既定の文を表示して比べる */
   const filled = (p: Personalization): Personalization => ({
     ...p,
     settings: { ...p.settings, autoPrompts: { autonomy: p.settings.autoPrompts.autonomy || defaults.autonomy } },
@@ -252,19 +252,24 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
     if (sceneNow.current === "wf") rest();
   }, [rest]);
 
-  const stage = (): { free?: boolean; body: ReactNode } => {
-    // 手で直せる設定の画面。帯の対話は続いている
-    if (ob.hand)
-      return {
-        body: (
+  // 対話の履歴や書きかけは useOnboarding に残す。編集時は対話の入力欄もキー操作も外す。
+  if (ob.hand) {
+    return (
+      <main className="ob-main">
+        <HandNavigation ob={ob} />
+        <div className="ob-stage">
           <ObHand
             show={ob.hand}
             snapshot={snapshot}
             client={client}
             onOpen={(show) => (mode === "edit" ? ob.jump(show ? HAND_CHAPTER[show.part] : 0) : show ? ob.edit(show) : ob.closeHand())}
           />
-        ),
-      };
+        </div>
+      </main>
+    );
+  }
+
+  const stage = (): { free?: boolean; body: ReactNode } => {
     switch (scene) {
       case "hello":
         return {
@@ -389,7 +394,7 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
           body: (
             <div className="board" inert>
               <ReplyDrafts tasks={snapshot.tasks} approvals={snapshot.approvals}>
-                <BoardView snapshot={snapshot} client={client} onOpenTask={() => {}} />
+                <BoardView snapshot={snapshot} checks={null} client={client} onOpenTask={() => {}} />
               </ReplyDrafts>
             </div>
           ),
@@ -405,7 +410,7 @@ export default function Onboarding({ snapshot, client, mode, streaming, onPrevie
     if (!part || !ob.canEdit) return;
     const at = e.target as HTMLElement;
     // 場面が自分で受ける操作（タブ、聞いている場所への記入、聞いているノードのスイッチ）は、そのまま通す
-    if (at.closest('[role="tab"], [contenteditable="plaintext-only"], button:not(:disabled), .ob-hand')) return;
+    if (at.closest('[role="tab"], [contenteditable="plaintext-only"], button:not(:disabled)')) return;
     const hit = at.closest<HTMLElement>(".prc-input, .settings-prompt, .ob-doc, .wf-node, .prc-row, .phr-field, input, select, li");
     if (!hit) return;
     const phase = e.currentTarget.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.id.replace("ob-stg-tab-", "");

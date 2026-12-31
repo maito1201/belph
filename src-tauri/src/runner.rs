@@ -206,20 +206,48 @@ pub enum RunMsg {
     Exited { code: Option<i32>, stderr_tail: String, killed: bool },
 }
 
+mod evidence;
+pub(crate) use evidence::{EvidenceRead, FeedbackOutcome, SourceRead};
+use evidence::TrackedSample;
+
 /// 実行ターンが所有し、画面からは許可ごとの番号で解除する。
 #[derive(Debug, Default)]
-pub(crate) struct ReadGrants(Mutex<HashMap<String, (PathBuf, crate::models::ReadGrant)>>);
+pub(crate) struct ReadGrants(Mutex<HashMap<String, GrantedRead>>);
+
+#[derive(Debug)]
+struct GrantedRead {
+    resolved: PathBuf,
+    session: String,
+    grant: crate::models::ReadGrant,
+    // 最新の試料だけを許可が所有する。取消・入れ替え時にファイルの保持も解く。
+    sample: Option<Arc<TrackedSample>>,
+}
 
 impl ReadGrants {
-    pub fn set(&self, file: String, resolved: PathBuf) {
-        let entry = crate::models::ReadGrant {
+    pub fn set_for_session(&self, file: String, resolved: PathBuf, session: String) {
+        let grant = crate::models::ReadGrant {
             id: uuid::Uuid::new_v4().to_string(), path: file.clone(), uses: 0,
         };
-        self.0.lock().unwrap().insert(file, (resolved, entry));
+        self.0.lock().unwrap().insert(file, GrantedRead { resolved, session, grant, sample: None });
     }
 
-    pub fn contains(&self, file: &str) -> bool {
-        self.0.lock().unwrap().contains_key(file)
+    #[cfg(test)]
+    pub fn set(&self, file: String, resolved: PathBuf) {
+        self.set_for_session(file, resolved, String::new());
+    }
+
+    pub fn target(&self, file: &str) -> Option<(String, PathBuf)> {
+        self.0.lock().unwrap().get(file).map(|r| (r.grant.id.clone(), r.resolved.clone()))
+    }
+
+    fn hold_sample(&self, file: &str, id: &str, sample: crate::file_comparison::Sample)
+        -> Option<std::sync::Weak<TrackedSample>> {
+        let mut entries = self.0.lock().unwrap();
+        let current = entries.get_mut(file).filter(|r| r.grant.id == id)?;
+        let sample = Arc::new(TrackedSample::new(sample));
+        let reference = Arc::downgrade(&sample);
+        current.sample = Some(sample);
+        Some(reference)
     }
 
     pub fn forget(&self, file: &str) {
@@ -227,11 +255,12 @@ impl ReadGrants {
     }
 
     // 解決先の確認中に利用者が取り消した場合は受理しない。
-    pub fn authorize(&self, file: &str, resolved: Option<PathBuf>) -> bool {
+    pub fn authorize(&self, file: &str, id: &str, resolved: Option<PathBuf>) -> bool {
         let mut entries = self.0.lock().unwrap();
-        if let Some((original, grant)) = entries.get_mut(file)
-            && resolved.as_ref() == Some(original) {
-            grant.uses += 1;
+        let Some(current) = entries.get_mut(file) else { return false };
+        if current.grant.id != id { return false; }
+        if resolved.as_ref() == Some(&current.resolved) {
+            current.grant.uses += 1;
             return true;
         }
         entries.remove(file);
@@ -240,15 +269,32 @@ impl ReadGrants {
 
     fn revoke(&self, id: &str) -> Option<String> {
         let mut entries = self.0.lock().unwrap();
-        let path = entries.values().find(|(_, g)| g.id == id)?.1.path.clone();
+        let path = entries.values().find(|r| r.grant.id == id)?.grant.path.clone();
         entries.remove(&path);
         Some(path)
+    }
+}
+
+/// チケットの更新日時には、本人の問い合わせや指示の配達確認も含まれる。
+/// 実行役が最後に動いた時刻は、会話を再開するたびに起動単位で持つ。
+#[derive(Debug)]
+struct WorkerClock {
+    last: chrono::DateTime<chrono::FixedOffset>,
+    quiet: bool,
+}
+
+impl Default for WorkerClock {
+    fn default() -> Self {
+        Self { last: chrono::Local::now().fixed_offset(), quiet: false }
     }
 }
 
 /// 実行の停止スイッチと終了の知らせ
 #[derive(Debug, Default)]
 pub struct RunControl {
+    pub(crate) resume_once: bool,
+    /// 差し戻された報告を同じ会話で一度だけ照合する。別の会話でやり直さない。
+    pub(crate) review: Option<ReviewKind>,
     /// 会話の再開でもプロセスごとに変わる。アプリを再起動しても番号を再利用しない。
     generation: std::sync::OnceLock<uuid::Uuid>,
     killed: AtomicBool,
@@ -256,11 +302,19 @@ pub struct RunControl {
     kill: Notify,
     pub(crate) instruction: Notify,
     operations: Mutex<Vec<crate::models::ActiveOperation>>,
-    quiet_since: Mutex<Option<chrono::DateTime<chrono::FixedOffset>>>,
+    worker_clock: Mutex<WorkerClock>,
     pub(crate) reads: Mutex<std::sync::Weak<ReadGrants>>,
 }
 
 impl RunControl {
+    pub(crate) fn for_review(kind: ReviewKind) -> Arc<RunControl> {
+        Arc::new(Self { review: Some(kind), ..Default::default() })
+    }
+
+    pub(crate) fn once() -> Arc<RunControl> {
+        Arc::new(Self { resume_once: true, ..Default::default() })
+    }
+
     pub fn new() -> Arc<RunControl> {
         Arc::new(RunControl::default())
     }
@@ -276,10 +330,17 @@ impl RunControl {
         true
     }
 
-    pub(crate) fn set_quiet(&self, since: Option<chrono::DateTime<chrono::FixedOffset>>) -> bool {
-        let mut current = self.quiet_since.lock().unwrap();
-        if *current == since { return false; }
-        *current = since;
+    pub(crate) fn worker_activity(&self, at: chrono::DateTime<chrono::FixedOffset>) -> bool {
+        let mut clock = self.worker_clock.lock().unwrap();
+        clock.last = at;
+        std::mem::take(&mut clock.quiet)
+    }
+
+    /// 表示の切替だけに使い、停止や再実行はしない。長い操作は正常でも無出力になり得る。
+    pub(crate) fn mark_quiet_if_due(&self, now: chrono::DateTime<chrono::FixedOffset>) -> bool {
+        let mut clock = self.worker_clock.lock().unwrap();
+        if clock.quiet || now - clock.last < chrono::Duration::minutes(10) { return false; }
+        clock.quiet = true;
         true
     }
 
@@ -485,15 +546,50 @@ pub fn ensure_ready(core: &Core) -> Result<AgentProvider> {
     Ok(provider)
 }
 
+/// 秒とミリ秒のどちらの通知も、解除前に再開しないよう秒単位に切り上げる。
+pub(crate) fn reset_seconds(t: i64) -> i64 {
+    if t >= 1_000_000_000_000 { t.saturating_add(999) / 1000 } else { t }
+}
+
 pub fn update_rate_limit(core: &Core, provider: AgentProvider, utilization: f64, resets_at: Option<i64>) {
+    observe_rate_limit(core, provider, utilization, resets_at);
+}
+
+/// 予約の判断に使える実測だけを返す。エンジンの一時的な有効期限は渡さない。
+pub(crate) fn observe_rate_limit(
+    core: &Core, provider: AgentProvider, utilization: f64, resets_at: Option<i64>,
+) -> Option<crate::models::ProviderLimit> {
     let now = chrono::Utc::now().timestamp();
-    let expiry = resets_at.map(|t| if t >= 1_000_000_000_000 { t / 1000 } else { t }).unwrap_or(now + 5 * 3600);
-    if expiry > now && core.store.get_settings().is_ok_and(|s| s.agent_provider == provider) {
-        core.update_engine(|s| {
-            s.rate_limit_utilization = Some(utilization);
-            s.rate_limit_expires_at = Some(expiry);
-        });
-    }
+    // 0 や表現できない時刻は不明。すでに終了した枠の遅延通知は現行の観測を上書きしない。
+    let reset = resets_at.map(reset_seconds).filter(|t| (1..=253_402_300_799).contains(t));
+    if reset.is_some_and(|t| t <= now) || !utilization.is_finite() || utilization < 0.0 { return None; }
+    let mut observed = None;
+    let mut cleared = false;
+    core.update_engine(|s| {
+        if !core.store.get_settings().is_ok_and(|v| v.agent_provider == provider) { return; }
+        observed = Some(crate::models::ProviderLimit { provider, usage: utilization, reset_at: reset });
+        s.rate_limit_utilization = Some(utilization);
+        s.rate_limit_expires_at = Some(reset.unwrap_or(now + 5 * 3600));
+        s.rate_limit_reset_known = reset.is_some();
+        s.rate_limit_provider = Some(provider);
+        match crate::automaton::engine_workflow(core) {
+            Ok(wf) => {
+                s.refresh_resume_limit(&wf);
+                let ceiling = crate::automaton::resume_usage_ceiling(&wf);
+                match core.store.observe_resume_limit(provider, utilization, ceiling, reset, chrono::Utc::now()) {
+                    Ok(changed) => cleared = changed,
+                    Err(e) => log::error!("再開予約の利用率を保存できません: {e:#}"),
+                }
+            }
+            Err(e) => {
+                log::error!("再開の使用率上限を確認できません: {e:#}");
+                s.resume_at_limit = None;
+                s.resume_at_limit_unknown = true;
+            }
+        }
+    });
+    if cleared { core.emit_tasks(); }
+    observed
 }
 
 /// 使用率の上限で全員が待っていると、新しい使用率イベントは来ない。時計で古い観測値を外す。
@@ -502,8 +598,7 @@ pub fn expire_rate_limit(core: &Core, now: i64) {
     if expired(core.engine.lock().unwrap().rate_limit_expires_at) {
         core.update_engine(|s| {
             if expired(s.rate_limit_expires_at) {
-                s.rate_limit_expires_at = None;
-                s.rate_limit_utilization = None;
+                s.clear_rate_limit();
             }
         });
     }
@@ -585,8 +680,60 @@ struct PendingReply {
     finished: oneshot::Receiver<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewKind {
+    Operations,
+    Checks,
+    Plan,
+    Pstack,
+}
+
+pub(crate) enum CompletionReview {
+    Checks(Vec<String>),
+    /// 失敗が後から確定すると結果の番号が変わる。照合対象は不変の開始番号で特定する。
+    Operations(Vec<i64>),
+    Plan(Vec<crate::models::WorkerStep>),
+    Pstack,
+}
+
+#[derive(PartialEq)]
+enum FeedbackState {
+    Sending,
+    Sent,
+    Reported,
+}
+
+struct FeedbackDelivery {
+    reread_requested: bool,
+    session: String,
+    state: FeedbackState,
+    edit: Option<Arc<DeniedEdit>>,
+}
+
+/// 却下した申請別に保持し、実行終了とともに破棄する。履歴に試料や許可番号を渡さない。
+struct DeniedEdit {
+    session: String,
+    name: String,
+    baseline: Option<EditBaseline>,
+}
+
+struct EditBaseline {
+    path: String,
+    grant_id: String,
+    sample: std::sync::Weak<TrackedSample>,
+}
+
 struct TaskRun {
     run_id: u64,
+    /// この実行自身が送信を開始した却下時の伝言。会話を再開しても引き継がない。
+    feedback: HashMap<i64, FeedbackDelivery>,
+    denied_edits: HashMap<String, DeniedEdit>,
+    /// 承認画面で比較する本人判断。会話を再利用しても実行枠を越えて引き継がない。
+    file_decisions: Arc<Mutex<crate::approvals::FileDecisions>>,
+    // 未使用の予定はこの実行枠の中だけ。再開時にセッションを再利用しても引き継がない。
+    planned_access: Option<(std::time::Instant, crate::approvals::PlannedAccess)>,
+    /// 完了を差し戻した会話と照合対象。この実行枠の解放・交代・アプリ終了で失効する。
+    completion_review: Option<(String, CompletionReview)>,
     /// report がプロセス終了より先に届いた。実行枠を解放してから図に流す。
     settlement: Option<crate::models::TaskStatus>,
     reply: Option<PendingReply>,
@@ -598,6 +745,8 @@ struct Inner {
     tasks: HashMap<i64, TaskRun>,
     /// 報告は段階の照合・監視の更新も伴う。停止と同じチケットの報告だけを直列化する。
     reports: HashMap<i64, std::sync::Weak<Mutex<()>>>,
+    // 初回の作成・手動開始と自動運転の順番待ち取得を同じチケット内で直列化する。
+    starts: HashMap<i64, std::sync::Weak<Mutex<()>>>,
     /// 動いている AI エージェント（ノードの id）
     agents: std::collections::HashSet<String>,
 }
@@ -612,6 +761,17 @@ impl RunRegistry {
         RunRegistry { inner: Mutex::new(Inner::default()), next_id: AtomicU64::new(1) }
     }
 
+    pub(crate) fn start_lock(&self, id: i64) -> Arc<Mutex<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(existing) = inner.starts.get(&id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        inner.starts.retain(|_, l| l.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        inner.starts.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn is_task_running(&self, task_id: i64) -> bool {
         self.inner.lock().unwrap().tasks.contains_key(&task_id)
     }
@@ -620,8 +780,114 @@ impl RunRegistry {
         self.inner.lock().unwrap().tasks.get(&task_id).map(|run| run.run_id)
     }
 
+    /// 許可を新設・消費せず、本人が指定した一つの許可が継続中か読み込みの前後で確認。
+    /// レジストリ・許可一覧のロックをディスクの読み込み中には保持しない。
+    fn with_comparison_grant<T>(
+        &self, task: i64, generation: uuid::Uuid, session: &str, path: &str, grant_id: &str,
+        read: impl FnOnce(&std::path::Path) -> Option<T>,
+    ) -> Option<T> {
+        let target = || {
+            let control = self.inner.lock().unwrap().tasks.get(&task)?.control.clone();
+            if control.generation() != generation || control.is_killed() || control.has_exited() {
+                return None;
+            }
+            let grants = control.reads.lock().unwrap().upgrade()?;
+            let entries = grants.0.lock().unwrap();
+            let entry = entries.get(path)?;
+            (entry.grant.id == grant_id && entry.session == session).then(|| entry.resolved.clone())
+        };
+        let resolved = target()?;
+        let value = read(&resolved)?;
+        (target().as_ref() == Some(&resolved)).then_some(value)
+    }
+
+    pub(crate) fn remember_denied_edit(
+        &self, task: i64, generation: uuid::Uuid, approval: &str, session: String,
+        path: &str, compare_read_id: Option<&str>,
+    ) {
+        let Some(name) = std::path::Path::new(path).file_name().and_then(|s| s.to_str())
+            .filter(|s| !s.contains([':', '\\'])) else { return };
+        let baseline = compare_read_id.and_then(|grant_id| {
+            let sample = self.with_comparison_grant(task, generation, &session, path, grant_id, |resolved| {
+                crate::file_comparison::sample(path, resolved)
+            })?;
+            let sample = self.current_reads(task)?.hold_sample(path, grant_id, sample)?;
+            Some(EditBaseline { path: path.into(), grant_id: grant_id.into(), sample })
+        });
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(run) = inner.tasks.get_mut(&task) && run.control.generation() == generation {
+            run.denied_edits.insert(approval.into(), DeniedEdit { session, name: name.into(), baseline });
+        }
+    }
+
+    pub(crate) fn track_feedback(&self, task: i64, generation: uuid::Uuid, event: i64, session: &str, approval: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(run) = inner.tasks.get_mut(&task) && run.control.generation() == generation {
+            let edit = run.denied_edits.remove(approval).filter(|e| e.session == session).map(Arc::new);
+            if let Some(sample) = edit.as_ref().and_then(|e| e.baseline.as_ref()).and_then(|b| b.sample.upgrade()) {
+                sample.start();
+            }
+            run.feedback.insert(event, FeedbackDelivery { reread_requested: false, session: session.into(), state: FeedbackState::Sending, edit });
+        }
+    }
+
+    pub(crate) fn expects_feedback(&self, task: i64, generation: uuid::Uuid, event: i64, session: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.tasks.get(&task).is_some_and(|run| {
+            run.control.generation() == generation && !run.control.is_killed() && !run.control.has_exited()
+                && run.feedback.get(&event).is_some_and(|f| f.state == FeedbackState::Sending && f.session == session)
+        })
+    }
+
+    pub(crate) fn mark_feedback_sent(&self, task: i64, generation: uuid::Uuid, event: i64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(run) = inner.tasks.get_mut(&task) && run.control.generation() == generation
+            && let Some(item) = run.feedback.get_mut(&event) {
+            item.state = FeedbackState::Sent;
+        }
+    }
+
+    pub(crate) fn attach_board_run(&self, card: &mut crate::models::BoardTask) {
+        let inner = self.inner.lock().unwrap();
+        let Some(run) = inner.tasks.get(&card.task.id) else { return };
+        card.active_run = Some(run.run_id);
+        if let Some(id) = card.latest_feedback
+            && card.task.executor == crate::models::Executor::Background
+            && !run.control.is_killed() && !run.control.has_exited()
+            && let Some(item) = run.feedback.get(&id)
+            && Some(&item.session) == card.task.session_id.as_ref() {
+            match item.state {
+                FeedbackState::Sending => {}
+                FeedbackState::Sent => card.sent_feedback_id = Some(id),
+                FeedbackState::Reported => card.previous_feedback_id = Some(id),
+            }
+        }
+    }
+
+    /// 送信と報告の受理は別。受領番号と進捗が同じ report に入る場合もある。
+    pub(crate) fn record_progress_after_feedback(&self, task: &crate::models::Task) {
+        if let Some(run) = self.inner.lock().unwrap().tasks.get_mut(&task.id) {
+            run.feedback.retain(|_, item| {
+                if task.status != crate::models::TaskStatus::Running || Some(&item.session) != task.session_id.as_ref() {
+                    return false;
+                }
+                if item.state == FeedbackState::Sent {
+                    item.state = FeedbackState::Reported;
+                }
+                true
+            });
+        }
+    }
+
     pub(crate) fn is_current_run(&self, task_id: i64, run_id: u64) -> bool {
         self.run_id(task_id) == Some(run_id)
+    }
+
+    /// プロセス終了から実行枠を外すまでの間は、新しいレビューを受け取れない。
+    pub(crate) fn accepts_review(&self, task_id: i64, run_id: u64) -> bool {
+        self.inner.lock().unwrap().tasks.get(&task_id).is_some_and(|run| {
+            run.run_id == run_id && !run.control.is_killed() && !run.control.has_exited()
+        })
     }
 
     /// 実行枠の解放後や別の実行への切り替え後に、前のプロセスの要求を通さない。
@@ -630,6 +896,46 @@ impl RunRegistry {
             let ctl = &run.control;
             !ctl.is_killed() && !ctl.has_exited() && ctl.generation() == generation
         })
+    }
+
+    pub(crate) fn file_decisions(&self, task: i64, generation: uuid::Uuid) -> Option<Arc<Mutex<crate::approvals::FileDecisions>>> {
+        let inner = self.inner.lock().unwrap();
+        let run = inner.tasks.get(&task)?;
+        let ctl = &run.control;
+        (!ctl.is_killed() && !ctl.has_exited() && ctl.generation() == generation).then(|| run.file_decisions.clone())
+    }
+
+    pub(crate) fn set_completion_review(&self, task: i64, generation: uuid::Uuid, review: Option<(String, CompletionReview)>) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(run) = inner.tasks.get_mut(&task) else { return };
+        // 終了通知が先に来ても、受信済みの後続操作で古い差し戻しを消す。
+        if run.control.generation() == generation && !run.control.resume_once && run.control.review.is_none()
+            && !run.control.is_killed() && (review.is_none() || !run.control.has_exited()) {
+            run.completion_review = review;
+        }
+    }
+
+    /// 終了処理のロック中に現在の実行枠だけから取り出す。本人の回答や停止処理を優先する。
+    pub(crate) fn take_completion_review(&self, task: i64, session: &str) -> Option<CompletionReview> {
+        let mut inner = self.inner.lock().unwrap();
+        let run = inner.tasks.get_mut(&task)?;
+        let (source, review) = run.completion_review.take()?;
+        (source == session && !run.control.is_killed() && !run.control.resume_once
+            && run.reply.is_none() && run.settlement.is_none()).then_some(review)
+    }
+
+    /// 報告・承認と同じロックの中で、直前の予定を一度だけ取り出して置き換える。
+    pub(crate) fn replace_planned_access(
+        &self, task_id: i64, generation: uuid::Uuid, next: Option<crate::approvals::PlannedAccess>,
+    ) -> Option<crate::approvals::PlannedAccess> {
+        let mut inner = self.inner.lock().unwrap();
+        let run = inner.tasks.get_mut(&task_id)?;
+        if run.control.generation() != generation || run.control.is_killed() || run.control.has_exited() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let (created, plan) = std::mem::replace(&mut run.planned_access, next.map(|p| (now, p)))?;
+        (now.duration_since(created) < Duration::from_secs(60)).then_some(plan)
     }
 
     /// 受け付けてから保存までに停止・再開した場合も、古い要求を新しい実行に混ぜない。
@@ -664,7 +970,7 @@ impl RunRegistry {
 
     pub(crate) fn read_grants(&self, task_id: i64) -> Vec<crate::models::ReadGrant> {
         let Some(reads) = self.current_reads(task_id) else { return vec![] };
-        let mut result: Vec<_> = reads.0.lock().unwrap().values().map(|(_, g)| g.clone()).collect();
+        let mut result: Vec<_> = reads.0.lock().unwrap().values().map(|r| r.grant.clone()).collect();
         result.sort_by(|a, b| a.path.cmp(&b.path));
         result
     }
@@ -683,6 +989,13 @@ impl RunRegistry {
         run.control.operations.lock().unwrap().clone()
     }
 
+    /// MCP の進捗報告と、最後の承認待ちが解けた直後の計測をここから始める。
+    pub(crate) fn worker_activity(&self, id: i64) {
+        if let Some(run) = self.inner.lock().unwrap().tasks.get(&id) {
+            run.control.worker_activity(chrono::Local::now().fixed_offset());
+        }
+    }
+
     pub(crate) fn quiet_since(&self, task: &crate::models::Task) -> Option<String> {
         if task.status != crate::models::TaskStatus::Running || task.executor != crate::models::Executor::Background {
             return None;
@@ -690,8 +1003,8 @@ impl RunRegistry {
         let inner = self.inner.lock().unwrap();
         let control = &inner.tasks.get(&task.id)?.control;
         if control.is_killed() || control.has_exited() { return None; }
-        let since = (*control.quiet_since.lock().unwrap())?;
-        (chrono::DateTime::parse_from_rfc3339(&task.updated_at).ok()? <= since).then(|| since.to_rfc3339())
+        let clock = control.worker_clock.lock().unwrap();
+        clock.quiet.then(|| clock.last.to_rfc3339())
     }
 
     pub(crate) fn notify_instruction(&self, task_id: i64) {
@@ -718,7 +1031,10 @@ impl RunRegistry {
             return None;
         }
         let run_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        inner.tasks.insert(task_id, TaskRun { run_id, control, settlement: None, reply: None });
+        inner.tasks.insert(task_id, TaskRun {
+            run_id, control, settlement: None, reply: None, planned_access: None, completion_review: None,
+            file_decisions: Default::default(), feedback: Default::default(), denied_edits: Default::default(),
+        });
         Some(run_id)
     }
 
@@ -787,6 +1103,35 @@ mod claude_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_access_expires_and_cannot_cross_worker_generations() {
+        let runs = RunRegistry::new();
+        let old = RunControl::new();
+        let next = RunControl::new();
+        let run = runs.try_register_task(3,old.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let plan = || crate::approvals::PlannedAccess::from_report(serde_json::json!({
+            "path":dir.path().join("books.txt"),"operation":"edit","reason":"誤字を訂正するため"
+        })).unwrap();
+        runs.replace_planned_access(3,old.generation(),Some(plan()));
+        {
+            let mut inner = runs.inner.lock().unwrap();
+            let (created, _) = inner.tasks.get_mut(&3).unwrap().planned_access.as_mut().unwrap();
+            *created -= Duration::from_secs(60);
+        }
+        assert!(runs.replace_planned_access(3,old.generation(),None).is_none());
+        runs.replace_planned_access(3,old.generation(),Some(plan()));
+        runs.unregister_task(3,run);
+        runs.try_register_task(3,next.clone()).unwrap();
+        assert!(runs.replace_planned_access(3,next.generation(),None).is_none());
+        runs.replace_planned_access(3,next.generation(),Some(plan()));
+        assert!(runs.replace_planned_access(3,old.generation(),None).is_none());
+        assert!(runs.replace_planned_access(3,next.generation(),None).is_some());
+        runs.replace_planned_access(3,next.generation(),Some(plan()));
+        next.kill();
+        assert!(runs.replace_planned_access(3,next.generation(),None).is_none());
+    }
 
     fn spec() -> RunSpec {
         RunSpec {

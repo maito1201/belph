@@ -1,3 +1,53 @@
+dialog.settings {
+  inset: 0;
+  margin: auto;
+  transform: none;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+dialog.settings:not([open]) { display: none; }
+dialog.settings::backdrop { background: rgb(0 0 0 / .5); }
+.settings .settings-head { padding-block: 8px; }
+.settings .settings-head h2 { font-size: 16px; outline: none; }
+.settings .settings-body { gap: 14px; }
+.settings .settings-section h3 { color: var(--fg-strong); font-size: 14px; }
+.settings .settings-provider,
+.settings .settings-model label {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.settings .settings-provider select { justify-self: start; }
+.settings .settings-provider + .settings-note { margin: -3px 0 4px 152px; }
+.settings .settings-model { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.settings .settings-model > :is(p, input) { grid-column: 1 / -1; }
+.settings #settings-model-name {
+  margin-left: 152px;
+  color: var(--fg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.settings .settings-work {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.settings-work .settings-note { margin-top: 4px; }
+.settings-work .btn, .settings-model .btn { flex: none; font-size: 13px; min-height: 32px; padding-inline: 14px; }
+@media (max-width: 680px) {
+  .settings .settings-provider, .settings .settings-model label, .settings .settings-model {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .settings .settings-provider + .settings-note, .settings #settings-model-name { margin-left: 0; }
+}
+
 .settings-pstack {
   border-top: 1px solid var(--line);
   padding-top: 12px;
@@ -6,22 +56,45 @@
   overflow-wrap: anywhere;
 }
 
-.settings-pstack > .switch {
+.settings .settings-pstack > .switch {
+  gap: 10px;
+  min-height: 26px;
   font-size: 13px;
   color: var(--fg-strong);
 }
 
-.settings-pstack > .settings-note { color: var(--fg-muted); }
+.settings .settings-pstack > .settings-note { color: var(--fg-muted); max-width: none; text-wrap: balance; }
 
 .pstack-details,
+.pstack-use,
 .pstack-problem {
   margin: 3px 0 0 40px;
   color: var(--fg-muted);
   font-size: 12px;
 }
 
-.settings-pstack summary { cursor: pointer; }
+.settings-pstack summary { cursor: pointer; padding-block: 2px; font-size: 13px; }
 .settings-pstack summary:hover { color: var(--fg-strong); }
+.pstack-use summary { color: var(--fg); }
+.pstack-task {
+  display: grid;
+  grid-template-columns: 4ch minmax(0,1fr) auto 14px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  text-align: left;
+  color: var(--fg-muted);
+  padding: 6px 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.pstack-task:hover { background: var(--bg-hover); }
+.pstack-task > span:nth-child(2) { color: var(--fg); }
+.pstack-task small { display: block; font-size: 12px; color: var(--fg-muted); }
+.pstack-details strong { color: var(--st-needs); }
 .settings-pstack :is(details, .pstack-problem) p { margin: 4px 0; }
 .pstack-details h4 { margin: 14px 0 4px; color: var(--fg); }
 .pstack-details dl { margin: 0; }
@@ -41,4 +114,11 @@
   gap: 0 12px;
 }
 .pstack-problem details { grid-column: 1 / -1; }
+.pstack-problem code {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--fg);
+  user-select: all;
+}
 .pstack-problem [role="alert"] { color: var(--st-blocked); }

@@ -50,6 +50,23 @@ export interface ObservedCheck {
 
 export type ResolutionKind = "matched" | "reported" | "explained";
 
+export interface MessageOrigin {
+  restoredFrom?: number;
+  quotedReplyId?: number;
+}
+
+/** 作成前の候補か、サーバー側でこのチケットと照合した作業場所。 */
+export interface TaskWorkspace {
+  state: "available" | "ready" | "detected" | "missing";
+  taskId: number;
+  updatedAt: string;
+  source: string;
+  root: string;
+  branch: string;
+  base: string;
+  commit: string;
+}
+
 export interface Task {
   resolutionSummary?: { matched: number; reported: number; explained: number; latest: string; kind: ResolutionKind };
   readGrants?: { id: string; path: string; uses: number }[];
@@ -62,7 +79,19 @@ export interface Task {
   operationIssues?: { id: number; label: string; at: string; outcome: "tool_failed" | "tool_cancelled" }[];
   quietSince?: string;
   activeOperations?: { label: string; startedAt: string; longRunning: boolean }[];
+  improvementFinding?: { id: number; selected: boolean; candidate: string; evidence: string };
+  latestDecision?: {
+    answerId: number;
+    at: string;
+    question: string;
+    answer: string;
+    previousReport?: Pick<ReportBrief, "evidence" | "nextStep" | "choices"> | null;
+    firstReportAt?: string;
+    receivedAt?: string;
+  };
   previousAnswer?: string;
+  /** 実行中の仕事について、回答より前の人待ちの判定を区別する。 */
+  lastAnsweredAt?: string;
   previousContext?: {
     at: string;
     report: Pick<ReportBrief, "evidence" | "nextStep" | "choices"> | null;
@@ -73,7 +102,21 @@ export interface Task {
   pendingProgress?: Record<number, number>;
   stepMessages?: { index: number; id: number; kind: string; replyEventId: number | null }[];
   instructionQueue?: { id: number; revision?: number; kind: "pending_instruction" | "steering_instruction" | "retry_instruction" | "launching_instruction" }[];
-  unreadReplies?: { firstId: number; lastId: number; count: number; preview: string };
+  /** 今回の実行中、直近の報告以降に送信を確認した却下時の指示。反映の証明には使わない。 */
+  sentFeedbackId?: number;
+  /** 報告後も同じ実行の最新指示に限り、送信の事実を参照できる。 */
+  previousFeedbackId?: number;
+  /** 本人の指示に対する二時点の比較と、実行役が明示的に挙げた読み取りの照合。 */
+  completedFeedback?: {
+    id: number;
+    comparison: "same" | "changed" | "unknown";
+    fileName?: string;
+    firstDifference?: number;
+    reviewed?: boolean;
+    basis?: { line: number; version: "denial" | "report" | "both" | "neither"; rechecked?: boolean };
+    unresolvedRead?: boolean;
+  };
+  unreadReplies?: { ids?: number[]; firstId: number; lastId: number; count: number; preview: string };
   observedChecks?: ObservedCheck[];
   pstackActive?: boolean;
   resumeReport?: {
@@ -91,6 +134,15 @@ export interface Task {
   activeRun?: number;
   queued?: boolean;
   retryAt?: string | null;
+  resumeOnceAt?: string | null;
+  /** 同じ会話・同じ停止に限り復元された提供元の更新予定（UNIX 秒）。予約そのものではない。 */
+  resumeLimitAt?: number | null;
+  /** 停止時に上限到達を確認済みだが、提供元が更新時刻を示していない。 */
+  resumeLimitAtUnknown?: true;
+  canScheduleResume?: boolean;
+  /** 提供元の明示時刻に一緒に予約できる。時刻と下書きは画面側でも照合する。 */
+  canScheduleResumesOnce?: boolean;
+  interruptedOnce?: boolean;
   watchSample?: { at: string; state: string; checks: string; unavailableCount?: number; needsReview?: boolean } | null;
   watch?: { url: string; until: "merged" | "closed" | "checks_passed" } | null;
   id: number;
@@ -131,6 +183,9 @@ export interface Task {
 }
 
 export interface TaskEvent {
+  /** 作業履歴で申請と判断を結ぶ。旧履歴や照合できない申請には付けない。 */
+  approval?: Approval;
+  approvalDecision?: boolean;
   resolutionKind?: ResolutionKind;
   verificationRecord?: {
     reportedAt: string;
@@ -159,6 +214,9 @@ export interface TaskEvent {
   guideAt?: string;
   toolStartId?: number;
   toolStartedAt?: string;
+  isApprovalFeedback?: boolean;
+  /** 通信先がこの指示の送信に成功を返した場合のみ。at は判断時刻のまま。 */
+  feedbackSent?: boolean;
   answeredQuestion?: string;
   laterAnswerId?: number;
   awaitingReply?: boolean;
@@ -211,8 +269,23 @@ export interface DiffFile {
   hunks: DiffHunk[];
 }
 
+/** レビューの対象位置。追加は変更後、削除は変更前の行番号。 */
+export interface DiffAnchor {
+  path: string;
+  oldPath: string | null;
+  kind: "add" | "del";
+  line: number;
+}
+
+/** 送信時に差分と照合する。指示の本文とコードの原文は含めない。 */
+export interface DiffSubmission {
+  version: string;
+  lines: DiffAnchor[];
+}
+
 /** チケットの仕事で加わったコード差分 */
 export interface TaskDiff {
+  reviewVersion?: string | null;
   /** 同じ作業ツリーで他のチケットと作業時間が重なった */
   sharedWorktree?: boolean;
   taskId: number;
@@ -463,6 +536,10 @@ export interface EngineState {
   /** Claude の5時間枠の使用率 0-1 */
   rateLimitUtilization: number | null;
   rateLimitExpiresAt?: number | null;
+  /** 実行上限以上で、提供元が更新時刻を明示した場合だけ使う UNIX 秒。 */
+  resumeAtLimit?: number | null;
+  resumeAtLimitUnknown?: boolean;
+  resumeWaits?: Record<number, { at: string; cause: "capacity" | "limit" | "setup" | "workspace"; resetAt?: number }>;
   workerWaits?: Record<number, string>;
   startupWaits?: Record<number, { cause: "agent" | "workspace" | "pstack"; updatedAt: string }>;
   lastError: string | null;
@@ -660,6 +737,9 @@ export interface TaskEffort {
   assistedSinceIssue: boolean;
   repeatReads: number;
   revokedReads: number;
+  manualResumes: number;
+  resumeSchedules: number;
+  resumeCancellations: number;
   manual: number;
   unsent: number;
   handoffs: number;

@@ -1,0 +1,261 @@
+.lane-empty { display: none; }
+
+/* 同じ列に戻れば同じ工程が見える。通知の絞り込みと詳細横の切替欄は別のレイアウト。 */
+.has-composer[data-view="board"] .board:has(.bcols) {
+  display: flex;
+  flex-direction: column;
+  padding: 0 clamp(12px,1.45vw,28px);
+  overflow-anchor: none;
+  scroll-padding: 0;
+}
+.has-composer .board:has(.bcols) > :not(.board-content) { flex: none; }
+.has-composer .board-content:has(.bcols)[data-work] {
+  --normal-track: minmax(0,1fr);
+  --gutter: clamp(9px,1.1vw,22px);
+  --card-pad: clamp(10px,1vw,16px);
+  --card-gap: clamp(7px,.75vw,12px);
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--needs-track,) var(--normal-track) var(--running-track,var(--normal-track)) var(--stop-track,) var(--done-track,var(--normal-track));
+  grid-template-rows: auto minmax(0,1fr);
+  column-gap: var(--gutter);
+  padding-block: clamp(8px,1.75vh,22px) 0;
+}
+.has-composer .board-content:has(> .attention-list) { --needs-track: minmax(0,1.4fr); }
+.has-composer .board-content:has(.bcols > .bcol-blocked) { --stop-track: minmax(0,1fr); }
+.has-composer .board-content:has(.bcols > .bcol-collapsed) { --done-track: max-content; }
+.has-composer .board-content > :is(.board-updates:not([open]),.attention-notices,.update-shortcut,.board-error) {
+  grid-area: 1 / 1 / 2 / -1;
+  justify-self: start;
+  margin: 0 0 4px;
+  align-self: start;
+}
+.has-composer .board-content > .board-updates:not([open]) > summary { padding: 2px 0 4px; }
+.has-composer .board-content > .board-updates:not([open]) > summary strong { margin: 0; }
+.has-composer .board-content > .attention-notices { min-height: 24px; }
+.has-composer .board-content .bcols { display: contents; }
+.has-composer .board-content :is(.bcols > *, .attention-list) {
+  grid-row: 2;
+  min-width: 0;
+  min-height: 0;
+  max-width: none;
+  margin: 0;
+  align-self: stretch;
+}
+.has-composer .board-content .attention-list { order: 1; display: flex; }
+.has-composer .board-content .attention-list:has(.tcard[data-file-result][data-arriving]) { z-index: 2; }
+.has-composer .attention-list .tcard[data-file-result][data-arriving] { position: relative; z-index: 1; }
+.has-composer .bcols > .bcol-todo { order: 2; }
+.has-composer .bcols > :is(.bcol-stack,.bcol-running) { order: 3; }
+.has-composer .bcols > .bcol-blocked { order: 4; }
+.has-composer .bcols > :is(.bcol-done,.bcol-collapsed) { order: 5; }
+.has-composer .board-content .lane-empty { display: block; }
+.has-composer .board-content .lane-empty .bcol-head { color: var(--fg-muted); }
+.has-composer .board-content .bcol { min-height: 0; max-width: none; }
+.has-composer .board-content .bcol-stack > .bcol { flex: 0 1 auto; min-height: 0; }
+.has-composer .board-content .bcol-stack > .bcol:only-child { flex: 1; }
+.has-composer .board-content .bcol-stack { gap: 8px; }
+.has-composer .board-content :is(.bcol-head,.bcol-expand) {
+  width: 100%;
+  height: 36px;
+  margin: 0 0 9px;
+  padding-inline: 3px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+  flex: none;
+}
+.has-composer .bcol-head .bcol-count { font-size: 13px; color: var(--fg-muted); }
+.has-composer .bcol-head svg { flex: none; }
+.has-composer .board-content .attention-list .bcol-head {
+  color: var(--fg-strong);
+  border-bottom-color: color-mix(in srgb,var(--st-needs) 58%,var(--line));
+}
+.has-composer .attention-list .bcol-head :is(.bcol-count,svg) { color: var(--st-needs); }
+.has-composer .board-content .bcol-expand {
+  width: auto;
+  padding-inline: 8px;
+  border: 0;
+  color: var(--fg-muted);
+}
+.has-composer .board-content .bcol-expand:hover { color: var(--fg-strong); background: var(--bg-hover); }
+.has-composer .board-content .bcol-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: var(--card-gap);
+  border: none;
+  border-radius: 0;
+  padding: 0 0 10px;
+  background: none;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scroll-padding: 3px 0;
+}
+.has-composer .board-content .bcol-body > * { flex: none; min-width: 0; }
+.has-composer .board-content .bcol-body:has(.tcard[data-arriving]) { overflow: visible; }
+/* 空の着地枠は、手前を通る別の行のクリックを遮らない。 */
+.has-composer .board-content .tslot:has(.tcard[data-arriving]) { z-index: 2; pointer-events: none; }
+.has-composer .board-content .tcard[data-arriving] { pointer-events: auto; }
+.has-composer .board-content .attention-list .bcol-body > * { border-top: none; }
+.has-composer .board-content .bcol-body :is(.tcard,.resume-together,.board-interruption) {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: var(--card-pad);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg-card);
+  box-shadow: none;
+  min-width: 0;
+  min-height: 0;
+}
+.has-composer .board-content .bcol-body .tcard:is(:hover,:focus-visible) {
+  background: var(--bg-raised);
+  border-color: var(--line-strong);
+}
+.has-composer .board-content .bcol-body .tslot.is-dragging .tcard {
+  background: var(--bg-raised);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-card-hover);
+}
+.has-composer .board-content .bcol-body .tcard-meta {
+  flex-flow: row wrap;
+  align-items: center;
+  height: auto;
+  min-height: 16px;
+  gap: 4px 7px;
+  line-height: 1.35;
+  color: var(--fg-muted);
+}
+.has-composer .board-content .tcard :is(.tcard-id,.tcard-ago) { color: var(--fg-muted); }
+.has-composer .board-content .tcard-ago { margin-left: auto; }
+.has-composer .board-content .tcard .tcard-title {
+  text-wrap: balance;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.has-composer .board-content .tcard .tcard-focus {
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.5;
+  padding: 0;
+  border: 0;
+  color: var(--fg-muted);
+}
+.has-composer .board-content .tcard .tcard-focus-text { text-wrap: balance; overflow-wrap: anywhere; }
+.has-composer .board-content .bcol-blocked .tcard-focus { color: var(--fg); }
+.has-composer .board-content .attention-list .tcard .tcard-focus { color: var(--fg-strong); font-size: 14px; font-weight: 600; }
+.has-composer .board-content .attention-list .tcard .tcard-focus.is-mono { font-size: 13px; }
+.has-composer .board-content .attention-list .tcard .tcard-title { color: var(--fg-muted); font-weight: 500; font-size: 13px; }
+.has-composer .board-content .attention-list .tcard[data-delivery] .tcard-focus { color: var(--st-blocked); }
+.has-composer .board-content .tcard .tcard-sub { margin: 0; }
+.has-composer .tcard-focus-text[data-comparison] { color: var(--st-needs); font-weight: 600; }
+.has-composer .board-content .tcard .tcard-foot { margin: 0; flex-flow: row wrap; align-items: center; }
+.has-composer .board-content .tcard .tcard-answer { margin: 1px 0 0 auto; font-weight: 600; font-size: 12px; }
+.has-composer .board-content .tcard .tcard-answer svg { flex: none; }
+.has-composer .board-content .bcol-body .board-interruption { padding: 0; }
+.has-composer .board-content .bcol-body .board-interruption .tcard { border: 0; }
+.has-composer .board-content .board-interruption .board-resume { align-self: end; margin: 0 var(--card-pad) var(--card-pad); }
+.has-composer .board-content .bcol-body .resume-together { gap: 3px; }
+.has-composer .resume-timing time { display: inline-block; }
+.has-composer .resume-timing span { order: -1; flex-basis: 100%; }
+@media (max-height: 680px) {
+  .has-composer .board-content:has(.bcols)[data-work] { --card-pad: 9px; --card-gap: 6px; padding-top: 6px; }
+  .has-composer .board-content :is(.bcol-head,.bcol-expand) { height: 29px; margin-bottom: 6px; }
+  .has-composer .board-content .bcol-body .tcard { gap: 4px; }
+}
+
+.topbar .attention-notices { margin: 0; gap: 12px; }
+.topbar .attention-notices button { font-size: 12px; }
+.topbar-right:has(.file-notice) { flex: 1; min-width: 0; }
+.topbar-right:has(.file-notice) > button { flex: none; }
+.topbar .board-actions:has(.file-notice) {
+  min-width: 0;
+  flex: 1;
+  height: 46px;
+  display: flex;
+  justify-content: end;
+  align-items: center;
+}
+.topbar .file-notice { min-width: 0; flex-wrap: nowrap; gap: 10px; }
+.topbar .file-notice .update-shortcut { gap: 1px 8px; padding: 0; line-height: 1.55; }
+.topbar .file-notice .link-btn { flex: none; animation: none; }
+.topbar .file-notice .update-shortcut span:first-child { overflow-wrap: anywhere; }
+.topbar .file-notice .update-shortcut strong { flex: none; }
+.topbar .file-notice .update-shortcut:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.has-composer .board-content .attention-list .bcol-body .tcard:has(.tcard-answer) {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  gap: 5px;
+  align-items: center;
+}
+.has-composer .board-content .attention-list .tcard:has(.tcard-answer) .tcard-meta { grid-area: 1 / 1; }
+.has-composer .board-content .attention-list .tcard:has(.tcard-answer) :is(.tcard-title,.tcard-focus,.tcard-sub,.tcard-automatic) {
+  grid-column: 1 / -1;
+  grid-row: auto;
+}
+.has-composer .board-content .attention-list .tcard .tcard-foot:has(.tcard-answer) { display: contents; }
+.has-composer .board-content .attention-list .tcard .tcard-answer {
+  grid-area: 1 / 2;
+  align-items: center;
+  line-height: 1.4;
+  margin: 0;
+}
+.has-composer .board-content .attention-list .tcard .tcard-ago { margin: 0; }
+.has-composer .board-content .attention-list .tcard .tcard-foot > .pill { grid-column: 1 / -1; justify-self: start; }
+/* 同じファイルの申請が続いても、許可する操作の違いを先頭で読めるようにする。 */
+.has-composer .board-content .attention-list .bcol-body .approval-ticket:has(.file-request) {
+  grid-template-columns: auto minmax(0,1fr) auto;
+  column-gap: 7px;
+  align-items: baseline;
+}
+.has-composer .board-content .attention-list .approval-ticket:has(.file-request) .tcard-title {
+  grid-area: 1 / 2;
+  text-wrap: pretty;
+}
+.has-composer .board-content .attention-list .approval-ticket:has(.file-request) .tcard-answer { grid-area: 1 / 3; }
+.has-composer .board-content .attention-list .tcard .file-request {
+  display: flex;
+  gap: 3px;
+}
+.file-request .tcard-focus-text { font-weight: 650; font-size: 15px; }
+.file-request .file-target {
+  display: flex;
+  flex-direction: column-reverse;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.file-target strong { color: var(--fg); font-size: 13px; font-weight: 550; }
+.approval-ticket .file-scope { display: block; color: var(--fg); font-weight: 500; }
+.has-composer .board-content .tcard .pill { white-space: normal; text-wrap: balance; overflow-wrap: anywhere; max-width: 100%; }
+@media (max-height: 680px) {
+  .has-composer .board-content .attention-list .bcol-body .tcard:has(.tcard-answer) { padding-block: 7px; gap: 2px 5px; }
+  .has-composer .board-content .tcard .tcard-title { font-size: 13px; }
+  .has-composer .board-content .attention-list .tcard .tcard-focus { font-size: 13px; }
+  .has-composer .board-content .attention-list .tcard .tcard-title { font-size: 12px; }
+  .has-composer .board-content .attention-list .tcard .tcard-ago { font-size: 12px; }
+}
+
+@media (max-width: 1020px) {
+  /* 縦スクロールバーを引いても、更新が続く実行中の短い進捗に一行を残す。 */
+  .has-composer .board-content:has(.attention-list):has(.bcols > .bcol-blocked) {
+    --needs-track: minmax(254px,1.6fr);
+    --running-track: minmax(0,1.12fr);
+  }
+  .has-composer .board-content .bcol-expand { padding: 0 3px; }
+  .has-composer .board-content .tcard .pill { line-height: 1.4; }
+}

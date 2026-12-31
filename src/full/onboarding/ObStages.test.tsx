@@ -261,7 +261,10 @@ describe("ObStages", () => {
       const { onAnswer } = setup({ askField: "cautions" });
       const fieldEl = screen.getByText("注意点").parentElement!;
       expect(fieldEl.querySelector(".ob-mark.is-ask")).not.toBeNull();
+      expect(scrolled()).toBe(fieldEl);
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest", behavior: "instant" });
       const slot = box("実装の注意点に足す行");
+      expect(slot).toHaveAttribute("aria-placeholder", "守ってほしいこと");
       expect(slot).toHaveAttribute("contenteditable", "plaintext-only");
       // 何も書かずに離れても送らない
       fireEvent.blur(slot);
@@ -313,8 +316,11 @@ describe("ObStages", () => {
       const slot = items[2];
       expect(slot.querySelector(".ob-mark.is-ask")).not.toBeNull();
       expect(scrolled()).toBe(slot);
+      expect(scroll).toHaveBeenCalledWith({ block: "nearest", behavior: "instant" });
       const title = within(slot).getByRole("textbox", { name: "項目3の名前" });
       const how = within(slot).getByRole("textbox", { name: "項目3の確かめ方" });
+      expect(title).toHaveAttribute("aria-placeholder", "満たす条件");
+      expect(how).toHaveAttribute("aria-placeholder", "確かめ方");
       title.textContent = "お手本の PR と同じ水準になっている";
       // 名前から確かめ方へ移っただけでは送らない
       fireEvent.blur(title, { relatedTarget: how });
@@ -322,6 +328,14 @@ describe("ObStages", () => {
       how.textContent = "PR『注文キャンセルの返金』と比べる";
       fireEvent.blur(how);
       expect(onAnswer).toHaveBeenCalledWith("お手本の PR と同じ水準になっている / PR『注文キャンセルの返金』と比べる");
+    });
+
+    it("質問と変更が重なっても、書き足す欄とその枠を先に見せる", () => {
+      const changed: Change[] = [{ kind: "item", phase: "implementation", id: "tests", op: "added" }];
+      const { update } = setup({ askField: "acceptance", changed });
+      expect(scrolled()).toBe(box("項目3の確かめ方").closest("li"));
+      update({ askField: "cautions" });
+      expect(scrolled()).toBe(box("実装の注意点に足す行").closest(".phr-field"));
     });
 
     it("聞いていない時は、書ける場所も印も無い", () => {

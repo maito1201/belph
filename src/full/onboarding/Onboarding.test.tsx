@@ -412,36 +412,67 @@ describe("パーソナライズ設定の変更", () => {
     expect(screen.getByRole("region", { name: "実行役の自走方針" })).toBeInTheDocument();
   });
 
-  it("4項目と章の見出しから、その設定を手で直せる画面を開ける。直して保存しても、対話は続いている", async () => {
+  it("手動編集では対象の入力だけを表示し、項目一覧に戻ると対話の下書きを復元する", async () => {
     const { client } = await open({ mode: "edit" });
+    const conversation = () => screen.queryByRole("textbox", { name: "アシスタントへのメッセージ" });
+    fireEvent.change(conversation()!, { target: { value: "注文を探す場所を追加したい" } });
     // 4項目から: 業務の説明を自分で書いて保存する
     press("業務の説明を開く");
     await settle();
     const profile = screen.getByRole("textbox", { name: "業務の説明" });
+    expect(profile).toHaveAccessibleDescription(/次回の収集と実行/);
+    expect(conversation()).toBeNull();
+    expect(screen.queryByRole("region", { name: "アシスタントとのチャット" })).toBeNull();
     fireEvent.change(profile, { target: { value: "## 役割\nネット書店の在庫 API を開発する" } });
     press("業務の説明を保存");
     await settle();
     expect(lastCall(client, "updateSettings")).toEqual([{ workProfile: "## 役割\nネット書店の在庫 API を開発する" }]);
     // 手で直した物は、アシスタントが変えた所として場面を替えない。入力欄は開いたまま
     expect(screen.getByRole("textbox", { name: "業務の説明" })).toHaveValue("## 役割\nネット書店の在庫 API を開発する");
-    expect(screen.getByRole("textbox", { name: "アシスタントへのメッセージ" })).toBeInTheDocument();
+    expect(conversation()).toBeNull();
 
     // 章の見出しから: 自走方針、オートメーションの図、段階の型
     const chapters = within(screen.getByRole("navigation", { name: "章" }));
     fireEvent.click(chapters.getByRole("button", { name: "自走方針" }));
     await settle();
     expect(screen.getByRole("textbox", { name: "実行役の自走方針のプロンプト" })).toBeInTheDocument();
+    expect(conversation()).toBeNull();
+    expect(screen.getByRole("region", { name: "実行役の自走方針" })).toHaveTextContent("操作の承認設定を変更しません");
     fireEvent.click(chapters.getByRole("button", { name: "オートメーション" }));
     await settle();
     expect(screen.getByRole("button", { name: /ノードを追加|追加/ })).toBeInTheDocument();
+    expect(conversation()).toBeNull();
     fireEvent.click(chapters.getByRole("button", { name: "段階と受け入れ要件" }));
     await settle();
     expect(screen.getByRole("region", { name: "段階の型" })).toBeInTheDocument();
+    expect(conversation()).toBeNull();
 
-    // 「変更」で4項目へ戻る。手で直した項目に印が付く
-    fireEvent.click(chapters.getByRole("button", { name: "変更" }));
+    fireEvent.click(chapters.getByRole("button", { name: "項目一覧に戻る" }));
     await settle();
     expect(screen.getByRole("region", { name: "業務の説明" })).toHaveTextContent("変更あり");
+    expect(conversation()).toHaveValue("注文を探す場所を追加したい");
+  });
+
+  it("自走方針では実行役への指示だけを保存し、既定に戻す操作にも保存を必要とする", async () => {
+    const { client } = await open({ mode: "edit" });
+    press("自走方針を開く");
+    await settle();
+    const policy = () => screen.getByRole("textbox", { name: "実行役の自走方針のプロンプト" });
+    const original = (policy() as HTMLTextAreaElement).value;
+    const text = "調査は進めてよい。公開前に確認を求める。";
+    fireEvent.change(policy(), { target: { value: text } });
+    expect(screen.getByText("未保存の変更があります")).toBeVisible();
+    press("プロンプトを保存");
+    await settle();
+    expect(lastCall(client, "updateSettings")).toEqual([{ autoPrompts: { autonomy: text } }]);
+    expect(policy()).toHaveValue(text);
+    expect(screen.getByRole("button", { name: "プロンプトを保存" })).toBeDisabled();
+    press("既定に戻す");
+    expect(policy()).toHaveValue(original);
+    expect(callsOf(client, "updateSettings")).toHaveLength(1);
+    press("プロンプトを保存");
+    await settle();
+    expect(lastCall(client, "updateSettings")).toEqual([{ autoPrompts: { autonomy: "" } }]);
   });
 
   it("初期設定でも、場面の欄を押すと、開いていた段階を手で直せる画面に替わる。直して保存すると場面へ戻る", async () => {
@@ -458,15 +489,17 @@ describe("パーソナライズ設定の変更", () => {
     const saved = lastCall(client, "updateSettings")![0] as { phaseRules: { phase: string; cautions: string }[] };
     expect(saved.phaseRules.find((r) => r.phase === "implementation")!.cautions).toBe("金額は整数の円で計算する");
     // 保存すると場面へ戻り、直した内容が出る。対話は続いている
-    expect(screen.queryByRole("button", { name: "閉じる" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "説明に戻る" })).toBeNull();
     expect(scene()).toHaveTextContent("金額は整数の円で計算する");
     // 直さずに戻ることもできる
     fireEvent.click(document.querySelector(".ob-scene .prc-input")!);
     await settle();
-    expect(screen.getByRole("button", { name: "閉じる" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存" })).toBeInTheDocument();
     press("説明に戻る");
     await settle();
-    expect(screen.queryByRole("button", { name: "閉じる" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "説明に戻る" })).toBeNull();
   });
 
   it("アシスタントが出すと決めた画面を開く。段階とノードは、指された所を開く", async () => {

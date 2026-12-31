@@ -223,15 +223,6 @@
   font-size: 15px;
 }
 
-.ob-main:has(.ob-hand) .ob-chat .chat-log {
-  min-height: 0;
-  max-height: 12vh;
-}
-
-.ob-main:has(.ob-hand) .ob-chat .ob-actions {
-  padding: 5px 0 10px;
-}
-
 .ob-main > .ob-chat.is-intro {
   min-height: 40vh;
   height: 40vh;

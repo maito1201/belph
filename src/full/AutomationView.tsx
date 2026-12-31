@@ -1,4 +1,4 @@
-import { ChevronRight, CircleHelp, FolderOpen, Maximize, Milestone, Plus, X } from "lucide-react";
+import { ChevronRight, CircleHelp, Maximize, Milestone, Plus, X } from "lucide-react";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { BelphClient } from "../api/client";
 import type { AutomationRun, ChecksView, NodeKind, Snapshot, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
@@ -9,7 +9,7 @@ import { canDive, ghostOf, playDive } from "./dive";
 import NodeInspector from "./NodeInspector";
 import RunLight, { useRunLight } from "./RunLight";
 import RunLog from "./RunLog";
-import { lineOf, nodeAt, playbackOf, useRuns } from "./runs";
+import { lineOf, nodeAt, playbackOf, RUN_LABEL, runsOf, useRuns } from "./runs";
 import { useAction } from "./useAction";
 import {
   CATEGORIES,
@@ -42,7 +42,7 @@ import "./automation.css";
 const GRID = 4;
 const ROOT = "オートメーション";
 
-type Selection = { type: "node"; id: string } | { type: "edge"; edge: WorkflowEdge } | null;
+type Selection = { type: "node"; id: string } | { type: "edge"; edge: WorkflowEdge } | { type: "run"; id: number } | { type: "help" } | null;
 
 /** ノードが入っているファンクションを、最上位から順に並べる */
 function ancestors(wf: Workflow, id: string | undefined): string[] {
@@ -96,7 +96,17 @@ const canon = (v: unknown): unknown =>
       : v;
 const same = (a: Workflow, b: Workflow) => a === b || JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 
+// タブや設定との往復だけで編集を失わない。保存するまでは実行中の図に触れない。
+export interface WorkflowDraft {
+  draft: Workflow;
+  base: Workflow;
+  path: string[];
+  selected: Selection;
+}
+
 export interface AutomationViewProps {
+  resume?: WorkflowDraft;
+  remember?(draft?: WorkflowDraft): void;
   snapshot: Snapshot;
   client: BelphClient;
   /** 受け入れ要件の結果（開発の段階のノードに、段階ごとの今の件数を出すのに使う） */
@@ -112,19 +122,19 @@ export interface AutomationViewProps {
  * オートメーションの図: Automaton Engine が何を起点に何をするかを見て、組み替える。
  * 図は階層になっていて、1度に1つの階層だけを出す。ファンクションを開くと、その中の図に入る
  */
-export default function AutomationView({ snapshot, client, checks, onOpenDev, focus, editingOnly = false }: AutomationViewProps) {
+export default function AutomationView({ snapshot, client, checks, onOpenDev, focus, editingOnly = false, resume, remember }: AutomationViewProps) {
   // 段階を踏んでいる進行中の仕事の数（段階の並びは仕事ごとに違うので、段階ごとには数えない）
   const staged = buildPipeline(snapshot.tasks, snapshot.settings.phaseRules, checks).open.length;
   const { workflowCatalog, defaultWorkflow, engine } = snapshot;
   const specs = useMemo(() => new Map(workflowCatalog.kinds.map((s) => [s.kind, s])), [workflowCatalog]);
-  const [draft, setDraft] = useState<Workflow>(snapshot.workflow);
-  const [base, setBase] = useState<Workflow>(snapshot.workflow);
+  const [draft, setDraft] = useState<Workflow>(resume?.draft ?? snapshot.workflow);
+  const [base, setBase] = useState<Workflow>(resume?.base ?? snapshot.workflow);
   /** 今開いているファンクションまでの道（最上位は空） */
-  const [path, setPath] = useState<string[]>(() => ancestors(snapshot.workflow, focus));
-  const [selected, setSelected] = useState<Selection>(() => (focus && snapshot.workflow.nodes.some((n) => n.id === focus) ? { type: "node", id: focus } : null));
+  const [path, setPath] = useState<string[]>(() => resume?.path ?? ancestors(snapshot.workflow, focus));
+  const [selected, setSelected] = useState<Selection>(() => resume?.selected ?? (focus && snapshot.workflow.nodes.some((n) => n.id === focus) ? { type: "node", id: focus } : null));
   const [menuOpen, setMenuOpen] = useState(false);
-  /** 何も選んでいない時の説明。畳んでおき、図を広く見せる */
-  const [helpOpen, setHelpOpen] = useState(false);
+  const helpOpen = selected?.type === "help";
+  const panelOpen = selected !== null && selected.type !== "run";
   const [notice, setNotice] = useState<string | null>(null);
   const [linking, setLinking] = useState<{ from: string; port: string; x: number; y: number } | null>(null);
   const save = useAction();
@@ -135,9 +145,14 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const [replaced, setReplaced] = useState(0);
   const dragRef = useRef<{ id: string; sx: number; sy: number; x0: number; y0: number; moved: boolean } | null>(null);
   const dirty = !same(draft, base);
+  const newer = !same(snapshot.workflow, base);
+  const conflict = dirty && newer && !same(draft, snapshot.workflow);
+  useLayoutEffect(() => {
+    remember?.(dirty ? { draft, base, path, selected } : undefined);
+  }, [base, draft, dirty, path, remember, selected]);
 
-  // ほかで保存された図は、編集中でなければそのまま映す
-  if (!dirty && !same(snapshot.workflow, base)) {
+  // 離れている間に保存が完了した場合も、同じ図なら未保存扱いを解除する。
+  if (newer && !conflict) {
     setBase(snapshot.workflow);
     setDraft(snapshot.workflow);
   }
@@ -165,18 +180,26 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const heightOf = (n: WorkflowNode) => nodeHeight(draft, n, specs);
   const rectOf = (n: WorkflowNode): Rect => ({ x: n.x, y: n.y, w: NODE_W, h: heightOf(n) });
 
-  const { runs, error: runsError } = useRuns(client);
+  const { runs, error: runsError, loading: loadingRuns } = useRuns(client);
   const { plays, replay, clear } = useRunLight(client, draft, specs, level);
   const [logOpen, setLogOpen] = useState(true);
-  /** 選んだ記録（id）と、ポインタを乗せている記録。通り道を図で光らせる */
-  const [pickedId, setPickedId] = useState<number | null>(null);
+  // 設定とログは同時に選ばない。選択した記録は別の行をポインタが横切っても図に残す。
+  const pickedId = selected?.type === "run" ? selected.id : null;
   const [hoveredId, setHoveredId] = useState<number | null>(null);
-  const traced = runs.find((r) => r.id === (hoveredId ?? pickedId));
+  const list = runsOf(runs, level, pickedId);
+  const traced = logOpen && !panelOpen ? runs.find((r) => r.id === (pickedId ?? hoveredId) && r.functions.includes(level)) : undefined;
   const trace = useMemo(() => {
     if (!traced) return null;
     const pb = playbackOf(traced, draft, specs, level);
-    return pb.nodes.length ? { nodes: new Set(pb.nodes.map((n) => n.id)), edges: new Set(pb.wires.map((w) => w.edge)) } : null;
+    const end = nodeAt(draft, traced.steps[traced.steps.length - 1].node, level);
+    return pb.nodes.length ? { nodes: new Set(pb.nodes.map((n) => n.id)), edges: new Set(pb.wires.map((w) => w.edge)), end: end?.id } : null;
   }, [traced, draft, specs, level]);
+  // 実行中を優先して、その工程で最後に記録した仕事のログへ直接つなぐ。
+  const latest = new Map<string, AutomationRun>();
+  for (const r of list) {
+    const at = nodeAt(draft, r.steps[r.steps.length - 1].node, level);
+    if (at && !latest.has(at.id)) latest.set(at.id, r);
+  }
   /** 今動いている AI。この階層で見えるノードごとに、今していること */
   const working = new Map<string, string[]>();
   for (const r of runs) {
@@ -259,9 +282,10 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     const n = node(id);
     if (n) leave(rectOf(n), null);
     setHoveredId(null);
-    if (window.innerHeight < 680) setLogOpen(false);
+    const keepRun = pickedId !== null && traced?.functions.includes(id);
+    if (!keepRun && window.innerHeight < 680) setLogOpen(false);
     setPath([...open, id]);
-    setSelected(null);
+    if (!keepRun) setSelected(null);
     setMenuOpen(false);
   };
   const goTo = (depth: number) => {
@@ -269,7 +293,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     setHoveredId(null);
     if (!depth) setLogOpen(true);
     setPath(open.slice(0, depth));
-    setSelected(null);
+    if (pickedId === null) setSelected(null);
   };
 
   const linkProblem = (from: string, port: string, to: string, toPort = "in") => findLinkProblem(draft, specs, { from, port, to, toPort });
@@ -301,8 +325,14 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     const taken = new Set(draft.nodes.map((n) => n.id));
     let i = 1;
     while (taken.has(`${kind}_${i}`)) i++;
-    // 今見えている所の左上に置く
-    const x = Math.max(0, Math.round((40 + (areaRef.current?.scrollLeft ?? 0) - view.x) / view.z / GRID) * GRID);
+    // 入口のある工程は中央寄りの列に足す。左端だと接続元から戻る線が図の外にはみ出す。
+    const area = areaRef.current;
+    const left = (area?.scrollLeft ?? 0) - view.x;
+    const center = (left + (area?.clientWidth ?? 0) / 2) / view.z;
+    const column = spec(kind).inputs.length && here.map(n => n.x)
+      .filter(x => x >= center && (x + NODE_W) * view.z <= left + (area?.clientWidth ?? 0) - 16)
+      .sort((a, b) => a - b)[0];
+    const x = column || Math.max(0, Math.round((40 + left) / view.z / GRID) * GRID);
     let y = Math.max(0, Math.round((60 + (areaRef.current?.scrollTop ?? 0) - view.y) / view.z / GRID) * GRID);
     // ほかのノードに重ならない所まで下へずらす
     const covered = () => here.some((n) => Math.abs(n.x - x) < NODE_W + 16 && y < n.y + heightOf(n) + 16 && n.y < y + NODE_H + 16);
@@ -315,6 +345,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   };
 
   const onSave = async () => {
+    if (conflict || save.pending || !dirty) return;
     // 既定と同じなら保存を消し、既定の図の改善がそのまま届くようにする
     let saved: Workflow | null = null;
     const ok = await save.run(async () => {
@@ -322,7 +353,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     });
     if (ok && saved) {
       setBase(saved);
-      setDraft(saved);
+      const result = saved;
+      setDraft(current => current === draft ? result : current);
     }
   };
 
@@ -334,7 +366,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   };
 
   const onNodePointerDown = (e: ReactPointerEvent, n: WorkflowNode) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest(".wf-port, .wf-enter")) return;
+    if (e.button !== 0 || (e.target as HTMLElement).closest(".wf-port, button")) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     dragRef.current = { id: n.id, sx: e.clientX, sy: e.clientY, x0: n.x, y0: n.y, moved: false };
   };
@@ -413,7 +445,11 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     return last && every > 0 ? { last, every } : null;
   };
   const onPick = (run: AutomationRun | null) => {
-    setPickedId(run?.id ?? null);
+    setHoveredId(null);
+    setMenuOpen(false);
+    setSelected(run ? { type: "run", id: run.id } : null);
+    setLogOpen(true);
+    clear();
     if (run) replay(run);
   };
 
@@ -427,7 +463,6 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const selectedNode = selected?.type === "node" ? node(selected.id) : undefined;
   const levelNode = level ? node(level) : undefined;
   const crumbs = [ROOT, ...open.map(label)];
-  const panelOpen = selected !== null || helpOpen;
   const watchDraft = !level && menuOpen ? withWatchBranch(draft, defaultWorkflow) : null;
 
   return (
@@ -435,7 +470,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
       <div className="wf-main">
         <div className="wf-toolbar">
           <div className="wf-add">
-            <button type="button" className="btn btn-s" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((o) => !o)}>
+            <button type="button" className="btn btn-s" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => { setSelected(null); setMenuOpen((o) => !o); }}>
               <Plus width={14} height={14} aria-hidden="true" />
               ノードを追加
             </button>
@@ -470,33 +505,27 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           <button type="button" className="btn btn-ghost btn-s" disabled={same(draft, defaultWorkflow)} onClick={() => (update(() => structuredClone(defaultWorkflow)), setReplaced((n) => n + 1))}>
             既定に戻す
           </button>
-          <button type="button" className="btn btn-ghost btn-s" aria-pressed={helpOpen} onClick={() => setHelpOpen((o) => !o)}>
+          <button type="button" className="btn btn-ghost btn-s wf-help-button" aria-label="この図について" title="この図について" aria-pressed={helpOpen} onClick={() => { setMenuOpen(false); setSelected(helpOpen ? null : { type: "help" }); }}>
             <CircleHelp width={14} height={14} aria-hidden="true" />
-            この図について
+            <span>この図について</span>
           </button>
           <button type="button" className="btn btn-ghost btn-s" onClick={() => {
             overviewMode.current = !level || view.z >= 0.85;
-            if (level && overviewMode.current && window.innerHeight < 680) setLogOpen(false);
+            if (level && overviewMode.current && window.innerHeight < 680 && pickedId === null) setLogOpen(false);
             fitAll();
           }}>
             <Maximize width={14} height={14} aria-hidden="true" />
             {level && view.z < 0.85 ? "原寸で表示" : "全体を表示"}
           </button>
-          <span className="wf-spacer" />
-          <span className="settings-status" role="status">
-            {dirty ? "未保存の変更があります" : ""}
-          </span>
-          <button
-            type="button"
-            className="btn btn-primary btn-s"
-            aria-label="オートメーションを保存"
-            disabled={!dirty || save.pending}
-            onClick={() => void onSave()}
-          >
-            保存
-          </button>
+          <div className="wf-save">
+            {dirty && <span role="status">{save.pending ? "保存中…" : "未保存"}</span>}
+            <button type="button" className="btn btn-primary btn-s" aria-label="オートメーションを保存"
+              disabled={!dirty || save.pending || conflict} onClick={() => void onSave()}>
+              保存
+            </button>
+          </div>
         </div>
-        <nav className="wf-crumbs" aria-label="階層">
+        {level && <nav className="wf-crumbs" aria-label="階層">
           {crumbs.map((name, depth) => (
             <Fragment key={depth}>
               {depth > 0 && <ChevronRight width={14} height={14} aria-hidden="true" />}
@@ -511,7 +540,18 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               )}
             </Fragment>
           ))}
-        </nav>
+        </nav>}
+        {conflict && !save.pending && <div className="wf-conflict" role="alert">
+          <strong>編集中に保存済みの図が更新されました</strong>
+          <button type="button" className="link-btn" onClick={() => setBase(snapshot.workflow)}>下書きを残す（次の保存で上書き）</button>
+          <button type="button" className="link-btn" onClick={() => {
+            setDraft(snapshot.workflow);
+            setBase(snapshot.workflow);
+            setPath([]);
+            setSelected(null);
+            setReplaced(n => n + 1);
+          }}>下書きを破棄して最新の図を開く</button>
+        </div>}
         {(save.error || notice) && (
           <p className="inline-error wf-error" role="alert">
             {save.error ? `保存できませんでした: ${save.error}` : notice}
@@ -521,11 +561,11 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           className={view.scrollable ? "wf-scroll wf-area is-scrollable" : "wf-scroll wf-area"}
           ref={areaRef}
           style={{ backgroundPosition: `${view.x}px ${view.y}px`, backgroundSize: `${20 * view.z}px ${20 * view.z}px` }}
-          onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => (setSelected(null), setPickedId(null)))}
-          onPointerDownCapture={() => endDive.current?.()}
+          onPointerDown={(e) => e.button === 0 && !(e.target as HTMLElement).closest(".wf-node, .wf-edge") && startPan(e, () => setSelected(null))}
+          onPointerDownCapture={() => { endDive.current?.(); setMenuOpen(false); }}
           onWheelCapture={() => endDive.current?.()}
         >
-          <div data-zoom={(level && view.z < 0.85) || view.z < 0.47 ? "small" : view.z < 1 ? "compact" : "normal"} className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
+          <div data-level={level} data-zoom={(level && view.z < 0.85) || view.z < 0.47 ? "small" : view.z < 1 ? "compact" : "normal"} className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
             <svg className="wf-edges" width={width} height={height} aria-hidden="true">
               {draft.edges.map((e, edgeIndex) => {
                 const a = here.find((n) => n.id === e.from);
@@ -541,7 +581,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 const isSel = selected?.type === "edge" && sameEdge(selected.edge, e);
                 const off = !a.enabled || !b.enabled;
                 return (
-                  <g key={`${e.from}:${e.port}:${e.to}:${e.toPort}`} className={`wf-edge${isSel ? " is-selected" : ""}${off ? " is-off" : ""}${trace?.edges.has(e) ? " on-trace" : ""}`}>
+                  <g key={`${e.from}:${e.port}:${e.to}:${e.toPort}`} data-incoming={selectedNode?.id === e.to || undefined}
+                    className={`wf-edge${isSel ? " is-selected" : ""}${off ? " is-off" : ""}${trace?.edges.has(e) ? " on-trace" : ""}`}>
                     <path className="wf-edge-hit" d={d} onPointerDown={(ev) => (ev.stopPropagation(), setSelected({ type: "edge", edge: e }))} />
                     <path className="wf-edge-line" d={d} />
                     {showLabel && (
@@ -570,12 +611,21 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               const outs = outPorts(draft, n, specs);
               const h = heightOf(n);
               const name = nameOf(n, s);
-              const hint = doing?.join("\n") ?? (n.kind === "stages" ? "段階を踏んでいる仕事 " + staged + "件" : summarize(draft, n, s, workflowCatalog));
+              const endpoint = trace?.end === n.id ? traced : undefined;
+              const recent = latest.get(n.id);
+              const interrupted = recent?.state === "error" || recent?.state === "stopped";
+              const active = recent?.state === "running" || (interrupted && !live?.running);
+              const target = editingOnly ? undefined : endpoint ?? (!trace && active ? recent : undefined);
+              const task = target && (target.taskId !== null ? `#${target.taskId}` : target.steps[target.steps.length - 1].items[0]?.match(/^#\d+/)?.[0]);
+              const hint = target && target.state !== "running" ? target.result || RUN_LABEL[target.state] :
+                doing?.join("\n") ?? (n.kind === "stages" ? "段階を踏んでいる仕事 " + staged + "件" : summarize(draft, n, s, workflowCatalog));
               const overview = !!level && view.z < 0.85;
               return (
                 <div
                   key={n.id}
                   data-node-id={n.id}
+                  data-long-title={Array.from(name).length > 4 || undefined}
+                  data-state={target?.state}
                   title={name + "\n" + hint}
                   aria-description={hint}
                   className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}${live?.running ? " is-running" : ""}${trace?.nodes.has(n.id) ? " on-trace" : ""}`}
@@ -588,14 +638,25 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                   onPointerMove={onNodePointerMove}
                   onPointerUp={() => onNodePointerUp(n)}
                   onFocus={(e) => e.currentTarget.matches(":focus-visible") && reveal(rectOf(n))}
-                  onDoubleClick={() => n.kind === "function" && enter(n.id)}
+                  onDoubleClick={(e) => !(e.target as HTMLElement).closest("button") && n.kind === "function" && enter(n.id)}
                   onKeyDown={(e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && setSelected({ type: "node", id: n.id })}
                 >
                   <div className="wf-node-head">
-                    <span className={`wf-chip c-${s.category}`}>{n.kind === "function" ? s.label : CATEGORY_LABEL[s.category]}</span>
-                    {n.kind !== "function" && s.label !== name && s.label !== CATEGORY_LABEL[s.category] && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
-                    {clock && !live?.running && <NextTick {...clock} />}
-                    {live && (live.running || !clock) && (
+                    {n.kind !== "function" && n.kind !== "schedule" && !target && <span className={`wf-chip c-${s.category}`}>{CATEGORY_LABEL[s.category]}</span>}
+                    {n.kind !== "function" && n.kind !== "schedule" && !target && !live && s.label !== name && s.label !== CATEGORY_LABEL[s.category] && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
+                    {target ? (
+                      <button
+                        type="button"
+                        className="wf-live wf-log-link num"
+                        aria-label={`${name}の実行ログを${pickedId === target.id ? "閉じる" : "開く"}${task ? " " + task : ""} ${RUN_LABEL[target.state]}`}
+                        aria-expanded={pickedId === target.id}
+                        title={hint}
+                        onClick={() => onPick(pickedId === target.id ? null : target)}
+                      >
+                        <span className="wf-dot" aria-hidden="true" />
+                        {task && task.length <= 7 ? task + " " : ""}{RUN_LABEL[target.state]}
+                      </button>
+                    ) : clock && !live?.running ? <NextTick {...clock} /> : live && (
                       <span className="wf-live num">
                         <span className={`wf-dot${live.running ? " is-running" : ""}`} aria-hidden="true" />
                         {live.text}
@@ -613,8 +674,8 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                     )}
                     {n.kind === "function" && (
                       <button type="button" className="wf-enter" aria-label={`${name}の中を開く`} title="中を開く（ダブルクリックでも開く）" onClick={() => enter(n.id)}>
-                        <FolderOpen width={12} height={12} aria-hidden="true" />
                         開く
+                        <ChevronRight width={13} height={13} aria-hidden="true" />
                       </button>
                     )}
                   </div>
@@ -647,28 +708,32 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           </div>
         </div>
         {!editingOnly && <RunLog
-          runs={runs}
+          list={list}
           wf={draft}
           specs={specs}
           level={level}
           name={crumbs[crumbs.length - 1]}
           autopilot={snapshot.settings.autopilot}
           error={runsError}
+          loading={loadingRuns}
           open={logOpen}
-          onToggle={() => setLogOpen(!logOpen)}
+          onToggle={() => {
+            setHoveredId(null);
+            if (pickedId !== null) setSelected(null);
+            setLogOpen(!logOpen);
+          }}
           selected={pickedId}
           onSelect={onPick}
           onHover={(r) => setHoveredId(r?.id ?? null)}
           onEnter={(id) => { enter(id); setLogOpen(true); }}
         />}
       </div>
-      <aside className="wf-inspector" aria-label="ノードの設定" hidden={!panelOpen}>
-        <button type="button" className="btn btn-ghost btn-icon wf-close" aria-label="パネルを閉じる" onClick={() => { setSelected(null); setHelpOpen(false); }}>
+      <aside key={selectedNode?.id} className="wf-inspector" aria-label="ノードの設定" hidden={!panelOpen}>
+        <button type="button" className="btn btn-ghost btn-icon wf-close" aria-label="パネルを閉じる" onClick={() => setSelected(null)}>
           <X width={16} height={16} aria-hidden="true" />
         </button>
         {selectedNode ? (
           <NodeInspector
-            key={selectedNode.id}
             node={selectedNode}
             spec={spec(selectedNode.kind)}
             draft={draft}
@@ -678,9 +743,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             label={label}
             lastWorked={lastWorked(selectedNode)}
             specs={specs}
-            linkProblem={(port, to, toPort) => linkProblem(selectedNode.id, port, to, toPort)}
+            linkProblem={linkProblem}
             onPatch={(f) => patchNode(selectedNode.id, f)}
-            onLink={(port, to, toPort) => link(selectedNode.id, port, to, toPort)}
+            onLink={link}
             onUnlink={unlink}
             onRemove={() => removeNode(selectedNode.id)}
             onOpen={() => enter(selectedNode.id)}

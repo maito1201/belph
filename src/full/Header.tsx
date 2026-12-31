@@ -1,7 +1,7 @@
 import { ArrowLeft, MessageSquare, GitPullRequest, LayoutGrid, LoaderCircle, Milestone, Minimize2, Settings2, Workflow, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import type { BelphClient } from "../api/client";
-import type { Settings, Snapshot } from "../api/types";
+import type { ChecksView, Settings, Snapshot } from "../api/types";
 import belphMark from "../assets/belph-mark.png";
 import { formatTime } from "./board";
 import type { ObMode } from "./onboarding/types";
@@ -14,6 +14,7 @@ import { useAction } from "./useAction";
 export type FullView = "board" | "pr" | "dev" | "automation";
 
 export interface HeaderProps {
+  boardActions?(slot: HTMLSpanElement | null): void;
   snapshot: Snapshot;
   client: BelphClient;
   view: FullView;
@@ -35,7 +36,7 @@ const VIEWS: { key: FullView; label: string; icon: LucideIcon }[] = [
   { key: "automation", label: "オートメーション", icon: Workflow },
 ];
 
-export default function Header({ client, view, onViewChange, chatOpen, toggleChat, dialogue, preview, onLeave }: HeaderProps) {
+export default function Header({ client, view, onViewChange, chatOpen, toggleChat, dialogue, preview, onLeave, boardActions }: HeaderProps) {
   const { run, error } = useAction();
 
   return (
@@ -50,7 +51,7 @@ export default function Header({ client, view, onViewChange, chatOpen, toggleCha
       {dialogue === "edit" && (
         <button type="button" className="btn btn-ghost btn-s topbar-leave" onClick={onLeave}>
           <ArrowLeft width={14} height={14} aria-hidden="true" />
-          ボードに戻る
+          {VIEWS.find(item => item.key === view)?.label}に戻る
         </button>
       )}
       {(!dialogue || preview) && (
@@ -73,6 +74,7 @@ export default function Header({ client, view, onViewChange, chatOpen, toggleCha
         </div>
       )}
       <div className="topbar-right">
+        {!dialogue && view === "board" && <span className="board-actions" ref={boardActions} />}
         {!dialogue && toggleChat && (
           <button type="button" className="view-btn" aria-expanded={chatOpen} onClick={toggleChat}>
             <MessageSquare width={14} height={14} aria-hidden="true" />
@@ -105,7 +107,7 @@ const TOGGLES: { key: ToggleKey; label: string; title: string }[] = [
     key: "autopilot",
     label: "自動実行",
     title:
-      "オン: Automaton Engine が5分ごとに GitHub を見て、変化があった時と1時間 AI が起きなかった時だけ AI を起こし、タスクに自動で着手します。自分の open PR のレビューと修正もオートメーションの図のとおりに回ります（PR レビューだけを止めるのは図の「PR レビューを回す」）/ オフ: 依頼したときだけ動きます",
+      "オフでも、直接依頼した仕事と再開予約は動きます。オンにすると新着への着手と PR のレビュー・修正も任せられます。PR レビューだけを止めるのは図の「PR レビューを回す」です。",
   },
 ];
 
@@ -123,6 +125,7 @@ function DriveSummary({ drive, onOpen }: { drive: Snapshot["engine"]["drive"]; o
 }
 
 export interface StatusBarProps {
+  checks: ChecksView | null;
   settingsOpen: boolean;
   setSettingsOpen(open: boolean): void;
   onOpenTask?: (id: number) => void;
@@ -133,7 +136,7 @@ export interface StatusBarProps {
   onPersonalize: (() => void) | null;
 }
 
-export function StatusBar({ snapshot, client, settingsOpen, setSettingsOpen, settingsDisabled, onPersonalize, onOpenTask }: StatusBarProps) {
+export function StatusBar({ snapshot, checks, client, settingsOpen, setSettingsOpen, settingsDisabled, onPersonalize, onOpenTask }: StatusBarProps) {
   const [reportOpen, setReportOpen] = useState(false);
   const { run, pending, error } = useAction();
   const { engine, settings } = snapshot;
@@ -146,7 +149,7 @@ export function StatusBar({ snapshot, client, settingsOpen, setSettingsOpen, set
     <footer className="statusbar">
       <div className="statusbar-left">
         <DriveSummary drive={engine.drive} onOpen={onOpenTask ? () => setReportOpen(true) : undefined} />
-        {reportOpen && onOpenTask && <EffortDialog snapshot={snapshot} client={client}
+        {reportOpen && onOpenTask && <EffortDialog snapshot={snapshot} checks={checks} client={client}
           onClose={() => setReportOpen(false)} onOpenTask={onOpenTask} />}
         {Object.keys(engine.agents).length > 0 ? (
           <span className="statusbar-item" role="status">
@@ -161,7 +164,7 @@ export function StatusBar({ snapshot, client, settingsOpen, setSettingsOpen, set
           )
         )}
         {usagePct != null && (
-          <span className="statusbar-item" title={engine.rateLimitExpiresAt ? `${usageLabel} · ${formatTime(new Date(engine.rateLimitExpiresAt * 1000).toISOString())} に再判定` : usageLabel}>
+          <span className="statusbar-item" title={engine.resumeAtLimitUnknown ? usageLabel + " · 更新時刻は未定" : engine.rateLimitExpiresAt ? `${usageLabel} · ${formatTime(new Date(engine.rateLimitExpiresAt * 1000).toISOString())} に再判定` : usageLabel}>
             5時間枠
             <span
               className="usage-bar"
@@ -219,6 +222,8 @@ export function StatusBar({ snapshot, client, settingsOpen, setSettingsOpen, set
       </div>
       {settingsOpen && (
         <SettingsDialog
+          tasks={snapshot.tasks}
+          onOpenTask={onOpenTask}
           settings={settings}
           client={client}
           onClose={() => setSettingsOpen(false)}

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, FocusEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import defaultAutonomy from "../../../src-tauri/src/autonomy.txt?raw";
 import type { ObDocProps } from "./types";
 import "../full.css";
 import "../pr.css";
@@ -179,9 +180,10 @@ function ProfileDoc({ text, changed, askSection, animate, onAnswer }: ObDocProps
   const hero = new Set(all.map((s) => s.name).filter((n) => n === asked || fresh(n)));
   const dim = (key: string) => hero.size > 0 && !hero.has(key) && "ob-dim";
   const build = animate && before === null && writing.gen === 0;
+  const exampleOnly = now.size === 0 && asked === undefined;
   const done = known.every((k) => linesFor(k.name).length > 0);
 
-  let t = BUILD_AT + 420;
+  let t = BUILD_AT + 180;
   let change = WRITE_AT;
   const secs = all.map((s, i) => {
     const lines = linesFor(s.name);
@@ -252,8 +254,8 @@ function ProfileDoc({ text, changed, askSection, animate, onAnswer }: ObDocProps
         {isAsked && askMark(animate)}
         {s.heading && (
           <div className="ob-h">
-            <span {...din(build, "in", d)}>{s.heading}</span>
-            {chip}
+            <span {...din(build, "in", d)}>{s.name}</span>
+            {!exampleOnly && chip}
           </div>
         )}
         <div
@@ -271,10 +273,10 @@ function ProfileDoc({ text, changed, askSection, animate, onAnswer }: ObDocProps
     <div className={cls("ob-center", animate && "is-play")}>
       <section ref={root} className="settings-section ob-w760 ob-pos ob-docsec" aria-label="業務の説明">
         <h3 data-k="head" className={cls(dim("head"))} {...din(build, "in", BUILD_AT)}>
-          業務の説明（work_profile）
+          業務の説明
         </h3>
         <p data-k="head" className={cls("settings-note", dim("head"))} {...din(build, "in", BUILD_AT + 70)}>
-          収集役はこれだけを読んで、どこを見て何を拾うかを決めます。
+          {exampleOnly ? "記入例" : "仕事を探す場所と、任せる範囲"}
         </p>
         <div className="prc-input settings-prompt ob-doc" data-grow="1" {...din(build, "rise", BUILD_AT + 160)}>
           {secs}
@@ -283,9 +285,6 @@ function ProfileDoc({ text, changed, askSection, animate, onAnswer }: ObDocProps
           <span className="settings-status" role="status" {...din(animate && done && before !== null, "fade", change + 300)}>
             {done ? "保存済み" : ""}
           </span>
-          <button type="button" className="btn btn-primary btn-s" aria-label="業務の説明を保存" disabled>
-            保存
-          </button>
         </div>
       </section>
     </div>
@@ -301,7 +300,34 @@ function PolicyDoc({ text, defaults, changed, askSection, animate, onAnswer }: O
   const was = before === null ? null : linesIn(before);
   const asking = askSection !== undefined;
   const writing = useWriting(asking, shown, lines, onAnswer);
+  const [full, setFull] = useState(false);
+  // 既定と同じ文でも、本人が保存した内容には要約をかぶせない。
+  const canSummarize = !text.trim() && !asking && lines.join("\n") === linesIn(defaultAutonomy).join("\n");
+  const summary = canSummarize && !full;
   useGlide(root, animate, shown);
+
+  // 回答欄が開くと文書の高さが後から縮む。追記行を表示し、本人が読み始めたらスクロールを奪わない。
+  useLayoutEffect(() => {
+    const line = root.current?.querySelector<HTMLElement>(".ob-line:has(.settings-edited):not(.ob-dim)");
+    const box = line?.parentElement;
+    if (!line || !box) return;
+    const reveal = () => {
+      if (line === box.lastElementChild) box.scrollTop = box.scrollHeight;
+      else line.scrollIntoView?.({ block: "nearest" });
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    const events = ["wheel", "pointerdown", "keydown", "beforeinput"];
+    const stop = () => {
+      observer.disconnect();
+      for (const event of events) box.removeEventListener(event, stop);
+    };
+    observer.observe(box);
+    observer.observe(line);
+    for (const event of events) box.addEventListener(event, stop, { passive: true });
+    return stop;
+  }, [asking, shown]);
 
   const edited = (line: string) => changed.some((c) => c.kind === "policy" && c.op === "added" && c.line.trim() === line);
   /** この表示で書かれた行 */
@@ -328,7 +354,7 @@ function PolicyDoc({ text, defaults, changed, askSection, animate, onAnswer }: O
       );
     }
     return (
-      <div key={k} className={cls("ob-line", dim(k))} data-k={k} {...din(build, "in", BUILD_AT + 420 + i * 70)}>
+      <div key={k} className={cls("ob-line", dim(k))} data-k={k} {...din(build && !full, "in", BUILD_AT + 180 + Math.min(i, 5) * 50)}>
         {asking && edited(line) && askMark(animate)}
         {line}
         {edited(line) && badge}
@@ -340,34 +366,44 @@ function PolicyDoc({ text, defaults, changed, askSection, animate, onAnswer }: O
     <div className={cls("ob-center", animate && "is-play")}>
       <section ref={root} className="settings-section ob-w760 ob-pos ob-docsec" aria-label="実行役の自走方針">
         <h3 data-k="head" className={cls(dim("head"))} {...din(build, "in", BUILD_AT)}>
-          実行役の自走方針
+          {text.trim() ? "現在の自走方針" : "既定の自走方針"}
         </h3>
+        {canSummarize && (
+          <button type="button" className="btn btn-ghost btn-s" aria-expanded={full} onClick={() => setFull(!full)}>
+            {full ? "要点に戻る" : "方針の全文"}
+          </button>
+        )}
         <div className="prompt-editor">
           <p data-k="head" className={cls("settings-note", dim("head"))} {...din(build, "in", BUILD_AT + 70)}>
-            バックグラウンド・Claude Desktop の実行役に共通で渡す方針（承認を求めずに進める範囲と、人に回す基準）。
+            この方針を変えても、操作ごとの承認設定は変わりません。
           </p>
-          <div
-            key={writing.gen}
-            className="prc-input settings-prompt ob-doc"
-            role="textbox"
-            aria-multiline="true"
-            aria-readonly={!asking}
-            aria-label="実行役の自走方針のプロンプト"
-            data-grow="1"
-            {...din(build, "rise", BUILD_AT + 160)}
-            {...writing.field}
-          >
-            {rows}
-          </div>
-          <div data-k="foot" className={cls("settings-actions", dim("foot"))} {...din(build, "fade", BUILD_AT + 1000)}>
-            <button type="button" className="btn btn-ghost btn-s" disabled>
-              既定に戻す
-            </button>
-            <span className="settings-status" role="status" />
-            <button type="button" className="btn btn-primary btn-s" aria-label="プロンプトを保存" disabled>
-              保存
-            </button>
-          </div>
+          {summary ? (
+            <dl className="ob-scope" {...din(build, "rise", BUILD_AT + 140)}>
+              <div>
+                <dt>実行役に任せる</dt>
+                <dd>調査、実装、PR の作成、CI の確認と修正。完了条件に含まれる場合は、PR の本文更新や指摘への返信も進めます。</dd>
+              </div>
+              <div>
+                <dt>人が判断する</dt>
+                <dd>仕様の決定、PR の承認、新規コメント、本番データが必要な確認、Issue や PR を閉じる操作など。</dd>
+              </div>
+            </dl>
+          ) : (
+            <div
+              key={writing.gen}
+              className="prc-input settings-prompt ob-doc"
+              role="textbox"
+              aria-multiline="true"
+              aria-readonly={!asking}
+              tabIndex={asking ? undefined : 0}
+              aria-label="実行役の自走方針のプロンプト"
+              data-grow="1"
+              {...din(build && !full, "rise", BUILD_AT + 160)}
+              {...writing.field}
+            >
+              {rows}
+            </div>
+          )}
         </div>
       </section>
     </div>

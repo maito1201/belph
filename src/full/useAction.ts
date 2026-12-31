@@ -19,5 +19,5 @@ export function useAction() {
       setPending(false);
     }
   }, []);
-  return { run, pending, error };
+  return { run, pending, error, clearError: () => setError(null) };
 }

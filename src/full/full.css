@@ -6,8 +6,18 @@
   height: 100vh;
   overflow: hidden;
   background-color: var(--bg-app);
-  background-image: var(--app-surface);
-  background-attachment: fixed;
+  --app-surface: none;
+  --plate-face: none;
+  --rim: none;
+  --shadow-card: none;
+  --bg-app: #101114;
+  --bg-panel: #16171b;
+  --bg-card: #1b1c21;
+  --bg-input: #101114;
+  --bg-sidebar: #121317;
+  --bg-raised: #25272d;
+  --line: rgb(225 232 255 / 0.095);
+  --st-needs: #ffb266;
 }
 
 .full-loading {
@@ -37,9 +47,9 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 44px;
-  padding: 0 8px 0 14px;
-  background: var(--plate-face), var(--bg-panel);
+  height: 50px;
+  padding: 0 12px 0 19px;
+  background: var(--bg-app);
   border-bottom: 1px solid var(--line);
   min-width: 0;
 }
@@ -73,24 +83,20 @@
 .view-switch {
   display: inline-flex;
   flex: none;
-  padding: 2px;
-  gap: 2px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-s);
-  background: var(--bg-app);
+  gap: 4px;
 }
 
 .view-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 11px;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
   color: var(--fg-faint);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   transition:
@@ -110,7 +116,7 @@
 .view-btn[aria-pressed="true"] {
   background: var(--bg-raised);
   color: var(--fg-strong);
-  box-shadow: 0 0 0 1px var(--line-strong);
+  border-radius: var(--radius-s);
 }
 
 /* 対話の最後に見せる時は、薄く現れる */
@@ -194,6 +200,29 @@
   min-height: 0;
 }
 
+.full-main.has-composer {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.full-main.has-composer .chat-entry {
+  border: 0;
+  background: var(--bg-app);
+  animation: none;
+}
+.chat-entry .chat-compose { padding: 10px 22px 16px; }
+.chat-entry .composer {
+  width: min(100%, 840px);
+  margin-inline: auto;
+  flex-direction: row;
+  align-items: center;
+  padding: 8px 10px 8px 16px;
+  background: var(--bg-card);
+}
+.chat-entry .composer textarea { min-width: 0; font-size: 14px; }
+.chat-entry .composer-foot { flex: none; gap: 12px; }
+.chat-entry .composer-target { max-width: 260px; }
+.chat-entry .composer-hint { display: none; }
+.chat-entry .composer:focus-within .composer-hint { display: block; }
 .full-main.full-width {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);

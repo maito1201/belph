@@ -1,0 +1,33 @@
+.previous-decision {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+.previous-decision blockquote {
+  margin: 3px 0;
+  border-inline-start: 2px solid var(--line-strong);
+  padding-inline-start: 10px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  text-wrap: pretty;
+}
+.previous-decision summary {
+  width: fit-content;
+  cursor: pointer;
+  margin-top: 3px;
+}
+.previous-decision summary:hover { color: var(--fg-strong); }
+.previous-decision details[open] {
+  margin-block: 4px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--line);
+}
+.previous-decision details[open] summary { margin-bottom: 5px; }
+.mini-approval__input .previous-decision { font-size: 12px; }
+@media (prefers-reduced-motion: no-preference) {
+  .previous-decision details[open] blockquote { animation: reveal-decision 160ms ease-out; }
+}
+@keyframes reveal-decision {
+  from { opacity: .4; transform: translateY(-3px); }
+}

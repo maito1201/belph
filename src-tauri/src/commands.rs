@@ -23,7 +23,7 @@ pub fn build_snapshot(core: &Core) -> anyhow::Result<Snapshot> {
     let settings = core.store.get_settings()?;
     Ok(Snapshot {
         tasks: core.board_cards()?,
-        approvals: core.store.pending_approvals()?,
+        approvals: core.approvals.pending(core)?,
         chat: core.store.list_chat(CHAT_LIMIT)?,
         sessions: core.sessions.lock().unwrap().clone(),
         engine: EngineState { secretary_busy: core.secretary.is_busy(), ..core.engine.lock().unwrap().clone() },
@@ -45,8 +45,7 @@ pub fn apply_settings_patch(core: &Core, mut patch: SettingsPatch) -> anyhow::Re
         let error = core.env.agent_command(settings.agent_provider).err().map(|e| format!("{e:#}"));
         let old_error = core.env.agent_command(previous.agent_provider).err().map(|e| format!("{e:#}"));
         core.update_engine(|engine| {
-            engine.rate_limit_utilization = None;
-            engine.rate_limit_expires_at = None;
+            engine.clear_rate_limit();
             engine.worker_waits.clear();
             engine.startup_waits.clear();
             if error.is_some() || engine.last_error == old_error || engine.last_error.as_deref().is_some_and(|e| e.starts_with("アシスタント") || e.starts_with(startup_agent::ERROR_PREFIX)) {
@@ -55,6 +54,9 @@ pub fn apply_settings_patch(core: &Core, mut patch: SettingsPatch) -> anyhow::Re
         });
     }
     core.emit_settings();
+    if settings.agent_provider != previous.agent_provider {
+        core.emit_tasks();
+    }
     if provider_selected {
         core.startup_agent_check.send_replace(false);
     }
@@ -74,6 +76,10 @@ pub fn apply_workflow(core: &Core, wf: Option<crate::workflow::Workflow>) -> any
             crate::workflow::default_workflow()
         }
     };
+    let flat = saved.flatten()?;
+    core.update_engine(|engine| engine.refresh_resume_limit(&flat));
+    // 停止時に保存した使用率にも、変更後の再開条件を反映する。
+    core.emit_tasks();
     // 前の図で止まっていた新着も、新しい図に流し直す
     core.store.note_all_arrivals()?;
     core.sink.emit(crate::events::WORKFLOW_CHANGED, serde_json::json!(saved));
@@ -139,9 +145,12 @@ pub async fn decide_approval(
     allow: bool,
     message: Option<String>,
     repeat_read: Option<bool>,
+    compare_read_id: Option<String>,
 ) -> CmdResult<()> {
     let core = core.inner();
-    if repeat_read == Some(true) {
+    if let Some(grant_id) = compare_read_id.filter(|_| !allow) {
+        core.approvals.decide_with_comparison(core, &id, false, message, repeat_read == Some(true), Some(&grant_id))
+    } else if repeat_read == Some(true) {
         core.approvals.decide_scoped(core, &id, allow, message, true)
     } else {
         core.approvals.decide(core, &id, allow, message)
@@ -154,6 +163,30 @@ pub async fn revoke_read(core: State<'_, SharedCore>, task_id: i64, grant_id: St
 }
 
 #[tauri::command]
+pub async fn schedule_resume_once(
+    core: State<'_, SharedCore>, task_id: i64, updated_at: String, reset_at: Option<i64>, replace_at: Option<String>,
+) -> CmdResult<()> {
+    if let Some(old) = replace_at {
+        let reset = reset_at.ok_or("利用枠の更新時刻を確認してください")?;
+        crate::store::resume_once::reschedule(core.inner(), task_id, &updated_at, &old, reset).map_err(to_msg)
+    } else {
+        crate::store::resume_once::schedule(core.inner(), task_id, &updated_at, reset_at).map_err(to_msg)
+    }
+}
+
+#[tauri::command]
+pub async fn schedule_resumes_once(
+    core: State<'_, SharedCore>, items: Vec<crate::store::resume_once::ResumeItem>, reset_at: i64,
+) -> CmdResult<()> {
+    crate::store::resume_once::schedule_many(core.inner(), items, reset_at).map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn cancel_resume_once(core: State<'_, SharedCore>, task_id: i64, at: String) -> CmdResult<()> {
+    crate::store::resume_once::cancel(core.inner(), task_id, &at).map_err(to_msg)
+}
+
+#[tauri::command]
 pub async fn get_task_effort(core: State<'_, SharedCore>) -> CmdResult<Vec<TaskEffort>> {
     let core = core.inner().clone();
     tokio::task::spawn_blocking(move || core.store.task_effort()).await.map_err(|e| e.to_string())?.map_err(to_msg)
@@ -161,7 +194,21 @@ pub async fn get_task_effort(core: State<'_, SharedCore>) -> CmdResult<Vec<TaskE
 
 #[tauri::command]
 pub async fn get_task_events(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<Vec<TaskEvent>> {
-    core.store.events_with_replies(task_id, TASK_EVENTS_LIMIT, true).map_err(to_msg)
+    core.store.display_events(task_id, TASK_EVENTS_LIMIT).map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn get_task_workspace(core: State<'_, SharedCore>, task_id: i64) -> CmdResult<Option<crate::ticket_workspace::TaskWorkspace>> {
+    let core = core.inner().clone();
+    tokio::task::spawn_blocking(move || crate::ticket_workspace::view(&core,task_id))
+        .await.map_err(|e| e.to_string())?.map_err(to_msg)
+}
+
+#[tauri::command]
+pub async fn start_ticket(core: State<'_, SharedCore>, task_id: i64, updated_at: String, message: String, workspace: Option<crate::ticket_workspace::TaskWorkspace>) -> CmdResult<()> {
+    let core = core.inner().clone();
+    tokio::task::spawn_blocking(move || orchestrator::start_ticket(&core,task_id,&updated_at,&message,workspace.as_ref()))
+        .await.map_err(|e| e.to_string())?.map_err(to_msg)
 }
 
 /// チケットの仕事で加わったコード差分。git を動かすので別スレッドで計算する
@@ -214,13 +261,25 @@ pub async fn move_task(core: State<'_, SharedCore>, task_id: i64, before_id: Opt
 }
 
 #[tauri::command]
-pub async fn message_task(core: State<'_, SharedCore>, task_id: i64, message: String, target: orchestrator::MessageTarget, decision: Option<String>, guide: Option<String>) -> CmdResult<()> {
-    orchestrator::message_to_target(core.inner(), task_id, message, target, decision.as_deref(), guide.as_deref()).await.map_err(to_msg)
+pub async fn message_task(core: State<'_, SharedCore>, task_id: i64, message: String, target: orchestrator::MessageTarget, decision: Option<String>, guide: Option<String>, review: Option<crate::taskdiff::DiffReview>) -> CmdResult<()> {
+    orchestrator::message_with_review(core.inner(), task_id, message, target, decision.as_deref(), guide.as_deref(), review).await.map_err(to_msg)
 }
 
 #[tauri::command]
 pub async fn acknowledge_delivery_issue(core: State<'_, SharedCore>, task_id: i64, event_id: i64) -> CmdResult<()> {
-    core.store.acknowledge_delivery_issue(task_id, event_id).map_err(to_msg)?;
+    {
+        // 復元元を確認してから再開を登録するまでの間に既読にしない。
+        let lock = core.runs.report_lock(task_id);
+        let _guard = lock.lock().unwrap();
+        core.store.acknowledge_delivery_issue(task_id, event_id).map_err(to_msg)?;
+    }
+    core.emit_tasks();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn acknowledge_file_difference(core: State<'_, SharedCore>, task_id: i64, instruction_id: i64) -> CmdResult<()> {
+    core.store.acknowledge_file_difference(task_id, instruction_id).map_err(to_msg)?;
     core.emit_tasks();
     Ok(())
 }
@@ -279,8 +338,14 @@ pub async fn update_settings(core: State<'_, SharedCore>, patch: SettingsPatch) 
 
 /// "mini" | "full"
 #[tauri::command]
-pub fn set_mode(app: tauri::AppHandle, mode: String) -> CmdResult<()> {
-    windows::set_mode(&app, &mode).map_err(to_msg)
+pub fn set_mode(app: tauri::AppHandle, mode: String, task_id: Option<i64>) -> CmdResult<()> {
+    windows::set_mode_for_ticket(&app, &mode, task_id).map_err(to_msg)
+}
+
+#[tauri::command]
+pub fn take_ticket_request(window: tauri::WebviewWindow, request: State<'_, windows::TicketRequest>) -> Option<i64> {
+    if window.label() != windows::MAIN { return None; }
+    request.take()
 }
 
 /// ミニ表示の大きさを中身に合わせる（右下を基準に）

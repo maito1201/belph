@@ -129,7 +129,7 @@ describe("初期設定の最初の拍", () => {
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(log()).toHaveTextContent("はじめまして、Belph です。");
     expect(button(/^はじめる/)).toBeInTheDocument();
-    expect(screen.getByText("待機中")).toBeInTheDocument();
+    expect(screen.queryByText("待機中")).toBeNull();
   });
 
   it("「はじめる」で、発言とボタンが消えてから次の拍が出る。章の行に今の章が出る", async () => {
@@ -235,7 +235,7 @@ describe("拍の移動", () => {
     fireEvent.click(within(screen.getByRole("navigation", { name: "章" })).getByRole("button", { name: "自走方針" }));
     await settle();
     expect(probe.ob.beat.id).toBe("6");
-    expect(log()).toHaveTextContent("2つめは自走方針です。");
+    expect(log()).toHaveTextContent("自分で判断したい作業は、あとからでも追加できます。");
     // 場面が入れ替わったら、前の場面の会話は出さない
     expect(log()).not.toHaveTextContent("3つめはオートメーションです。");
   });
@@ -573,7 +573,7 @@ describe("裏で先に取る物", () => {
     expect(probe.ob.beat.id).toBe("7");
     expect(probe.ob.shown.settings.autoPrompts.autonomy).toContain(line);
     expect(probe.ob.changed).toEqual([{ kind: "policy", line, op: "added" }]);
-    expect(log()).toHaveTextContent("さっき聞いた、本番のデータは自分でやる、を1行足しました。ほかに変えたい所はありますか？");
+    expect(log()).toHaveTextContent("本番データの操作は人に任せる方針にしました。ほかに変更はありますか？");
     expect(probe.ob.turn).toBe("ask");
   });
 
@@ -592,7 +592,7 @@ describe("裏で先に取る物", () => {
     await tick();
     fireEvent.keyDown(document.body, { key: "Enter" });
     expect(probe.ob.turn).toBe("read");
-    expect(button("質問・修正を頼む")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "質問・修正を頼む" })).toBeNull();
     press(/^次へ/);
     expect(probe.ob.beat.id).toBe("3");
     expect(probe.ob.turn).toBe("talk");
@@ -684,7 +684,7 @@ describe("読む拍の質問", () => {
 describe("変更の対話", () => {
   it("困りごとを聞き、応答で変わった所の場面と章を出す。次の問いに戻り、「もう無い」で終える", async () => {
     const { client, probe, onDone } = await open({ mode: "edit" });
-    expect(log()).toHaveTextContent("何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。");
+    expect(log()).toHaveTextContent("何を変えたいですか？");
     expect(probe.ob.turn).toBe("ask");
     expect(probe.ob.scene).toBe("four");
     const chapters = screen.getByRole("navigation", { name: "章" });
@@ -703,7 +703,7 @@ describe("変更の対話", () => {
 
     type("テストの無い変更が、レビューを通ってしまう");
     expect(callsOf(client, "onboardingSay")).toEqual([
-      ["edit", "何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。\n上の項目を押すと、自分の手で直すこともできます。", "テストの無い変更が、レビューを通ってしまう"],
+      ["edit", "何を変えたいですか？", "テストの無い変更が、レビューを通ってしまう"],
     ]);
     await settle();
     expect(probe.ob.turn).toBe("read");

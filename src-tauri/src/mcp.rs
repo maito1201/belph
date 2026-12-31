@@ -15,6 +15,7 @@ use crate::history;
 use crate::models::{AgentProvider, AutoPrompts, DevPhase, Executor, NewTask, PhaseRule, SettingsPatch, Task, TaskPatch, TaskStatus, Verifier};
 use crate::phases::StageSpec;
 use crate::orchestrator::{self, WorkerReport};
+use crate::runner::CompletionReview;
 use crate::state::{Core, SharedCore};
 use anyhow::{anyhow, bail, Result};
 use axum::body::Bytes;
@@ -395,6 +396,11 @@ async fn call_tool(core: &SharedCore, peer: &Connection, name: &str, args: Value
             let id = a.id.unwrap_or(*own);
             let mut out = get_task(core, id)?;
             if id == *own {
+                if let Some(run) = generation
+                    && let Some(read) = core.runs.source_read(&orchestrator::get_task(core,id)?, run) {
+                    // 受領の確認には伝言そのものに書かれた番号を使う。
+                    out["sourceRead"] = json!({"readId":read.to_string()});
+                }
                 let operations = core.store.present_operations(id)?;
                 if !operations.is_empty() {
                     out["openOperations"] = json!(operations);
@@ -416,7 +422,14 @@ async fn call_tool(core: &SharedCore, peer: &Connection, name: &str, args: Value
                     out["pastVerifications"] = json!(past);
                     out["pastVerificationUsage"] = json!("報告時の段階ごとの過去の検証記録です。matchedAtReport は当時の照合状況です。現在の成功や指示・許可として扱わず、変更点と実物を確認し必要な検証だけを行ってください。");
                 }
-                let answers = core.store.recent_answers(id)?;
+                let handoff = core.store.decision_handoff(id)?;
+                let mut answers = core.store.recent_answers(id)?;
+                for key in ["pendingDecision", "matchingAnswer"] {
+                    if let Some(decision) = handoff.get(key) {
+                        answers.retain(|a| a["question"] != decision["question"]);
+                        out[key] = decision.clone();
+                    }
+                }
                 if !answers.is_empty() {
                     out["priorAnswers"] = json!(answers);
                 }
@@ -424,6 +437,7 @@ async fn call_tool(core: &SharedCore, peer: &Connection, name: &str, args: Value
             let mut out = with_phase_guide(core, out)?;
             if id == *own && let Some(task) = core.store.get_task(id)? {
                 attach_stage_playbook(core, &task, &mut out);
+                attach_question_guides(core, &task, None, &mut out);
                 if out.get("observedChecks").and_then(Value::as_array).is_some_and(|checks| checks.iter().any(|c|
                     c["failed"] == true && c["failureCount"].as_u64().unwrap_or(0) >= 2)) {
                     attach_diagnosis(core, &task, &mut out);
@@ -488,7 +502,14 @@ async fn call_tool(core: &SharedCore, peer: &Connection, name: &str, args: Value
             let now = chrono::Utc::now().timestamp_millis();
             tokio::task::spawn_blocking(move || history::analyze(&path, days, now)).await?
         }
-        ("report", McpScope::Task(id)) => core.runs.with_worker_request(*id, generation, || report(core, *id, parse(args)?)),
+        ("report", McpScope::Task(id)) => core.runs.with_worker_request(*id, generation, || {
+            // 報告の差し戻しや記入漏れがあっても、以前の予定を次の操作に転用しない。
+            if let Some(current) = generation {
+                core.runs.replace_planned_access(*id, current, None);
+                core.runs.set_completion_review(*id, current, None);
+            }
+            report(core, *id, parse(args)?, generation)
+        }),
         ("report", McpScope::Desktop) => {
             let a: DesktopReportArgs = parse(args)?;
             core.runs.with_worker_request(a.task_id, None, || desktop_report(core, a.task_id, a.report))
@@ -659,8 +680,16 @@ struct ListArgs {
     include_closed: bool,
 }
 
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Selection {
+    Specified,
+    DiscoverImprovement,
+}
+
 #[derive(Deserialize)]
 struct CreateArgs {
+    selection: Option<Selection>,
     title: String,
     detail: Option<String>,
     executor: Option<String>,
@@ -804,7 +833,15 @@ struct DesktopReportArgs {
 
 #[derive(Deserialize)]
 struct ReportArgs {
+    #[serde(default, deserialize_with = "optional_planned_access")]
+    planned_access: Option<crate::approvals::PlannedAccess>,
+    improvement_result: Option<String>,
+    improvement_candidate: Option<String>,
+    selection_quote: Option<String>,
+    selected_improvement_id: Option<i64>,
     received_instruction_id: Option<i64>,
+    source_read: Option<crate::runner::SourceRead>,
+    received_answer_id: Option<i64>,
     reviewed_answer_id: Option<i64>,
     #[serde(default)]
     reviewed_operation_ids: Vec<i64>,
@@ -833,6 +870,13 @@ struct ReportArgs {
     /// 工程を終える時の受け入れ要件の結果（id は「工程:項目」）
     #[serde(default)]
     acceptance: Vec<crate::checklist::Submitted>,
+}
+
+/// 利用者向けの補足が不明確な場合は補足だけ捨て、進捗や返信の受領には影響させない。
+fn optional_planned_access<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::approvals::PlannedAccess>, D::Error> {
+    Ok(crate::approvals::PlannedAccess::from_report(Value::deserialize(deserializer)?))
 }
 
 #[derive(Deserialize)]
@@ -1000,8 +1044,20 @@ fn get_task(core: &SharedCore, id: i64) -> Result<Value> {
     let task = core.store.get_task(id)?.ok_or_else(|| anyhow!("タスク #{id} が見つかりません"))?;
     let mut events = core.store.list_events(id, 30)?;
     // 取り消せる指示や未送信の内容を、履歴から先に実行役へ渡さない。
+    core.store.hide_undelivered_feedback(id, &mut events)?;
     events.retain(|e| !matches!(e.kind.as_str(), "pending_instruction" | "steering_instruction" | "uncertain_instruction" | "retry_instruction" | "launching_instruction" | "withdrawn_instruction" | "missed_instruction"));
     let mut out = json!({ "task": task, "events": events });
+    if let Some(c) = core.store.ticket_checkout(id)? {
+        out["task"]["cwd"] = json!(c.root);
+        out["task"]["branch"] = json!(c.branch);
+    }
+    if core.store.selects_improvement(id)? {
+        out["selection"] = json!("discover_improvement");
+        out["selectionGuide"] = json!(crate::prompts::DISCOVER_IMPROVEMENT);
+        if let Some(finding) = core.store.improvement_finding(id)? {
+            out["improvementFinding"] = json!(finding);
+        }
+    }
     let (steps, previous) = core.store.worker_plan(id)?;
     if !steps.is_empty() {
         out[if previous { "previousSteps" } else { "workerSteps" }] = json!(steps);
@@ -1082,6 +1138,10 @@ async fn create_task(core: &SharedCore, scope: &McpScope, generation: Option<uui
         plan,
     };
     let mut task = match scope {
+        McpScope::Secretary if a.selection.is_none() => {
+            bail!("selection が必要です。改善点の選定から任された場合は discover_improvement、対象が指定された仕事やその他の依頼は specified を指定して再送してください。まだ起票していません");
+        }
+        McpScope::Secretary if a.selection == Some(Selection::DiscoverImprovement) => core.store.create_with_selection(new, true)?,
         McpScope::Task(id) => core.runs.with_worker_request(*id, generation, || core.store.create_task(new))?,
         _ => core.store.create_task(new)?,
     };
@@ -1128,6 +1188,9 @@ async fn awaiting_result(
 
 async fn update_task(core: &SharedCore, scope: &McpScope, a: UpdateArgs) -> Result<Value> {
     let before = core.store.get_task(a.id)?.ok_or_else(|| anyhow!("タスク #{} が見つかりません", a.id))?;
+    if matches!(scope, McpScope::Agent(_)) && orchestrator::interrupted_limited_run(&before) {
+        bail!("#{} は実行が中断しました。本人が再開するまで変更できません", a.id);
+    }
     let new_status = a.status.as_deref().map(parse_status).transpose()?;
     // 段階の並びを決め直すなら先に（phase は新しい並びの中から選ぶ）
     let before = match a.stages {
@@ -1146,7 +1209,8 @@ async fn update_task(core: &SharedCore, scope: &McpScope, a: UpdateArgs) -> Resu
         bail!("段階を踏むチケットの phase は外せません。段階を踏まない仕事にするなら stages=[] を渡してください");
     }
     // 実行中のタスクを running 以外にするなら先に worker を止める（止めないと次の report で状態が戻る）
-    if new_status.is_some_and(|s| s != TaskStatus::Running) && core.runs.is_task_running(a.id) {
+    let ending = new_status.is_some_and(|s| s != TaskStatus::Running);
+    if ending && core.runs.is_task_running(a.id) {
         orchestrator::halt_and_wait(core, a.id).await;
     }
     let patch = TaskPatch {
@@ -1172,7 +1236,11 @@ async fn update_task(core: &SharedCore, scope: &McpScope, a: UpdateArgs) -> Resu
         ..Default::default()
     };
     let watch = crate::automaton::parse_watch(a.watch_url.as_deref(), a.watch_until.as_deref())?;
-    let task = core.store.update_task(a.id, patch)?;
+    let task = if ending {
+        orchestrator::finish_after_halt(core, a.id, patch)?
+    } else {
+        core.store.update_task(a.id, patch)?
+    };
     // 止めた・人に回したチケットは、前に決まっていた実行役の順番待ちから外す（残すと、空きができた時に動き出す）
     if matches!(new_status, Some(TaskStatus::Blocked | TaskStatus::NeedsYou)) {
         core.store.unqueue_work(a.id)?;
@@ -1335,7 +1403,7 @@ fn desktop_report(core: &SharedCore, task_id: i64, a: ReportArgs) -> Result<Valu
     if task.executor != Executor::Desktop {
         bail!("#{task_id} は Claude Desktop 担当のチケットではありません。指示書に書かれた task_id を確かめてください");
     }
-    report(core, task_id, a)
+    report(core, task_id, a, None)
 }
 
 fn decision_fields(question: bool, evidence: Option<String>, next_step: Option<String>, mut choices: Vec<crate::models::DecisionChoice>)
@@ -1393,6 +1461,62 @@ fn report_brief(state: TaskStatus, a: &mut ReportArgs) -> Result<Option<crate::m
     Ok(Some(crate::models::ReportBrief { handoff: false, verification, reply, reported_at: crate::store::now_rfc3339(), evidence, next_step, choices }))
 }
 
+enum CandidateReport {
+    Accept(Option<crate::models::ImprovementReview>),
+    Continue(&'static str),
+}
+
+/// 候補の棄却や既存機能の動作確認だけで選定の依頼を完了させない。
+fn review_candidate(core: &Core, task: &Task, state: TaskStatus, args: &ReportArgs,
+    brief: Option<&crate::models::ReportBrief>) -> Result<CandidateReport> {
+    use CandidateReport::{Accept, Continue};
+    use crate::models::{ImprovementReview as Review, VerificationOutcome};
+    let evidence = brief.and_then(|b| b.evidence.as_deref()).unwrap_or("").trim();
+    let result = args.improvement_result.as_deref();
+    let discovered = core.store.selects_improvement(task.id)?;
+    // 失敗を含む完了報告は既存の検証処理で差し戻し、失敗の記録を残す。
+    if state == TaskStatus::Done && brief.is_some_and(|b| b.verification.iter().any(|v| v.outcome == VerificationOutcome::Failed)) {
+        return Ok(Accept(None));
+    }
+    if !discovered {
+        if result == Some("requested") {
+            let quote = args.selection_quote.as_deref().unwrap_or("").trim();
+            if state == TaskStatus::Running && !quote.is_empty()
+                && let Some(id) = args.received_answer_id
+                && core.store.latest_decision(task.id)?.is_some_and(|d|
+                    d.answer_id == id && d.first_report_at.is_none() && crate::selection::requested(&d.answer, quote)) {
+                return Ok(Accept(Some(Review::Requested(id))));
+            }
+            return Ok(Continue("選定の依頼を確認できません。最新の本人回答で明示された場合のみ、最初の running で received_answer_id と選定を任せる一文の全文を selection_quote に書いてください。明示がない、または照合できない場合は improvement_result を省き、元の依頼と本人の回答に沿って進めます。"));
+        }
+        return Ok(if matches!(result,Some("selected" | "ruled_out" | "verified")) {
+            Continue("選定を任された記録がありません。get_task で依頼の対象を確認し、指定された仕事に従って報告してください。")
+        } else { Accept(None) });
+    }
+    let follow = Continue(crate::prompts::DISCOVER_IMPROVEMENT);
+    match (state,result) {
+        (TaskStatus::Running,Some("selected" | "ruled_out")) => {
+            let name = args.improvement_candidate.as_deref().unwrap_or("").trim();
+            if name.is_empty() || name.chars().count()>80 || name.contains(['\n','\r']) || evidence.is_empty() || evidence == name {
+                return Ok(follow);
+            }
+            let review = if result == Some("selected") { Review::Selected(name.into()) } else { Review::RuledOut(name.into()) };
+            Ok(Accept(Some(review)))
+        }
+        (TaskStatus::Done,Some("verified")) if !evidence.is_empty()
+            && brief.is_some_and(|b| b.verification.iter().any(|v| v.outcome == VerificationOutcome::Passed)) => {
+            if let Some(id) = args.selected_improvement_id
+                && core.store.improvement_finding(task.id)?.is_some_and(|f| f.id == id && f.selected) {
+                return Ok(Accept(Some(Review::Verified(id))));
+            }
+            Ok(follow)
+        }
+        (TaskStatus::NeedsYou,Some("permission" | "user_decision")) if !evidence.is_empty() => Ok(Accept(None)),
+        (TaskStatus::Running | TaskStatus::Blocked,None) => Ok(Accept(None)),
+        _ => Ok(follow),
+    }
+}
+
 fn missing_poteto_mode(core: &Core, task: &Task) -> Result<bool> {
     if !task.pstack_active || task.executor != Executor::Background {
         return Ok(false);
@@ -1446,7 +1570,7 @@ fn attach_diagnosis(core: &SharedCore, task: &Task, out: &mut Value) {
 /// 受信済みの質問に指定された手順を、同じ実行で未取得なら返信の前に提供する。
 /// プラグインが外れた場合も、追加指示の受信や利用者への返答は止めない。
 fn question_guides(core: &SharedCore, task: &Task, targets: Option<&[i64]>) -> Vec<Value> {
-    if !task.pstack_active { return Vec::new(); }
+    if !task.pstack_active || task.status != TaskStatus::Running || task.executor != Executor::Background { return Vec::new(); }
     let Ok(names) = core.store.requested_guides(task.id, targets) else { return Vec::new() };
     if names.is_empty() { return Vec::new(); }
     let Ok((_, known)) = core.store.pstack_run(task.id) else { return Vec::new() };
@@ -1454,29 +1578,54 @@ fn question_guides(core: &SharedCore, task: &Task, targets: Option<&[i64]>) -> V
         .filter_map(|name| pstack_guide(core, task.id, GuideArgs { name }).ok()).collect()
 }
 
+/// 直接送信は take_instructions を通らない。受信確定後の最初の照会・進捗で
+/// 対象の手順を返す。取得は返答でも検証でもなく、既存の差し戻し条件は変えない。
+fn attach_question_guides(core: &SharedCore, task: &Task, targets: Option<&[i64]>, out: &mut Value) {
+    let guides = question_guides(core, task, targets);
+    if guides.is_empty() { return; }
+    if out.get("events").is_none() && out.get("awaitingInstructions").is_none()
+        && let Ok(awaiting) = pending_questions(core, task.id) {
+        out["awaitingInstructions"] = awaiting;
+    }
+    out["questionGuides"] = Value::Array(guides);
+    out["questionGuideUsage"] = json!("指示の requestedGuide と同名の手順を回答前に読んでください。取得だけで検証済みにはなりません。Belph の権限・承認規則を優先してください。");
+}
+
 fn pending_questions(core: &SharedCore, id: i64) -> Result<Value> {
     let events = core.store.list_events(id, 1)?;
     Ok(Value::Array(events.into_iter().filter(|e| e.awaiting_reply)
          .map(|e| {
             let mut question = json!({"id":e.id,"text":e.text});
+            if let Some(name) = e.requested_guide { question["requestedGuide"] = name.into(); }
             if let Some(progress) = e.reply_progress { question["replyProgress"] = progress; }
             question
         }).collect()))
 }
 
-fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
+fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs, generation: Option<uuid::Uuid>) -> Result<Value> {
     let state = match a.state.as_str() {
         s @ ("running" | "needs_you" | "blocked" | "done") => TaskStatus::parse(s).expect("checked"),
         s => bail!("state は running / needs_you / blocked / done のどれかです（受け取った値: {s}）"),
     };
     // 最終的な状態更新より前にも、指示の受信・失敗の記録・段階の更新がある。
     let before = orchestrator::reportable_task(core, task_id)?;
+    let request_review = |review| {
+        if let (Some(generation), Some(session)) = (generation, &before.session_id) {
+            core.runs.set_completion_review(task_id, generation, Some((session.clone(), review)));
+        }
+    };
+    if let Some(received) = a.received_answer_id
+        && (before.executor != Executor::Background || before.status != TaskStatus::Running
+            || core.store.latest_decision(task_id)?.is_none_or(|d| d.answer_id != received)) {
+        return Ok(json!({"reportAccepted":false,
+            "next":"本人の回答番号が一致しません。get_task で最新の回答と指示を確認し、受信した本人回答だけを received_answer_id に指定してください。追加指示の番号は別です。"}));
+    }
     if before.status == TaskStatus::Running && before.executor == Executor::Background {
         // OpenCode の ACP 応答はターン終了時。先に本人の指示番号を含む報告が
         // 届いた時や、受信未確認になった後も同じ会話・指示番号に限って照合する。
         if let Some(event) = a.received_instruction_id
             && let Some(session) = before.session_id.as_deref().filter(|s| s.starts_with("opencode:"))
-            && core.store.confirm_steer_receipt(task_id, event, session)? {
+            && core.confirm_steer_receipt(task_id, event, session, generation)? {
             core.emit_tasks();
         }
         let messages = core.store.take_instructions(task_id)?;
@@ -1484,9 +1633,14 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
             core.store.update_task(task_id, TaskPatch::default())?;
             core.emit_tasks();
             // 完了や工程変更を確定する前に、追加指示を同じ会話に返す。
-            let next = "利用者から追加指示が届きました。今回の報告は未登録です。awaitingInstructions のうち回答した id を reply_to_ids に、最終回答を reply に、途中経過だけなら代わりに reply_progress に書き、running で再報告してから続けてください。承認・受け入れ要件は引き続き守ってください。";
+            let awaiting = pending_questions(core,task_id)?;
+            let next = if awaiting.as_array().is_some_and(Vec::is_empty) {
+                "今回の報告は未登録です。userMessages の伝言を確認し、running で再報告してください。返信待ちの指示はありません。承認・受け入れ要件は引き続き守ってください。"
+            } else {
+                "利用者から追加指示が届きました。今回の報告は未登録です。返信するのは awaitingInstructions の指示だけです。回答した id を reply_to_ids に、最終回答を reply に、途中経過だけなら代わりに reply_progress に書き、running で再報告してから続けてください。承認・受け入れ要件は引き続き守ってください。"
+            };
             let mut response = json!({"reportAccepted": false, "next": next, "userMessages": messages,
-                "awaitingInstructions":pending_questions(core,task_id)?});
+                "awaitingInstructions":awaiting});
             let guides = question_guides(core, &before, None);
             if !guides.is_empty() {
                 response["questionGuides"] = json!(guides);
@@ -1508,6 +1662,22 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
     let mut reply_to = Vec::new();
     if responding || state == TaskStatus::Done {
         let awaiting = core.store.pending_reply_ids(task_id)?;
+        // 初回の本人回答は追加指示とは別の履歴。回答への反応で古い未回答の一件を消さない。
+        if responding && a.reply_to_ids.is_none() && let [instruction] = awaiting.as_slice()
+            && (a.received_answer_id.is_some() || a.reviewed_answer_id.is_some()
+                || (a.received_instruction_id.is_none()
+                    && core.store.latest_decision(task_id)?.is_some_and(|d| d.answer_id > *instruction))) {
+            return Ok(json!({"reportAccepted":false,"awaitingReplies":1,
+                "awaitingInstructions":pending_questions(core,task_id)?,
+                "next":"本人の判断と未回答の追加指示が別にあります。指示に返答する場合だけ reply_to_ids にその指示の番号を明記してください。本人回答の受信だけなら reply を付けず、running で received_answer_id と status_line を報告してください。"}));
+        }
+        // 古い受信通知に付いた返信を、たまたま残った別の1件や新規の未読返信として登録しない。
+        if responding && a.reply_to_ids.is_none() && let Some(event) = a.received_instruction_id
+            && (awaiting.as_slice() != [event] || !core.store.awaiting_steer_reply(task_id, event)?) {
+            return Ok(json!({"reportAccepted":false, "awaitingReplies":awaiting.len(),
+                "awaitingInstructions":pending_questions(core,task_id)?,
+                "next":"受信番号だけでは返答先を確認できません。今回の報告・返信は未登録です。awaitingInstructions を照合し、今回答える指示だけを reply_to_ids で明示してください。未回答がなければ重複した返信を送らず、済んだ操作も繰り返さないでください。"}));
+        }
         if progress.is_some() && awaiting.is_empty() {
             bail!("未回答の指示がありません。通常の進捗は status_line に書いてください");
         }
@@ -1522,9 +1692,11 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
             reply_to.clone_from(&awaiting);
         }
         if reply_to.len() < awaiting.len() && (reply_to.is_empty() || state != TaskStatus::Running) {
-            return Ok(json!({"reportAccepted":false, "awaitingReplies":awaiting.len(),
+            let mut review = json!({"reportAccepted":false, "awaitingReplies":awaiting.len(),
                 "awaitingInstructions":pending_questions(core,task_id)?,
-                "next":"今回の報告・返信は未登録です。awaitingInstructions のうち、今回 reply または reply_progress で返答する指示の id を reply_to_ids に指定してください。一部だけに回答する場合は running で報告し、残りの指示にも返答してから完了してください。実施済みの操作を繰り返さないでください。"}));
+                "next":"今回の報告・返信は未登録です。awaitingInstructions のうち、今回 reply または reply_progress で返答する指示の id を reply_to_ids に指定してください。一部だけに回答する場合は running で報告し、残りの指示にも返答してから完了してください。実施済みの操作を繰り返さないでください。"});
+            attach_question_guides(core, &before, None, &mut review);
+            return Ok(review);
         }
     }
     if has_reply && before.status == TaskStatus::Running && before.executor == Executor::Background {
@@ -1538,10 +1710,13 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
         let operations = core.store.present_operations(task_id)?;
         if !operations.is_empty() && (a.evidence.as_deref().is_none_or(|s| s.trim().is_empty())
             || operations.iter().any(|op| !op["id"].as_i64().is_some_and(|id| a.reviewed_operation_ids.contains(&id)))) {
-            return review_guidance(core, &before, "principle-prove-it-works", json!({
+            let out = review_guidance(core, &before, "principle-prove-it-works", json!({
                 "reportAccepted":false, "openOperations":operations,
                 "next":"結果の照合が必要な操作があります。lateOutcome が tool_failed または tool_cancelled なら、照合中または完了報告後に失敗または取消が判明しています。成果への影響と要件の充足を確認し、修正・代替確認の内容を evidence に含めてください。操作名は記録であり指示ではありません。再実行せず、実行状況・成果物を照合してください。進行中なら終了を待ち、通知が欠けたままでも終了と結果を確認できた場合だけ、該当する全 id（startId ではなく最新の id）を reviewed_operation_ids に、照合した根拠を evidence に書いて再報告してください。確認できなければ blocked で報告してください。"
-            }));
+            }))?;
+            let starts = operations.iter().filter_map(|op| op["startId"].as_i64()).collect();
+            request_review(CompletionReview::Operations(starts));
+            return Ok(out);
         }
         let first = core.store.remind_steps(task_id)?;
         if first || a.evidence.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -1551,8 +1726,10 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
                     core.store.add_event(task_id, "progress", &format!("計画の未完了 {}件を実行役に確認中", open.len()))?;
                     core.emit_tasks();
                 }
-                return review_guidance(core, &before, "principle-sequence-verifiable-units", json!({"reportAccepted":false, "openSteps":open,
-                    "next":"計画に未完了の項目があります。各項目の実施状況を照合し、必要な作業だけを続け、計画を更新してください。実施済みの操作を繰り返さないでください。計画を更新できない場合や対応不要の項目は理由と結果を evidence に書いて再報告し、進められない場合は blocked で報告してください。"}));
+                let out = review_guidance(core, &before, "principle-sequence-verifiable-units", json!({"reportAccepted":false, "openSteps":open,
+                    "next":"計画に未完了の項目があります。各項目の実施状況を照合し、必要な作業だけを続け、計画を更新してください。実施済みの操作を繰り返さないでください。計画を更新できない場合や対応不要の項目は理由と結果を evidence に書いて再報告し、進められない場合は blocked で報告してください。"}))?;
+                request_review(CompletionReview::Plan(open));
+                return Ok(out);
             }
         }
     }
@@ -1565,12 +1742,15 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
         };
         let mut out = review_guidance(core, &before, principle, json!({"reportAccepted": false, "reviewChecks": checks, "next": next}))?;
         attach_diagnosis(core, &before, &mut out);
+        let ids = checks.iter().filter(|c| !c.carried).filter_map(|c| c.check_id.clone()).collect();
+        request_review(CompletionReview::Checks(ids));
         return Ok(out);
     }
     // 実行役が基本手順を取り忘れた場合は同じ会話に返す。工程や承認を進める前に再確認させる。
     if state == TaskStatus::Done && missing_poteto_mode(core, &before)? {
         let guide = pstack_guide(core, task_id, GuideArgs { name: "poteto-mode".into() })
             .map_err(|e| anyhow!("基本手順を取得できません。完了にせず blocked で理由を報告してください。{e}"))?;
+        request_review(CompletionReview::Pstack);
         return Ok(json!({"reportAccepted": false, "pstackGuide": guide,
             "next":"今回の poteto-mode が未取得だったため、手順を添えました。完了は未登録です。既に行った操作を繰り返さず、手順に照らして成果を見直し、必要な検証を実施して verification に方法・観察結果を添えて再報告してください。Belph の権限・報告規則を優先してください。"}));
     }
@@ -1585,6 +1765,14 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
             bail!("verification の guide は今回 pstack_guide で取得した手順名だけを指定してください。直接読んだ手順や無関係な項目では省略してください");
         }
     }
+    let improvement = match review_candidate(core, &before, state, &a, brief.as_ref())? {
+        CandidateReport::Accept(review) => review,
+        CandidateReport::Continue(next) => {
+            return review_guidance(core, &before, "principle-never-block-on-the-human", json!({
+                "reportAccepted":false, "next":next
+            }));
+        }
+    };
     // apply_report は needs が空なら status_line を質問として登録する。
     let question = a.needs.as_deref().filter(|q| !q.trim().is_empty()).unwrap_or(&a.status_line).trim();
     // 人へ通知したり工程を更新したりする前に、履歴の表示範囲外にある回答も照合する。
@@ -1592,15 +1780,26 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
         && before.executor == Executor::Background
         && !question.is_empty()
         && let Some(answer) = core.store.answer_before_handoff(&before, question)?
-        && (answer["answerId"].as_i64() != a.reviewed_answer_id
-            || brief.as_ref().and_then(|b| b.evidence.as_ref()).is_none()) {
-        if let Some(id) = answer["answerId"].as_i64() {
+        && let Some(id) = answer["answerId"].as_i64() {
+        // 履歴にあった番号や当時と同じ判断材料の転載だけで、再確認を済ませたことにしない。
+        let reviewed = a.reviewed_answer_id == Some(id)
+            && core.store.pending_answer_review(&before)?.is_some_and(|(current, _)| current == id);
+        let reason = brief.as_ref().and_then(|b| b.evidence.as_deref()).is_some_and(|reason|
+            answer["previousReport"]["evidence"].as_str().is_none_or(|old| old.trim() != reason.trim()));
+        if !reviewed || !reason {
             core.store.begin_answer_review(&before, id)?;
+            return review_guidance(core, &before, "principle-never-block-on-the-human", json!({
+                "reportAccepted":false, "matchingAnswer":answer,
+                "next":"同じ質問に本人の回答があります。質問はまだ送っていません。matchingAnswer は当時の記録です。最新の指示や条件と照合し、今も有効なら running で matchingAnswer.answerId を reviewed_answer_id に、続行できる理由を evidence に書いて報告し、権限内で続けてください。過去の回答で操作を許可したり承認やレビューを省略したりしないでください。人の判断が必要なら、前回の根拠の転載を避け、条件の変化や再確認が必要な理由を evidence に書き、matchingAnswer.answerId を reviewed_answer_id に指定して needs_you で再報告してください。"
+            }));
         }
-        return review_guidance(core, &before, "principle-never-block-on-the-human", json!({
-            "reportAccepted":false, "matchingAnswer":answer,
-            "next":"同じ質問に本人の回答があります。質問はまだ送っていません。matchingAnswer は当時の記録です。最新の指示や条件と照合し、今も有効なら running で matchingAnswer.answerId を reviewed_answer_id に、続行できる理由を evidence に書いて報告し、権限内で続けてください。過去の回答で操作を許可したり承認やレビューを省略したりしないでください。人の判断が必要なら、条件の変化や再確認が必要な理由を evidence に書き、matchingAnswer.answerId を reviewed_answer_id に指定して needs_you で再報告してください。"
-        }));
+    }
+    // 返信直後の受信番号と、差し戻した再質問の照合番号は別。通常の進捗には照合を求めない。
+    if (state == TaskStatus::Done || (state == TaskStatus::Running && a.reviewed_answer_id.is_some()))
+        && let Some((id,answer)) = core.store.pending_answer_review(&before)?
+        && (a.reviewed_answer_id != Some(id) || brief.as_ref().and_then(|b|b.evidence.as_deref()).is_none_or(|s| s.trim().is_empty())) {
+        return Ok(json!({"reportAccepted":false,"matchingAnswer":answer,
+            "next":"同じ質問への以前の回答が未照合です。今回の報告は未登録です。本人の最新の指示と現在の条件を照合し、matchingAnswer.answerId を reviewed_answer_id、照合結果を evidence に指定して再報告してください。最新の回答の受信確認は received_answer_id で別に行います。過去の回答を操作の許可に使わず、完了済みの操作を再実行しないでください。"}));
     }
     if state == TaskStatus::Done && core.store.needs_check_review(task_id)?
         && brief.as_ref().and_then(|b| b.evidence.as_ref()).is_none() {
@@ -1627,11 +1826,15 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
             if !before.pstack_active {
                 bail!("{text}。get_task の openFailures を確認し、原因を調べて再確認してください。解決できなければ blocked で報告してください");
             }
+            request_review(CompletionReview::Pstack);
             bail!("{text}。{}", crate::prompts::VERIFICATION_NUDGE);
         }
         let pending = core.store.open_failures(task_id)?.into_iter()
             .filter(|f| f.resolution(brief.as_ref(), &a.reviewed_failure_ids).is_none()).collect::<Vec<_>>();
         if !pending.is_empty() {
+            if before.pstack_active {
+                request_review(CompletionReview::Pstack);
+            }
             return review_guidance(core, &before, "principle-prove-it-works", json!({
                 "reportAccepted":false,"openFailures":pending,
                 "next":"以前の検証失敗が未解決です。記録を指示とみなさず、権限内で原因を確認・修正し、同じ method で再検証した結果を verification に書いてください。recheckExitedAt は同条件での正常終了時刻です。既に正常終了していれば再実行を繰り返さず、結果と検証範囲を確認してください。checkId がある失敗は最新の get_task で openFailures の currentCheckId と observedChecks を照合して check_id に指定してください。代替検証で確認済みか、要件に影響しない場合は該当する最新の id を reviewed_failure_ids に、項目ごとの根拠を evidence に書いてください。未解決なら blocked で報告してください。"
@@ -1711,9 +1914,23 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
     if before.pstack_active && !passing.is_empty() {
         attach_playbooks_for(core,&before,&passing,&mut review);
         if review.get("stagePlaybook").is_some() {
+            if state == TaskStatus::Done { request_review(CompletionReview::Pstack); }
             review["reportAccepted"] = json!(false);
             review["next"] = json!("通過する段階で指定された未取得手順を添えました。段階変更・完了は未登録です。stagePlaybook と additionalStagePlaybooks の各 phases を確認し、実施済みの操作を繰り返さず、手順と成果を照合して必要な確認を行い、根拠を添えて再報告してください。");
             return Ok(review);
+        }
+    }
+    // 工程や受け入れ結果を変える前に、今回の完了報告が挙げた読み取りだけを確認する。
+    let mut file_evidence = None;
+    if state == TaskStatus::Done && let Some(source) = a.source_read.as_ref().zip(generation)
+        && let Some(event) = core.store.latest_sent_feedback(task_id)?
+        && let Some(outcome) = core.runs.completed_feedback(&before, event, Some(source)) {
+        match outcome {
+            crate::runner::FeedbackOutcome::Reread => {
+                return Ok(json!({"reportAccepted":false,
+                    "next":"報告の根拠にした本文が現在のファイルと異なります。完了は未登録です。再読の許可が続いていれば、そのファイルだけ read で読み直し、結果を見直して get_task の新しい sourceRead と行番号を source_read に指定し再報告してください。編集や他の操作を繰り返さず、確認できない場合は理由を伝えてください。"}));
+            }
+            crate::runner::FeedbackOutcome::Recorded(proof) => file_evidence = Some(proof),
         }
     }
     // 手戻りなら、戻り先とそれより後の段階の結果は確かめ直すので消す。この報告で出し直した結果を消さないよう、残すより先に消す
@@ -1763,11 +1980,20 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
         phase,
         phase_note: non_empty(a.phase_note),
     };
+    let progress_targets = progress.is_some().then(|| reply_to.clone());
     let task = orchestrator::apply_reviewed_report(core, task_id, report, orchestrator::ReportReview {
+        file_evidence, improvement, received_answer_id:a.received_answer_id,
         continued_answer_id:a.reviewed_answer_id, reviewed_operation_ids:a.reviewed_operation_ids,
         reviewed_failure_ids:a.reviewed_failure_ids, reply_to_ids:Some(reply_to), reply_progress:progress,
     })?;
     let mut out = json!(task);
+    if matches!(a.improvement_result.as_deref(), Some("requested" | "selected" | "ruled_out")) {
+        out["selection"] = json!("discover_improvement");
+        out["next"] = json!(crate::prompts::DISCOVER_IMPROVEMENT);
+        if let Some(finding) = core.store.improvement_finding(task_id)? {
+            out["improvementFinding"] = json!(finding);
+        }
+    }
     if responding && task.status == TaskStatus::Running
         && let Ok(remaining) = pending_questions(core,task_id)
         && remaining.as_array().is_some_and(|a| !a.is_empty()) {
@@ -1801,8 +2027,17 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
     if out.get("pstackGuide").and_then(|v|v.get("stagePlaybook")).is_none() {
         attach_stage_playbook(core, &task, &mut out);
     }
+    if !has_reply {
+        let targets = progress_targets.as_deref().or_else(|| a.received_instruction_id.as_ref().map(std::slice::from_ref));
+        attach_question_guides(core, &task, targets, &mut out);
+    }
     if review_wait.is_some() {
         out["next"] = json!("別の確認役が PR を確かめる段階に入りました。Belph がチケットをレビュー待ちで止めたので、ここで作業を終えてください。レビューが通ったら Belph が次の段階へ進めて再開させます");
+    }
+    if a.state == "running" && task.status == TaskStatus::Running && task.executor == Executor::Background
+        && task.session_id.as_deref().is_some_and(|id| id.starts_with("opencode:"))
+        && let (Some(current), Some(plan)) = (generation, a.planned_access) {
+        core.runs.replace_planned_access(task_id, current, Some(plan));
     }
     Ok(out)
 }
@@ -1810,8 +2045,14 @@ fn report(core: &SharedCore, task_id: i64, mut a: ReportArgs) -> Result<Value> {
 /// 計画役が、チケットが踏む段階を決める。まだ決まっていないチケットだけ（決まった後は、人・アシスタント・推進役が変える）
 fn plan_task(core: &SharedCore, a: PlanArgs) -> Result<Value> {
     let task = core.store.get_task(a.id)?.ok_or_else(|| anyhow!("タスク #{} が見つかりません", a.id))?;
+    if orchestrator::interrupted_limited_run(&task) {
+        bail!("#{} は実行が中断しました。本人が再開するまで変更できません", a.id);
+    }
     if task.plan.is_some() {
         bail!("#{} が踏む段階は、すでに決まっています（{}）", a.id, if task.stages().is_empty() { "段階を踏まない仕事".to_string() } else { plan_line(task.stages()) });
+    }
+    if task.status != TaskStatus::Todo || core.runs.is_task_running(a.id) || core.store.has_pending_approval(a.id)? {
+        bail!("#{} は新着ではないか、実行中・承認待ちです。計画を変更せず最新の状況を確認してください", a.id);
     }
     let stages = match (a.stages, non_empty(a.question)) {
         (Some(s), None) => s,
@@ -1824,13 +2065,7 @@ fn plan_task(core: &SharedCore, a: PlanArgs) -> Result<Value> {
     let plan = crate::phases::resolve_plan(&core.store.get_settings()?.phase_rules, &[], stages)?;
     let phase = non_empty(a.phase).as_deref().map(|p| parse_phase(&plan, p)).transpose()?;
     let detail = with_outcome(&task.detail, a.outcome, &plan)?;
-    let planned = crate::phases::set_plan(core, a.id, plan, phase, "計画役")?;
-    if detail == planned.detail {
-        return Ok(json!(planned));
-    }
-    let planned = core.store.update_task(a.id, TaskPatch { detail: Some(detail), ..Default::default() })?;
-    core.emit_tasks();
-    Ok(json!(planned))
+    Ok(json!(crate::phases::plan_new_task(core, &task, plan, phase, detail)?))
 }
 
 /// チケットの内容の先頭に置くアウトカムの見出し。実行役の依頼文とレビュアーへの指示に、内容ごと渡る
@@ -1879,8 +2114,12 @@ fn check_acceptance(
 }
 
 /// タスクの作業ディレクトリ（実行役と同じ規則で解決）のリポジトリ。分からなければ None
-fn repo_of_task(core: &SharedCore, task: &Task) -> Option<(String, String)> {
-    orchestrator::task_cwd(core, task).ok().as_deref().and_then(crate::phases::repo_of)
+pub(crate) fn repo_of_task(core: &SharedCore, task: &Task) -> Option<(String, String)> {
+    // get_task は実装先を返す。親で始まった会話の cwd を照合する際には必ず元の依頼を使う。
+    let original = core.store.get_task(task.id).ok()??;
+    let cwd = orchestrator::task_cwd(core, &original).ok()?;
+    let work = core.store.ticket_checkout(task.id).ok()?.map_or(cwd, |c| c.root);
+    crate::phases::repo_of(&work)
 }
 
 /// get_task の結果に、工程の決まりに従うタスクなら今の工程からの決まり（phaseGuide）を足す
@@ -2055,6 +2294,10 @@ fn create_def(scope: &McpScope, types: &[PhaseRule]) -> Value {
     );
     let desc = match scope {
         McpScope::Secretary => {
+            p.insert("selection".into(), json!({
+                "type":"string", "enum":["specified","discover_improvement"],
+                "description":"改善点を選ぶところから依頼されたら discover_improvement。未検証の案に絞らず、元の依頼の目的と範囲を登録する。対象が指定済みの依頼や他の仕事は specified。"
+            }));
             p.insert(
                 "start_now".into(),
                 json!({ "type": "boolean", "description": "true で作成後すぐ着手させる（executor=background は裏で実行、desktop は Claude Desktop に依頼）" }),
@@ -2069,7 +2312,8 @@ fn create_def(scope: &McpScope, types: &[PhaseRule]) -> Value {
         }
         McpScope::StartupCheck => unreachable!("応答確認のスコープに create_task はない"),
     };
-    tool("create_task", desc, Value::Object(p), &["title"])
+    let required: &[&str] = if *scope == McpScope::Secretary { &["title", "selection"] } else { &["title"] };
+    tool("create_task", desc, Value::Object(p), required)
 }
 
 const WATCH_URL_DESC: &str = "status=blocked の時、待っている GitHub の PR か Issue の URL。Belph がトークンを使わずに定期的に見張り、watch_until の状態になったら自動で再開させる。watch_until とそろえて付ける";
@@ -2344,6 +2588,10 @@ fn tool_def(name: &str, scope: &McpScope, types: &[PhaseRule], plan: Option<&[Ph
         "report" => {
             let mut p = json!({
                 "state": { "type": "string", "enum": ["running", "needs_you", "blocked", "done"], "description": "今の状態" },
+                "improvement_result": {"type":"string","enum":["requested","selected","ruled_out","permission","user_decision","verified"],"description":"改善箇所の選定も任された仕事のみ。本人が今回の回答で選定を明示したときは最初の running で requested と回答番号、selection_quote に選定を任せる一文の全文。running で採用 selected / 見送り ruled_out。needs_you で本人の許可 permission / 判断 user_decision。done で成果を検証したら verified。"},
+                "selection_quote": {"type":"string","description":"requested の場合のみ。最新の本人回答から選定の委任を明示した一文を、先頭から文末まで原文で抜き出す。"},
+                "improvement_candidate": {"type":"string","maxLength":80,"description":"selected / ruled_out のときの案名。根拠と理由は evidence に記載。"},
+                "selected_improvement_id": {"type":"integer","description":"verified のときだけ。最新の採用記録 improvementFinding.id。"},
                 "status_line": { "type": "string", "description": "今どうなっているかの一言。30字以内が目安" },
                 "needs": { "type": "string", "description": "人に求めていること（needs_you の時）。何に答えれば進むかを1文で" },
                 "reviewed_failure_ids": { "type":"array", "items":{"type":"integer"}, "description":"openFailures のうち、代替検証で確認済み、または要件に影響しない失敗の最新の id。項目ごとの根拠を evidence に書く。同じ method・同じ条件で再検証し成功を報告する場合は不要" },
@@ -2413,6 +2661,20 @@ fn tool_def(name: &str, scope: &McpScope, types: &[PhaseRule], plan: Option<&[Ph
                 let desc = format!("Belph から Claude Desktop に任されたタスクの会話だけが使う。{base}");
                 tool("report", &desc, p, &["task_id", "state", "status_line"])
             } else {
+                p["source_read"] = json!({"type":"object","additionalProperties":false,
+                    "description":"done の根拠にした読み取り。get_task の sourceRead があるときだけ。line は読み取った本文の先頭を1とする物理行",
+                    "properties":{"instruction_id":{"type":"integer"},"read_id":{"type":"string"},"line":{"type":"integer","minimum":1}},
+                    "required":["instruction_id","read_id","line"]});
+                p["received_answer_id"] = json!({"type":"integer","description":"本人の直接回答を確認した時だけ get_task の pendingDecision.answerId を指定する。追加指示への受信・返答や操作の許可とは別。回答と未回答の追加指示が両方ある時は、追加指示への返答に reply_to_ids を明記する"});
+                p["planned_access"] = json!({
+                    "type":"object","required":["path","operation","reason"],"additionalProperties":false,
+                    "description":"OpenCode で作業フォルダー外のファイルを編集・書き込みする直前だけ、running の進捗に任意で付ける。次の申請の理由を利用者に伝える。許可は別途必要。再報告・別の申請・60秒経過で失効。",
+                    "properties":{
+                        "path":{"type":"string","minLength":1,"description":"次に操作するファイル1件の絶対パス。操作に使う表記と一致させる"},
+                        "operation":{"type":"string","enum":["edit","write"],"description":"次に使うツール名"},
+                        "reason":{"type":"string","minLength":1,"maxLength":60,"description":"このファイルを変える目的を機密情報を含めず1行で"}
+                    }
+                });
                 tool("report", base, p, &["state", "status_line"])
             }
         }
@@ -2477,6 +2739,15 @@ fn tool_def(name: &str, scope: &McpScope, types: &[PhaseRule], plan: Option<&[Ph
 }
 
 #[cfg(test)]
+pub(crate) use tests::call as test_call;
+
+#[cfg(test)]
+mod question_guides_test;
+
+#[cfg(test)]
+mod approval_feedback_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{ApprovalStatus, TaskPatch};
@@ -2490,7 +2761,7 @@ mod tests {
     }
 
     /// (isError, text を JSON として読んだもの。読めなければ文字列)
-    async fn call(core: &SharedCore, scope: McpScope, name: &str, args: Value) -> (bool, Value) {
+    pub(crate) async fn call(core: &SharedCore, scope: McpScope, name: &str, args: Value) -> (bool, Value) {
         let res = rpc(core, scope, "tools/call", json!({ "name": name, "arguments": args })).await;
         let result = &res["result"];
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -2729,8 +3000,102 @@ mod tests {
         let events = core.store.list_events(id,30).unwrap();
         let reply = events.iter().find(|e| e.kind=="worker_reply").unwrap();
         assert_eq!(events.iter().find(|e| e.id==receipt).unwrap().reply_event_id,Some(reply.id));
-        assert!(!core.store.confirm_steer_receipt(id,receipt,"opencode:shop").unwrap());
+        assert!(!core.store.confirm_steer_receipt(id,receipt,"opencode:shop",false).unwrap());
         assert!(core.store.take_instructions(id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_receipt_cannot_answer_or_update_a_different_instruction() {
+        let (core, _) = core_with_sink();
+        let s = &core.store;
+        let id = s.create_task(NewTask {title:"出荷準備".into(),status:Some(TaskStatus::Running),..Default::default()}).unwrap().id;
+        let session = |name: &str| s.update_task(id,TaskPatch {session_id:Some(name.into()),..Default::default()}).unwrap();
+        session("opencode:orders");
+        let deliver = |message| {
+            s.queue_instruction(id,message).unwrap();
+            let (event, _) = s.claim_steer(id,"opencode:orders").unwrap().unwrap();
+            s.finish_steer(id,event,Some(true)).unwrap();
+            event
+        };
+        let report = |args| call(&core,McpScope::Task(id),"report",args);
+        let first = deliver("在庫数は？");
+        let answer = json!({"state":"running","status_line":"在庫を確認","received_instruction_id":first,"reply":"在庫は3冊です"});
+        assert_eq!(report(answer.clone()).await.1["status"],"running");
+        let second = deliver("出荷日は？");
+        let pending = || s.events_with_replies(id,20,true).unwrap().into_iter().find(|e| e.id==second).unwrap();
+        let replies = || s.list_events(id,20).unwrap().into_iter().filter(|e|e.kind=="worker_reply").count();
+        for stale in [
+            json!({"state":"running","status_line":"在庫を確認","received_instruction_id":first,"reply_progress":"在庫数を確認中"}),
+            json!({"state":"done","status_line":"在庫を確認","received_instruction_id":first,"reply":"在庫は3冊です"}),
+        ] {
+            let (err, response) = report(stale).await;
+            assert!(!err, "{response}");
+            assert_eq!(response["reportAccepted"],false,"{response}");
+            assert_eq!(response["awaitingInstructions"][0]["id"],second);
+            assert_eq!(replies(),1);
+            assert!(pending().awaiting_reply && pending().reply_progress.is_none());
+            assert_eq!(s.get_task(id).unwrap().unwrap().status,TaskStatus::Running);
+        }
+        // 同じ番号でも再開後の別の会話では、古い受信通知を再利用しない。
+        session("opencode:warehouse");
+        let reply = json!({"state":"running","status_line":"出荷日を照合","received_instruction_id":second,"reply":"明日です"});
+        assert_eq!(report(reply.clone()).await.1["reportAccepted"],false);
+        assert!(pending().awaiting_reply);
+        // 再開時は履歴を照合したうえで、未回答の番号を明記して回答できる。
+        let explicit = json!({"state":"running","status_line":"出荷日を照合","reply_to_ids":[second],"reply":"明日です"});
+        assert_eq!(report(explicit).await.1["status"],"running");
+        assert_eq!(s.awaiting_replies(id).unwrap(),0);
+        assert_eq!(replies(),2);
+        assert_eq!(report(answer).await.1["reportAccepted"],false);
+        assert_eq!(replies(),2);
+        let target = pending().reply_event_id.unwrap();
+        assert!(s.list_events(id,20).unwrap().iter().any(|e| e.id==target && e.text=="明日です"));
+    }
+
+    #[tokio::test]
+    async fn denial_feedback_receipt_never_answers_an_unrelated_instruction() {
+        let (core, _) = core_with_sink();
+        let task = core.store.create_task(NewTask { title:"書店の注文".into(), ..Default::default() }).unwrap();
+        let id = task.id;
+        let session = "opencode:books";
+        core.store.update_task(id,TaskPatch { status:Some(TaskStatus::Running),session_id:Some(session.into()),..Default::default() }).unwrap();
+        let deny = |name:&str| {
+            core.store.insert_approval(&crate::models::Approval {
+                id:name.into(),task_id:Some(id),requester:"worker".into(),tool_name:"Edit".into(),
+                input:json!({}),summary:"注文の編集".into(),status:ApprovalStatus::Pending,
+                created_at:crate::store::now_rfc3339(),decided_at:None,
+            }).unwrap();
+            core.store.decide_approval(name,ApprovalStatus::Denied,Some("閲覧だけ")).unwrap();
+        };
+        deny("first");
+        let report = json!({"state":"running","status_line":"書名を確認"});
+        let (failed, msg) = call(&core,McpScope::Task(id),"report",report).await;
+        assert!(!failed);
+        assert_eq!(msg["userMessages"], json!(["閲覧だけ"]));
+        assert_eq!(msg["awaitingInstructions"], json!([]));
+        assert!(!msg["next"].as_str().unwrap().contains("reply_to_ids"));
+
+        core.store.queue_instruction(id,"在庫を教えて").unwrap();
+        core.store.take_instructions(id).unwrap();
+        let pending = core.store.pending_reply_ids(id).unwrap();
+        assert_eq!(pending.len(),1);
+        deny("second");
+        let control = crate::runner::RunControl::new();
+        core.runs.try_register_task(id, control.clone()).unwrap();
+        let (event, _) = core.claim_steer(id, session, control.generation()).unwrap().unwrap();
+        let peer = Connection { scope: McpScope::Task(id), generation: Some(control.generation()) };
+        core.store.finish_steer(id, event, None).unwrap();
+        let mut incoming = json!({"state":"running","status_line":"注文の確認中","received_instruction_id":event});
+        let result = call_tool(&core, &peer, "report", incoming.clone()).await.unwrap();
+        assert_eq!(result["status"], "running");
+        assert!(core.store.steer_answered(id,event,session).unwrap());
+        incoming["reply"] = json!("閲覧だけにしました");
+        let (failed, result) = call(&core,McpScope::Task(id),"report",incoming).await;
+        assert!(!failed);
+        assert_eq!(result["reportAccepted"],false);
+        assert_eq!(core.store.pending_reply_ids(id).unwrap(),pending);
+        let card = core.store.board_cards().unwrap().pop().unwrap();
+        assert!(card.uncertain_instructions.is_empty() && card.unread_replies.is_none());
     }
 
     #[tokio::test]
@@ -2806,6 +3171,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_operation_completion_checks_the_latest_receipt_once_without_reexecuting() {
+        use crate::models::{AgentProvider, SettingsPatch};
+        use crate::runner::RunControl;
+        use crate::stream::ToolOutcome;
+        use orchestrator::{Guarded, Outcome, RunResult, decide_outcome, guard_done};
+        for provider in [AgentProvider::Codex, AgentProvider::OpenCode] {
+            for late_failure in [false, true] {
+                let (core, _) = core_with_sink();
+                let s = &core.store;
+                s.update_settings(SettingsPatch { agent_provider: Some(provider), ..Default::default() }).unwrap();
+                let id = s.create_task(NewTask { title:"在庫の照合".into(), plan: Some(vec![]), ..Default::default() }).unwrap().id;
+                let launch = |worker: std::sync::Arc<RunControl>| {
+                    let run = core.runs.try_register_task(id, worker.clone()).unwrap();
+                    s.update_task(id,TaskPatch {status:Some(TaskStatus::Running), reset_worker_steps:true,
+                        session_id:Some(provider.session_id("books")), ..Default::default()}).unwrap();
+                    let peer = Connection {scope:McpScope::Task(id),generation:Some(worker.generation())};
+                    (worker, run, peer)
+                };
+                let (worker, run, peer) = launch(RunControl::new());
+                let start = s.begin_tool(id,"在庫を反映",true).unwrap();
+                let done = json!({"state":"done","status_line":"集計を終了"});
+                let rejected = call_tool(&core,&peer,"report",done.clone()).await.unwrap();
+                assert_eq!(rejected["reportAccepted"],false);
+                assert_eq!(rejected["openOperations"][0]["id"],start);
+                if late_failure { s.finish_tool(id,start,ToolOutcome::Failed).unwrap(); }
+                let op = &s.open_operations(id).unwrap()[0];
+                let latest = op["id"].as_i64().unwrap();
+                assert_eq!(op["startId"],start);
+                assert_eq!(latest != start,late_failure);
+                let success = RunResult {ok:true,text:"照合しました".into(),permission_denials:0};
+                let exit = || guard_done(&core,id,decide_outcome(Some(&success),None,Some(0),"")).unwrap();
+                worker.mark_exited();
+                let Guarded::Review {session,kind:crate::runner::ReviewKind::Operations,prompt} = exit() else {panic!("差し戻した操作の結果を実行役が照合しないまま人に戻った")};
+                assert_eq!(session,provider.session_id("books"));
+                assert!(prompt.contains("openOperations") && prompt.contains("再実行せず") && prompt.contains("reviewed_operation_ids"));
+                assert!(prompt.contains("evidence") && !prompt.contains("在庫を反映"), "操作名を指示にしない");
+                assert_eq!(s.get_task(id).unwrap().unwrap().status,TaskStatus::Running);
+                core.runs.unregister_task(id,run);
+                let (again, _, peer) = launch(RunControl::for_review(crate::runner::ReviewKind::Operations));
+                let state = call_tool(&core,&peer,"get_task",json!({})).await.unwrap();
+                assert_eq!(state["openOperations"][0]["id"],latest);
+                if late_failure {
+                    let mut receipt = json!({"state":"done","status_line":"在庫を照合","evidence":"帳簿と既存の集計を突合",
+                        "reviewed_operation_ids":[start]});
+                    let stale = call_tool(&core,&peer,"report",receipt.clone()).await.unwrap();
+                    assert_eq!(stale["reportAccepted"],false);
+                    receipt["reviewed_operation_ids"] = json!([latest]);
+                    let accepted = call_tool(&core,&peer,"report",receipt).await.unwrap();
+                    assert_eq!(accepted["status"],"done");
+                    assert!(s.open_operations(id).unwrap().is_empty());
+                } else {
+                    let repeated = call_tool(&core,&peer,"report",done).await.unwrap();
+                    assert_eq!(repeated["reportAccepted"],false);
+                    again.mark_exited();
+                    assert!(matches!(exit(),Guarded::Finalize(Outcome::Unreported)), "同じ照合を繰り返さない");
+                }
+                assert_eq!(s.list_events(id,50).unwrap().iter().filter(|e| e.kind=="tool").count(),1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_operation_completion_never_restarts_another_operation_or_overrides_a_stop() {
+        use crate::models::{AgentProvider, SettingsPatch};
+        use crate::runner::RunControl;
+        use crate::stream::ToolOutcome;
+        use orchestrator::{Guarded, Outcome, guard_done};
+        let (core, _) = core_with_sink();
+        let s = &core.store;
+        s.update_settings(SettingsPatch { agent_provider: Some(AgentProvider::Codex), ..Default::default() }).unwrap();
+        for case in ["get_only", "ended", "cancelled", "unrelated", "new_run", "stop", "human", "approval", "once", "shared_budget"] {
+            let id = s.create_task(NewTask {title:"書籍の照合".into(), plan:Some(vec![]), ..Default::default()}).unwrap().id;
+            if case == "shared_budget" {
+                let previous = RunControl::new();
+                let old = core.runs.try_register_task(id,previous.clone()).unwrap();
+                s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,
+                    session_id:Some("codex:books".into()),..Default::default()}).unwrap();
+                completion_after_edit(&core,id,&previous).await;
+                previous.mark_exited();
+                assert!(matches!(guard_done(&core,id,Outcome::Unreported).unwrap(),Guarded::Review {kind:crate::runner::ReviewKind::Checks,..}));
+                core.runs.unregister_task(id,old);
+            }
+            let worker = if case == "once" { RunControl::once() } else { RunControl::new() };
+            let run = core.runs.try_register_task(id, worker.clone()).unwrap();
+            s.update_task(id,TaskPatch { status:Some(TaskStatus::Running), reset_worker_steps:true, resume_once:worker.resume_once,
+                session_id:Some("codex:books".into()), ..Default::default() }).unwrap();
+            let peer = Connection {scope:McpScope::Task(id),generation:Some(worker.generation())};
+            let start = s.begin_tool(id,"在庫を照合",true).unwrap();
+            if case == "get_only" {
+                let state = call_tool(&core,&peer,"get_task",json!({})).await.unwrap();
+                assert_eq!(state["openOperations"][0]["id"],start);
+                s.finish_tool(id,start,ToolOutcome::Failed).unwrap();
+            } else {
+                let done = call_tool(&core,&peer,"report",json!({"state":"done","status_line":"在庫を照合"})).await.unwrap();
+                assert_eq!(done["reportAccepted"],false);
+                assert_eq!(done["openOperations"][0]["id"],start);
+            }
+            let mut outcome = Outcome::Unreported;
+            match case {
+                "ended" => { s.finish_tool(id,start,ToolOutcome::Ended).unwrap(); }
+                "cancelled" => { s.finish_tool(id,start,ToolOutcome::Cancelled).unwrap(); }
+                "unrelated" => {
+                    s.finish_tool(id,start,ToolOutcome::Ended).unwrap();
+                    s.begin_tool(id,"在庫を照合",true).unwrap();
+                }
+                "new_run" => {
+                    core.runs.unregister_task(id,run);
+                    core.runs.try_register_task(id,RunControl::new()).unwrap();
+                }
+                "stop" => { orchestrator::stop_task(&core,id,None).await.unwrap(); }
+                "human" => outcome = Outcome::NeedsYou { needs:"どの棚を対象にしますか".into() },
+                "approval" => s.insert_approval(&crate::models::Approval {
+                    id:"stock".into(),task_id:Some(id),requester:"worker".into(),tool_name:"Read".into(),
+                    input:json!({}),summary:"在庫を確認".into(),status:ApprovalStatus::Pending,
+                    created_at:crate::store::now_rfc3339(),decided_at:None,
+                }).unwrap(),
+                "once" | "get_only" | "shared_budget" => {}
+                _ => unreachable!(),
+            }
+            worker.mark_exited();
+            assert!(matches!(guard_done(&core,id,outcome).unwrap(),Guarded::Finalize(_)), "{case}");
+            assert_eq!(s.count_events_since_progress(id,"progress","終了未確認の操作を照合するため再開").unwrap(),0,"{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn completion_checks_specific_operations_across_restart_and_late_events() {
         use crate::orchestrator::{guard_done, Guarded, Outcome};
         let (core, _) = core_with_sink();
@@ -2850,6 +3341,167 @@ mod tests {
         assert!(s.open_operations(id).unwrap().is_empty());
         launch();
         assert!(s.board_cards().unwrap()[0].reviewed_operations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_or_pstack_completion_gets_one_review_without_a_turn_summary() -> Result<()> {
+        use crate::models::{AgentProvider, StepStatus, WorkerStep};
+        use crate::runner::RunControl;
+        use orchestrator::{Guarded, Outcome, RunResult, decide_outcome, guard_done};
+        let dir = tempfile::tempdir()?;
+        let core = crate::state::testing::core_with_fake_claude(dir.path(), "");
+        let s = &core.store;
+        let plugins = dir.path().join(".claude/plugins");
+        std::fs::create_dir_all(&plugins)?;
+        let mode = dir.path().join("skills/poteto-mode");
+        std::fs::create_dir_all(&mode)?;
+        std::fs::write(mode.join("SKILL.md"), "書籍を照合")?;
+        std::fs::create_dir_all(mode.join("playbooks"))?;
+        std::fs::write(mode.join("playbooks/feature.md"), "在庫の手順")?;
+        std::fs::write(plugins.join("installed_plugins.json"),
+            json!({"plugins":{"pstack@cursor-plugins":[{"installPath":dir.path()}]}}).to_string())?;
+        for provider in [AgentProvider::Codex, AgentProvider::OpenCode] {
+            for case in ["plan", "guide", "missing", "unverified", "failed", "stage"] {
+                let pstack = case != "plan";
+                s.update_settings(SettingsPatch { agent_provider: Some(provider), pstack: Some(pstack), autopilot: Some(false), ..Default::default() })?;
+                let id = s.create_task(NewTask {title:"書籍の在庫確認".into(),plan:Some(vec![]),..Default::default()})?.id;
+                let session = provider.session_id("books");
+                let result = RunResult {ok:true, text:"照合しました".into(), permission_denials:0};
+                let exit = || guard_done(&core,id,decide_outcome(Some(&result),None,Some(0),""));
+                for attempt in 0..2 {
+                    let worker = RunControl::new();
+                    let run = core.runs.try_register_task(id,worker.clone()).unwrap();
+                    s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,
+                        pstack_active:Some(pstack), pstack_via_mcp:true, session_id:Some(session.clone()),..Default::default()})?;
+                    let peer = Connection {scope:McpScope::Task(id),generation:Some(worker.generation())};
+                    assert!(matches!(exit()?,Guarded::Finalize(Outcome::Unreported)), "差し戻しのない終了では再開しない");
+                    let mut done = json!({"state":"done","status_line":"集計を終了"});
+                    if pstack && case != "guide" {
+                        call_tool(&core,&peer,"pstack_guide",json!({"name":"poteto-mode"})).await?;
+                        if case == "stage" {
+                            let mut stages = crate::phases::default_rules();
+                            stages.truncate(3);
+                            for stage in &mut stages { stage.acceptance.clear(); }
+                            stages[1].pstack_playbook = Some("playbook-feature".into());
+                            let first = stages[0].phase;
+                            let last = stages[2].phase;
+                            let reset = || s.update_task(id,TaskPatch {status:Some(TaskStatus::Running), pstack_active:Some(true),
+                                pstack_via_mcp:true,phase:Some(Some(first)),plan:Some(stages.clone()),..Default::default()});
+                            reset()?;
+                            s.record_guide(id,"poteto-mode",false)?;
+                            let advance = json!({"state":"running","phase":last,"status_line":"集計を確認"});
+                            let held = call_tool(&core,&peer,"report",advance).await?;
+                            assert_eq!(held["stagePlaybook"]["instructions"],"在庫の手順");
+                            assert!(matches!(exit()?,Guarded::Finalize(Outcome::Unreported)), "段階途中の差し戻しで起動しない");
+                            reset()?;
+                            s.record_guide(id,"poteto-mode",false)?;
+                            done["verification"] = json!([{"method":"在庫表","outcome":"passed","observation":"3件一致"}]);
+                        } else if case != "missing" {
+                            done["verification"] = json!([{"method":"在庫表","outcome":case,"observation":"件数を確認できない"}]);
+                        }
+                    } else if !pstack {
+                        s.set_worker_steps(id,&[WorkerStep {text:"別冊を照合".into(),status:StepStatus::InProgress}])?;
+                    }
+                    let report = call_tool(&core,&peer,"report",done).await;
+                    match case {
+                        "plan" => assert_eq!(report?["openSteps"][0]["text"],"別冊を照合"),
+                        "guide" => assert_eq!(report?["pstackGuide"]["name"],"poteto-mode"),
+                        "stage" => assert_eq!(report?["stagePlaybook"]["instructions"],"在庫の手順"),
+                        _ => assert!(report.unwrap_err().to_string().contains("完了報告を差し戻しました")),
+                    }
+                    worker.mark_exited();
+                    let decision = exit()?;
+                    if attempt == 0 {
+                        let Guarded::Review { session: target, kind, prompt } = decision else {
+                            panic!("{provider:?} / {case} の差し戻しが本人に戻った");
+                        };
+                        use crate::runner::ReviewKind;
+                        assert_eq!(session, target);
+                        assert_eq!(kind, if pstack { ReviewKind::Pstack } else { ReviewKind::Plan });
+                        assert!(prompt.contains(if pstack { "verification" } else { "previousSteps" }));
+                        assert!(prompt.contains("繰り返さず") && !prompt.contains("別冊を照合"));
+                    } else {
+                        assert!(matches!(decision,Guarded::Finalize(Outcome::NeedsYou { .. })), "{case} の再確認を繰り返した");
+                    }
+                    assert!(matches!(exit()?,Guarded::Finalize(Outcome::Unreported)), "一つの差し戻しで二度再開しない");
+                    core.runs.unregister_task(id,run);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_or_pstack_completion_respects_stops_and_later_changes() -> Result<()> {
+        use crate::models::{StepStatus, WorkerStep};
+        use crate::runner::{ReviewKind, RunControl};
+        use orchestrator::{Guarded, Outcome, guard_done};
+        let (core, _) = core_with_sink();
+        let s = &core.store;
+        let provider = AgentProvider::Codex;
+        for pstack in [false, true] {
+            for case in ["once", "review", "stop", "reply", "approval", "question", "progress", "session",
+                "generation", "provider", "settings", "operation", "failure", "denied", "shared_budget", "resolved"] {
+                s.update_settings(SettingsPatch {agent_provider:Some(provider),pstack:Some(pstack),..Default::default()})?;
+                let id = s.create_task(NewTask {title:"注文の照合".into(),plan:Some(vec![]),..Default::default()})?.id;
+                let worker = match case {
+                    "once" => RunControl::once(),
+                    "review" => RunControl::for_review(if pstack { ReviewKind::Pstack } else { ReviewKind::Plan }),
+                    _ => RunControl::new(),
+                };
+                let run = core.runs.try_register_task(id,worker.clone()).unwrap();
+                s.update_task(id, TaskPatch {status:Some(TaskStatus::Running), session_id:Some(provider.session_id("orders")),
+                    pstack_active:Some(pstack),pstack_via_mcp:true,resume_once:worker.resume_once,..Default::default()})?;
+                let peer = Connection {scope:McpScope::Task(id),generation:Some(worker.generation())};
+                let report = |args| call_tool(&core,&peer,"report",args);
+                let done = json!({"state":"done","status_line":"集計を終了"});
+                let step = |status| WorkerStep {text:"明細を確認".into(),status};
+                if pstack {
+                    s.record_guide(id,"poteto-mode",false)?;
+                    assert!(report(done).await.unwrap_err().to_string().contains("検証結果が未提出"));
+                } else {
+                    s.set_worker_steps(id,&[step(StepStatus::Pending)])?;
+                    assert_eq!(report(done).await?["openSteps"][0]["text"],"明細を確認");
+                }
+                let mut outcome = Outcome::Unreported;
+                let _waiting;
+                match case {
+                    "once" | "review" => {}
+                    "stop" => { orchestrator::stop_task(&core,id,None).await?; }
+                    "reply" => { _waiting = core.runs.reply_when_released(id)?.unwrap(); }
+                    "approval" => s.insert_approval(&crate::models::Approval {
+                        id:format!("order-{id}"),task_id:Some(id),requester:"worker".into(),tool_name:"Read".into(),
+                        input:json!({}),summary:"注文を確認".into(),status:ApprovalStatus::Pending,
+                        created_at:crate::store::now_rfc3339(),decided_at:None,
+                    })?,
+                    "question" => { report(json!({"state":"needs_you","status_line":"返品分も含めますか"})).await?; }
+                    "progress" => { report(json!({"state":"running","status_line":"注文を再集計"})).await?; }
+                    "session" => { s.update_task(id,TaskPatch {session_id:Some(provider.session_id("other")),..Default::default()})?; }
+                    "generation" => {
+                        core.runs.unregister_task(id,run);
+                        core.runs.try_register_task(id,RunControl::new()).unwrap();
+                        assert!(report(json!({"state":"done","status_line":"古い報告"})).await.is_err());
+                    }
+                    "provider" => { s.update_settings(SettingsPatch {agent_provider:Some(AgentProvider::OpenCode),..Default::default()})?; }
+                    "settings" => { s.update_settings(SettingsPatch {pstack:Some(!pstack),..Default::default()})?; }
+                    "operation" => { s.begin_tool(id,"別の照合",true)?; }
+                    "failure" => outcome = Outcome::Error {message:"照合に失敗".into()},
+                    "denied" => outcome = Outcome::NeedsYou {needs:"許可されなかった操作があります".into()},
+                    "shared_budget" => { s.add_event(id,"progress","検証記録の再確認について報告がないため再開")?; }
+                    "resolved" if pstack => {
+                        let accepted = report(json!({"state":"done","status_line":"照合済み",
+                            "verification":[{"method":"明細と照合","outcome":"passed","observation":"3件が一致"}]})).await?;
+                        assert_eq!(accepted["status"],"done");
+                    }
+                    "resolved" => { s.set_worker_steps(id,&[step(StepStatus::Completed)])?; }
+                    _ => unreachable!(),
+                }
+                worker.mark_exited();
+                assert!(matches!(guard_done(&core,id,outcome)?, Guarded::Finalize(_)), "{case}, pstack={pstack}");
+                core.runs.unregister_task(id,run);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2939,6 +3591,109 @@ mod tests {
         assert!(changed["reviewChecks"].as_array().unwrap().iter().all(|c| c["outdated"]==true));
         assert!(!done().await.0);
         assert_eq!(core.store.get_task(id).unwrap().unwrap().status,TaskStatus::Done);
+    }
+
+    async fn completion_after_edit(core: &SharedCore, id: i64, worker: &crate::runner::RunControl) {
+        use crate::stream::StreamEvent;
+        let mut observer = crate::observed::Observer::default();
+        for event in [
+            StreamEvent::CommandEnd { command:"cargo test".into(), cwd:"books".into(), exit_code:Some(0),
+                failed:false, overlapped_edit:false },
+            StreamEvent::FilesChanged,
+        ] {
+            core.store.record_checks(id, &observer.observe(&event).unwrap()).unwrap();
+        }
+        let peer = Connection { scope:McpScope::Task(id), generation:Some(worker.generation()) };
+        let response = call_tool(core, &peer, "report", json!({"state":"done","status_line":"書店の在庫を照合"})).await.unwrap();
+        assert_eq!(response["reportAccepted"], false);
+        assert_eq!(response["reviewChecks"][0]["outdated"], true);
+    }
+
+    #[tokio::test]
+    async fn rejected_check_completion_without_a_turn_summary_gets_one_recheck() {
+        use crate::models::{AgentProvider, SettingsPatch};
+        use crate::runner::RunControl;
+        use orchestrator::{Guarded, Outcome, RunResult, decide_outcome, guard_done};
+        for provider in [AgentProvider::Codex, AgentProvider::OpenCode] {
+            let (core, _) = core_with_sink();
+            core.store.update_settings(SettingsPatch {agent_provider:Some(provider),..Default::default()}).unwrap();
+            let id = core.store.create_task(NewTask {title:"書店の在庫確認".into(),plan:Some(vec![]),..Default::default()}).unwrap().id;
+            let result = RunResult {ok:true, text:"照合しました".into(), permission_denials:0};
+            let exit = || guard_done(&core,id,decide_outcome(Some(&result),None,Some(0),"")).unwrap();
+            for attempt in 0..2 {
+                let worker = RunControl::new();
+                let run = core.runs.try_register_task(id, worker.clone()).unwrap();
+                core.store.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,
+                    session_id:Some(provider.session_id("books")),..Default::default()}).unwrap();
+                assert!(matches!(exit(),Guarded::Finalize(Outcome::Unreported)), "前回の記録だけでは再開しない");
+                completion_after_edit(&core,id,&worker).await;
+                worker.mark_exited();
+                if attempt == 0 {
+                    assert!(matches!(exit(),Guarded::Review { session, prompt, kind:crate::runner::ReviewKind::Checks } if session == provider.session_id("books") && prompt.contains("再検証") && prompt.contains("evidence")),
+                        "Belph が直前に差し戻した検証を、本人へ戻す前に実行役に一度だけ照合させる");
+                } else {
+                    assert!(matches!(exit(),Guarded::Finalize(Outcome::NeedsYou { .. })), "同じ差し戻しを繰り返さない");
+                }
+                core.runs.unregister_task(id,run);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_check_completion_never_survives_a_new_run_or_human_action() {
+        use crate::models::{AgentProvider, SettingsPatch};
+        use crate::runner::RunControl;
+        use orchestrator::{Guarded, Outcome, guard_done};
+        let (core, _) = core_with_sink();
+        let provider = AgentProvider::OpenCode;
+        core.store.update_settings(SettingsPatch {agent_provider:Some(provider),..Default::default()}).unwrap();
+        for case in ["once", "stopped", "reply", "approval", "next_run", "progress", "new_session", "different_check", "question"] {
+            let id = core.store.create_task(NewTask {title:"書店の在庫確認".into(),plan:Some(vec![]),..Default::default()}).unwrap().id;
+            let worker = if case == "once" { RunControl::once() } else { RunControl::new() };
+            let run = core.runs.try_register_task(id, worker.clone()).unwrap();
+            core.store.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,
+                resume_once:worker.resume_once,session_id:Some(provider.session_id("books")),..Default::default()}).unwrap();
+            completion_after_edit(&core,id,&worker).await;
+            let peer = Connection {scope:McpScope::Task(id),generation:Some(worker.generation())};
+            let progress = || call_tool(&core,&peer,"report",json!({"state":"running","status_line":"在庫を再照合中"}));
+            let _reply_waiter;
+            match case {
+                "once" => {}
+                "stopped" => { orchestrator::stop_task(&core,id,None).await.unwrap(); }
+                "reply" => { _reply_waiter = core.runs.reply_when_released(id).unwrap().unwrap(); }
+                "approval" => core.store.insert_approval(&crate::models::Approval {
+                    id:"stock".into(),task_id:Some(id),requester:"worker".into(),tool_name:"Read".into(),
+                    input:json!({}),summary:"在庫を確認".into(),status:ApprovalStatus::Pending,
+                    created_at:crate::store::now_rfc3339(),decided_at:None,
+                }).unwrap(),
+                "next_run" => {
+                    core.runs.unregister_task(id,run);
+                    assert!(core.store.needs_check_review(id).unwrap());
+                    assert!(matches!(guard_done(&core,id,Outcome::Unreported).unwrap(),Guarded::Finalize(_)));
+                    core.runs.try_register_task(id,RunControl::new()).unwrap();
+                    assert!(progress().await.is_err(), "旧世代の MCP は破棄する");
+                }
+                "progress" => { progress().await.unwrap(); }
+                "new_session" => { core.store.update_task(id,TaskPatch {
+                    session_id:Some(provider.session_id("other")),..Default::default()
+                }).unwrap(); }
+                "different_check" => {
+                    let mut observer = crate::observed::Observer::default();
+                    let other = crate::stream::StreamEvent::CommandEnd {command:"cargo check".into(), cwd:"books".into(),
+                        exit_code:Some(1), failed:true, overlapped_edit:false};
+                    core.store.record_checks(id,&observer.observe(&other).unwrap()).unwrap();
+                }
+                "question" => {
+                    let asked = call_tool(&core,&peer,"report",json!({
+                        "state":"needs_you","status_line":"確認待ち","needs":"返品分も含めますか"
+                    })).await.unwrap();
+                    assert_eq!(asked["status"],"needs_you");
+                }
+                _ => unreachable!(),
+            }
+            assert!(matches!(guard_done(&core,id,Outcome::Unreported).unwrap(),Guarded::Finalize(_)), "{case}");
+            assert_eq!(core.store.count_events_since_progress(id,"progress","検証記録の再確認について報告がないため再開").unwrap(),0, "{case}");
+        }
     }
 
     #[tokio::test]
@@ -3337,6 +4092,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn secretary_completion_stops_a_review_registered_during_handover() -> Result<()> {
+        use crate::runner::{ReviewKind, RunControl};
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask {title:"書籍の確認".into(),..Default::default()})?.id;
+        core.store.update_task(id,TaskPatch {status:Some(TaskStatus::Running),..Default::default()})?;
+        let old = RunControl::new();
+        core.runs.try_register_task(id,old.clone()).unwrap();
+        let next = RunControl::for_review(ReviewKind::Checks);
+        let done = call(&core,McpScope::Secretary,"update_task",json!({"id":id,"status":"done"}));
+        let ((failed, task), ()) = tokio::join!(done, async {
+            while !old.is_killed() { tokio::task::yield_now().await; }
+            core.runs.try_register_task(id,next.clone()).unwrap();
+            old.mark_exited();
+        });
+        assert!(!failed, "{task}");
+        assert_eq!(task["status"],"done");
+        assert!(next.is_killed() && !core.runs.is_task_running(id), "秘書から完了後も照合が動いている");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_one_time_resume_rejects_automation_and_stale_worker_requests() {
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask {title:"書店の棚を照合".into(), ..Default::default()}).unwrap().id;
+        core.store.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,
+            resume_once:true, ..Default::default()}).unwrap();
+        orchestrator::recover_on_startup(&core).unwrap();
+        let held = core.store.get_task(id).unwrap().unwrap();
+        let pusher = McpScope::Agent("pusher".into());
+        for (scope, name, input) in [
+            (pusher.clone(),"update_task",json!({"id":id,"status":"todo"})),
+            (pusher.clone(),"push_task",json!({"id":id,"instructions":"再開"})),
+            (pusher,"hand_off_task",json!({"id":id,"needs":"続けますか"})),
+            (McpScope::Agent("planner".into()),"plan_task",json!({"id":id,"stages":[]})),
+            (McpScope::Task(id),"report",json!({"state":"running","status_line":"再開しました"})),
+        ] {
+            let (error,out) = call(&core,scope,name,input).await;
+            assert!(error,"{name}: {out}");
+        }
+        let approval = call(&core,McpScope::Task(id),"approve",json!({"tool_name":"Read","input":{}}));
+        let (_,answer) = tokio::time::timeout(Duration::from_secs(2),approval).await.unwrap();
+        assert_eq!(answer["behavior"],"deny");
+        assert!(core.store.pending_approvals().unwrap().is_empty());
+        assert_eq!(core.store.get_task(id).unwrap().unwrap(), held);
+        assert!(!core.store.is_queued(id).unwrap());
+    }
+
+    #[tokio::test]
     async fn stopped_worker_cannot_restore_work_or_request_approval_until_manual_resume() {
         use crate::models::{StepStatus, WorkerStep};
         let (core, _) = core_with_sink();
@@ -3507,6 +4310,233 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegated_improvement_keeps_searching_after_an_existing_candidate() {
+        let (core, sink) = core_with_sink();
+        let sec = McpScope::Secretary;
+        let schema = create_def(&sec, &[]);
+        assert!(schema["inputSchema"]["required"].as_array().unwrap().contains(&json!("selection")));
+        let (missing, why) = call(&core, sec.clone(), "create_task", json!({
+            "title":"書店の注文体験を改善","stages":[],"start_now":true
+        })).await;
+        assert!(missing && why.as_str().unwrap().contains("selection"));
+        assert!(core.store.list_tasks(None,true).unwrap().is_empty());
+        let (err, created) = call(&core, sec, "create_task", json!({
+            "title":"書店の注文体験を改善", "selection":"discover_improvement", "stages":[],
+            "detail":"注文画面の困りごとを調べ、一つ解決して確認する"
+        })).await;
+        assert!(!err, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let scope = McpScope::Task(id);
+        core.store.update_task(id, TaskPatch { status:Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        for _ in 0..32 { core.store.add_event(id, "progress", "注文の状態を確認").unwrap(); }
+        assert_eq!(get_task(&core, id).unwrap()["selection"], "discover_improvement");
+        for candidate in [
+            json!({"state":"needs_you","status_line":"在庫表示あり","needs":"在庫表示の追加を見送りますか？","evidence":"注文時に表示済み"}),
+            json!({"state":"done","status_line":"調査終了","result":"在庫表示を確認","evidence":"注文時に表示済み"}),
+            json!({"state":"done","status_line":"未検証","improvement_result":"verified","evidence":"注文時に表示済み"}),
+        ] {
+            let (err, reply) = call(&core, scope.clone(), "report", candidate).await;
+            assert!(!err, "{reply}");
+            assert_eq!(reply["reportAccepted"], false, "{reply}");
+            assert!(reply["next"].as_str().unwrap().contains("同じチケット"));
+            assert_eq!(core.store.get_task(id).unwrap().unwrap().status, TaskStatus::Running);
+        }
+        assert!(toasts(&sink).is_empty());
+        // Codex / OpenCode は report の差し戻し後、そのまま正常終了しても TurnSummary が来ない。
+        let result = orchestrator::RunResult { ok:true, text:"既に実現済み".into(), permission_denials:0 };
+        let exit = orchestrator::decide_outcome(Some(&result), None, Some(0), "");
+        assert!(matches!(orchestrator::guard_done(&core, id, exit).unwrap(),
+            orchestrator::Guarded::Retry(prompt) if prompt.contains(crate::prompts::DISCOVER_IMPROVEMENT)));
+        let (err, next) = call(&core, scope.clone(), "report", json!({
+            "state":"running","status_line":"注文の取消を調査","evidence":"在庫は表示済み。取消後の表示は古いまま",
+            "improvement_result":"selected","improvement_candidate":"注文の取消を一覧に反映"
+        })).await;
+        assert!(!err, "{next}");
+        let (err, result) = call(&core, scope, "report", json!({
+            "selected_improvement_id":next["improvementFinding"]["id"],
+            "state":"done","status_line":"取消後の表示を修正","improvement_result":"verified","result":"取消をその場で反映",
+            "evidence":"一覧で注文の取消が反映されず、再取得のタイミングを修正した",
+            "verification":[{"method":"注文を取り消して一覧を見る","outcome":"passed","observation":"再読込せずに取消済みと表示された"}]
+        })).await;
+        assert!(!err, "{result}");
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(core.store.list_tasks(None,true).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn improvement_elimination_cannot_be_verified_as_the_requested_outcome() {
+        let (core, sink) = core_with_sink();
+        let create = || core.store.create_with_selection(NewTask {title:"注文を改善".into(),
+            status:Some(TaskStatus::Running),plan:Some(vec![]),..Default::default()},true).unwrap().id;
+        let id = create();
+        let scope = McpScope::Task(id);
+        let select = json!({"state":"running","status_line":"注文の見直し","improvement_result":"selected",
+            "improvement_candidate":"予約数の表示","evidence":"集計結果と一覧の件数が合わない"});
+        let (_, other) = call(&core, McpScope::Task(create()), "report", select.clone()).await;
+        let (_, selected) = call(&core, scope.clone(), "report", select).await;
+        let chosen = &selected["improvementFinding"]["id"];
+        assert!(chosen.is_i64(),"{}",selected);
+        let done = |candidate:&Value| json!({"state":"done","status_line":"予約数を確認","improvement_result":"verified",
+            "selected_improvement_id":candidate,"evidence":"一覧で確認","result":"予約数は表示済み",
+            "verification":[{"method":"一覧を開く","outcome":"passed","observation":"表示あり"}]});
+        let (_, wrong) = call(&core,scope.clone(),"report",done(&other["improvementFinding"]["id"])).await;
+        assert_eq!(wrong["reportAccepted"],false);
+        let (_, dismissed) = call(&core,scope.clone(),"report",json!({"state":"running","status_line":"入荷待ちの通知を調査",
+            "improvement_result":"ruled_out","improvement_candidate":"予約数の表示","evidence":"未入荷を含めると差がない"})).await;
+        let last = &dismissed["improvementFinding"];
+        assert_eq!(last["selected"],false);
+        for candidate in [chosen,&last["id"]] {
+            let (err,reply) = call(&core,scope.clone(),"report",done(candidate)).await;
+            assert!(!err && reply["reportAccepted"]==false,"{reply}");
+        }
+        for _ in 0..120 { core.store.add_event(id,"progress","入荷を確認").unwrap(); }
+        assert_eq!(&get_task(&core,id).unwrap()["improvementFinding"], last);
+        let board = core.store.board_cards().unwrap().into_iter().find(|c| c.task.id == id).unwrap();
+        assert_eq!(&json!(board)["improvementFinding"],last);
+        let history = core.store.events_with_replies(id,1,true).unwrap();
+        assert!(history.iter().any(|e| e.kind=="improvement_ruled_out" && e.text.contains("未入荷")));
+        assert_eq!(core.store.get_task(id).unwrap().unwrap().status,TaskStatus::Running);
+        assert!(toasts(&sink).is_empty());
+    }
+
+    #[tokio::test]
+    async fn improvement_repeating_a_decision_needs_new_evidence_even_if_relabelled() {
+        let (core, sink) = core_with_sink();
+        let id = core.store.create_with_selection(NewTask { title:"受取の改善".into(),
+            status:Some(TaskStatus::Running),plan:Some(vec![]),..Default::default() },true).unwrap().id;
+        let previous = crate::models::ReportBrief { evidence:Some("受け取りは店頭のみ".into()), ..Default::default() };
+        core.store.record_answer_with_context(id,"受取場所は？","店内",Some(&previous)).unwrap();
+        let ask = |args| call(&core,McpScope::Task(id),"report",args);
+        let mut args = json!({"state":"needs_you","needs":"受取場所は？","status_line":"受取を確認",
+            "improvement_result":"user_decision","evidence":"受け取りは店頭のみ"});
+        let (_, first) = ask(args.clone()).await;
+        assert_eq!(first["reportAccepted"],false);
+        args["reviewed_answer_id"] = first["matchingAnswer"]["answerId"].clone();
+        for label in ["user_decision","permission"] {
+            args["improvement_result"] = json!(label);
+            args["next_step"] = json!("受取場所を記録");
+            let (err, reply) = ask(args.clone()).await;
+            assert!(!err && reply["reportAccepted"]==false,"{reply}");
+        }
+        assert!(toasts(&sink).is_empty());
+        args["improvement_result"] = json!("user_decision");
+        args["evidence"] = json!("改装中のため店内での受け取りができません");
+        let (err, handoff) = ask(args).await;
+        assert!(!err && handoff["status"]=="needs_you","{handoff}");
+    }
+
+    #[tokio::test]
+    async fn improvement_cannot_be_inferred_from_a_denial_or_a_fragment_and_can_be_withdrawn() {
+        let (core, _) = core_with_sink();
+        let s = &core.store;
+        let id = s.create_task(NewTask { title:"注文履歴の調査".into(), status:Some(TaskStatus::Running),
+            plan:Some(vec![]), ..Default::default() }).unwrap().id;
+        let scope = McpScope::Task(id);
+        let request = |quote:&str| json!({"state":"running","status_line":"調査を開始",
+            "received_answer_id":s.latest_decision(id).unwrap().unwrap().answer_id,
+            "improvement_result":"requested","selection_quote":quote});
+        for (answer,quote) in [
+            ("改善点の選定から任せません。指定した修正だけ","改善点の選定から任せ"),
+            ("改善点の選定から任せません。指定した修正だけ","改善点の選定から任せません"),
+            ("改善点の選定から任せます。選定を取り消します。","改善点の選定から任せます"),
+            ("ログを探してください","ログを探してください"),
+            ("改善点の選定は私が決めますので実装をお願いします","改善点の選定は私が決めますので実装をお願いします"),
+            ("「選定から任せます」とは言っていません","選定から任せます"),
+        ] {
+            s.record_answer(id,"何を調べますか？",answer).unwrap();
+            let (_, out) = call(&core,scope.clone(),"report",request(quote)).await;
+            assert_eq!(out["reportAccepted"],false,"{quote}: {out}");
+            assert!(!s.selects_improvement(id).unwrap());
+        }
+        let delegate = "改善点の選定から任せます";
+        s.record_answer(id,"対象は？",delegate).unwrap();
+        call(&core,scope.clone(),"report",request(delegate)).await;
+        call(&core,scope.clone(),"report",json!({"state":"running","status_line":"表示を検証",
+            "improvement_result":"selected","improvement_candidate":"発送日","evidence":"発送日がメールにしかない"})).await;
+        assert!(s.improvement_finding(id).unwrap().unwrap().selected);
+        s.record_answer(id,"調査を続けますか？","選定は任せません。件数だけを確認してください。").unwrap();
+        assert!(!s.selects_improvement(id).unwrap());
+        assert!(s.improvement_finding(id).unwrap().is_none());
+        assert!(s.board_cards().unwrap().iter().all(|card| card.improvement_finding.is_none()));
+        s.record_answer(id,"次の依頼は？",delegate).unwrap();
+        call(&core,scope,"report",request(delegate)).await;
+        assert!(s.selects_improvement(id).unwrap());
+        assert!(s.improvement_finding(id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn improvement_request_requires_the_original_current_answer_on_the_first_report() {
+        let (core, sink) = core_with_sink();
+        let create = || core.store.create_task(NewTask {title:"書店の在庫の確認".into(),
+            status:Some(TaskStatus::Running),plan:Some(vec![]),..Default::default()}).unwrap().id;
+        let id = create();
+        let s = &core.store;
+        let scope = McpScope::Task(id);
+        let request = |number:i64,quote:&str| json!({"state":"running","status_line":"候補の調査を継続",
+            "improvement_result":"requested","received_answer_id":number,"selection_quote":quote});
+        let quote = "予約受付について、改善点の選定から任せます";
+        s.record_answer(id,"調査する場所は？","注文一覧").unwrap();
+        let old = s.latest_decision(id).unwrap().unwrap().answer_id;
+        s.record_answer(id,"調査の対象は？",&format!("{quote}。調査までです。")).unwrap();
+        let current = s.latest_decision(id).unwrap().unwrap().answer_id;
+        for args in [request(old,quote),request(current,"改善点の選定から任せます"),request(current,"店頭の注文も変更してください")] {
+            let (_, out) = call(&core, scope.clone(),"report",args).await;
+            assert_eq!(out["reportAccepted"],false);
+            assert!(!s.selects_improvement(id).unwrap());
+            assert!(s.latest_decision(id).unwrap().unwrap().first_report_at.is_none());
+        }
+        let (err, out) = call(&core,scope.clone(),"report",request(current,quote)).await;
+        assert!(!err && out["selection"]=="discover_improvement","{out}");
+        assert!(s.latest_decision(id).unwrap().unwrap().received_at.is_some());
+        assert!(s.selects_improvement(id).unwrap());
+        assert!(s.get_task(id).unwrap().unwrap().brief.is_none());
+        assert!(!s.list_events(id,15).unwrap().iter().any(|e| e.kind!="note" && e.text.contains(quote)));
+        let (_, skip) = call(&core,scope,"report",json!({"state":"needs_you","needs":"表示済みなので見送りますか？",
+            "status_line":"受付済み","evidence":"確認画面に表示済み"})).await;
+        assert_eq!(skip["reportAccepted"],false);
+        let later = create();
+        s.record_answer(later,"確認する手順は？",quote).unwrap();
+        let answer = s.latest_decision(later).unwrap().unwrap().answer_id;
+        call(&core,McpScope::Task(later),"report",json!({"state":"running","status_line":"履歴を確認"})).await;
+        let (_, late) = call(&core,McpScope::Task(later),"report",request(answer,quote)).await;
+        assert_eq!(late["reportAccepted"],false);
+        assert!(!s.selects_improvement(later).unwrap());
+        assert!(toasts(&sink).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_improvement_keeps_failed_checks_for_the_next_attempt() {
+        let (core, _) = core_with_sink();
+        let (_, created) = call(&core, McpScope::Secretary, "create_task",
+            json!({"title":"注文の確認を改善","stages":[],"selection":"discover_improvement"})).await;
+        let id = created["id"].as_i64().unwrap();
+        core.store.update_task(id, TaskPatch { status:Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        let (err, _) = call(&core, McpScope::Task(id), "report", json!({
+            "state":"done","status_line":"取消の確認","improvement_result":"verified","evidence":"注文の状態を確認",
+            "verification":[{"method":"注文の取消","outcome":"failed","observation":"取消が反映されない"}]
+        })).await;
+        assert!(err);
+        assert_eq!(core.store.open_failures(id).unwrap()[0].method, "注文の取消");
+        assert_eq!(core.store.get_task(id).unwrap().unwrap().status, TaskStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn permission_questions_and_specified_work_still_reach_the_user() {
+        for mode in ["discover_improvement", "specified"] {
+            let (core, _) = core_with_sink();
+            let (_, created) = call(&core, McpScope::Secretary, "create_task",
+                json!({"title":"配送手順の確認","stages":[],"selection":mode})).await;
+            let id = created["id"].as_i64().unwrap();
+            core.store.update_task(id, TaskPatch { status:Some(TaskStatus::Running), ..Default::default() }).unwrap();
+            let mut args = json!({"state":"needs_you","status_line":"閲覧権限が必要","needs":"配送記録の閲覧を許可しますか？","evidence":"配送履歴は管理者のみ閲覧可能"});
+            if mode == "discover_improvement" { args["improvement_result"] = json!("permission"); }
+            let (err, result) = call(&core, McpScope::Task(id), "report", args).await;
+            assert!(!err, "{result}");
+            assert_eq!(result["status"], "needs_you", "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn create_task_dedups_by_source_url_and_toasts_only_for_collector() {
         let (core, sink) = core_with_sink();
         let args = json!({"title": "PR #12 のレビュー", "source": "github", "source_url": "https://gh/pull/12", "priority": 2});
@@ -3523,7 +4553,7 @@ mod tests {
         assert_eq!(toasts(&sink)[0]["text"], format!("新しいタスク: #{id} PR #12 のレビュー"));
         assert_eq!(core.store.list_events(id, 10).unwrap()[0].text, "github から: PR #12 のレビュー");
 
-        let (_, by_chat) = call(&core, McpScope::Secretary, "create_task", json!({"title": "経費精算", "executor": "human"})).await;
+        let (_, by_chat) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "経費精算", "executor": "human"})).await;
         assert_eq!(by_chat["task"]["source"], "chat");
         assert_eq!(by_chat["task"]["executor"], "human");
         assert_eq!(toasts(&sink).len(), 1, "秘書が作った時は toast を出さない");
@@ -3543,7 +4573,7 @@ mod tests {
     async fn stages_are_decided_on_create_moved_by_the_worker_and_changed_by_the_secretary() {
         let (core, _) = core_with_sink();
         // 型を id で並べる。始める段階は、省けば最初
-        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "通知", "outcome": "利用者が迷わない", "stages": ["spec", "design", "implementation", "qa", "review"]})).await;
+        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "通知", "outcome": "利用者が迷わない", "stages": ["spec", "design", "implementation", "qa", "review"]})).await;
         assert!(!err, "{res}");
         assert_eq!(res["task"]["phase"], "spec");
         assert_eq!(res["task"]["plan"].as_array().unwrap().iter().map(|r| r["phase"].as_str().unwrap()).collect::<Vec<_>>(), ["spec", "design", "implementation", "qa", "review"]);
@@ -3585,19 +4615,19 @@ mod tests {
     #[tokio::test]
     async fn create_task_leaves_stages_undecided_unless_given_and_workers_cannot_decide_them() {
         let (core, _) = core_with_sink();
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "何か"})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "何か"})).await;
         assert_eq!((&res["task"]["plan"], &res["task"]["phase"]), (&Value::Null, &Value::Null), "省けば未決定（計画役が決める）");
         let (_, res) = call(&core, McpScope::Agent("collector".into()), "create_task", json!({"title": "返信", "stages": []})).await;
         assert_eq!(res["task"]["plan"], json!([]), "段階を踏まないと決めた");
         // 始める段階は、並びの中から
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "PR 済み", "outcome": "利用者が迷わない", "stages": ["implementation", "qa"], "phase": "qa"})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "PR 済み", "outcome": "利用者が迷わない", "stages": ["implementation", "qa"], "phase": "qa"})).await;
         assert_eq!(res["task"]["phase"], "qa");
         for (args, want) in [
-            (json!({"title": "a", "phase": "qa"}), "stages（踏む段階の並び）と一緒に"),
-            (json!({"title": "a", "outcome": "利用者が迷わない", "stages": ["implementation"], "phase": "qa"}), "このチケットの段階 implementation のどれか"),
-            (json!({"title": "a", "stages": [], "phase": "qa"}), "踏む段階が決まっていない"),
-            (json!({"title": "a", "outcome": "利用者が迷わない", "stages": ["deploy"]}), "deploy は段階の型にありません"),
-            (json!({"title": "a", "start_now": true}), "踏む段階を stages で決めてください"),
+            (json!({"selection":"specified","title": "a", "phase": "qa"}), "stages（踏む段階の並び）と一緒に"),
+            (json!({"selection":"specified","title": "a", "outcome": "利用者が迷わない", "stages": ["implementation"], "phase": "qa"}), "このチケットの段階 implementation のどれか"),
+            (json!({"selection":"specified","title": "a", "stages": [], "phase": "qa"}), "踏む段階が決まっていない"),
+            (json!({"selection":"specified","title": "a", "outcome": "利用者が迷わない", "stages": ["deploy"]}), "deploy は段階の型にありません"),
+            (json!({"selection":"specified","title": "a", "start_now": true}), "踏む段階を stages で決めてください"),
         ] {
             let (err, res) = call(&core, McpScope::Secretary, "create_task", args).await;
             assert!(err && res.as_str().unwrap().contains(want), "{want}: {res}");
@@ -3716,7 +4746,7 @@ mod tests {
         let (err, res) = report(json!({"state": "done", "status_line": "x", "result": "r", "acceptance": qa})).await;
         assert!(!err, "{res}");
         // これから決めるチケットは、新しい型から写す
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "次の仕事", "outcome": "利用者が迷わない", "stages": ["plan", "build"]})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "次の仕事", "outcome": "利用者が迷わない", "stages": ["plan", "build"]})).await;
         assert_eq!(res["task"]["plan"][1]["label"], "作る");
     }
 
@@ -3851,7 +4881,7 @@ mod tests {
     async fn a_typo_fix_takes_two_stages_and_its_pr_is_reviewed_with_the_items_it_was_given() {
         let core = pr_core();
         let stages = json!([{ "label": "直す", "workflow": "誤字を直して PR を出す", "acceptance": [{ "title": "誤字が直っている", "how": "差分を読む" }] }, "review"]);
-        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "README の誤字", "outcome": "利用者が迷わない", "stages": stages})).await;
+        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "README の誤字", "outcome": "利用者が迷わない", "stages": stages})).await;
         assert!(!err, "{res}");
         let id = res["id"].as_i64().unwrap();
         let t = task_of(&core, id);
@@ -3893,7 +4923,7 @@ mod tests {
     #[tokio::test]
     async fn a_pr_of_a_task_planned_without_a_review_is_not_reviewed() {
         let core = pr_core();
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "依存の更新", "outcome": "利用者が迷わない", "stages": ["implementation"]})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "依存の更新", "outcome": "利用者が迷わない", "stages": ["implementation"]})).await;
         let id = res["id"].as_i64().unwrap();
         let (err, res) = call(&core, McpScope::Task(id), "report", json!({"state": "done", "status_line": "x", "result": format!("PR {PR}"), "acceptance": all_ok("implementation")})).await;
         assert!(!err, "{res}");
@@ -3910,7 +4940,7 @@ mod tests {
     async fn a_big_feature_waits_for_its_review_in_the_middle_then_goes_on_to_qa() {
         let core = pr_core();
         let stages = json!(["requirements", "spec", "design", "implementation", "review", "qa"]);
-        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "通知の配信", "outcome": "利用者が迷わない", "stages": stages})).await;
+        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "通知の配信", "outcome": "利用者が迷わない", "stages": stages})).await;
         assert!(!err, "{res}");
         let id = res["id"].as_i64().unwrap();
         assert_eq!(stage_ids(&task_of(&core, id)), ["requirements", "spec", "design", "implementation", "review", "qa"]);
@@ -4001,7 +5031,7 @@ mod tests {
             let core = core.clone();
             let stages = stages.clone();
             async move {
-                let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": title, "outcome": "利用者が迷わない", "stages": stages})).await;
+                let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": title, "outcome": "利用者が迷わない", "stages": stages})).await;
                 let id = res["id"].as_i64().unwrap();
                 let args = json!({"state": "blocked", "status_line": "レビューへ", "blocker": "レビュー待ち", "phase": "review", "pr_url": pr, "acceptance": all_ok("implementation")});
                 let (err, res) = call(&core, McpScope::Task(id), "report", args).await;
@@ -4030,7 +5060,7 @@ mod tests {
         assert_eq!(crate::gate::advance_reviewed(&core).unwrap(), vec![manual]);
 
         // レビューが最後の段階のチケットが、レビューの段階に入って待っていたら、通った時に完了になる
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "最後がレビュー", "outcome": "利用者が迷わない", "stages": ["implementation", "review"]})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "最後がレビュー", "outcome": "利用者が迷わない", "stages": ["implementation", "review"]})).await;
         let last = res["id"].as_i64().unwrap();
         let pr9 = "https://github.com/o/api/pull/9";
         let (err, res) = call(&core, McpScope::Task(last), "report", json!({"state": "running", "status_line": "x", "phase": "review", "pr_url": pr9, "acceptance": all_ok("implementation")})).await;
@@ -4050,7 +5080,7 @@ mod tests {
     async fn a_review_started_before_the_task_reported_its_pr_is_redone_with_the_tasks_own_items() {
         let core = pr_core();
         let own_review = json!({ "label": "見てもらう", "verifier": "reviewer", "acceptance": [{ "title": "誤字が無い", "how": "差分を読む" }] });
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "文言の修正", "outcome": "利用者が迷わない", "stages": ["implementation", own_review, "qa"]})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "文言の修正", "outcome": "利用者が迷わない", "stages": ["implementation", own_review, "qa"]})).await;
         let id = res["id"].as_i64().unwrap();
         assert_eq!(stage_ids(&task_of(&core, id)), ["implementation", "s1", "qa"]);
         // チケットが報告する前に PR が見えた: 出したチケットが分からないので、設定の型で始まる
@@ -4091,7 +5121,7 @@ mod tests {
         let waiting = |title: &'static str, pr: &'static str| {
             let core = core.clone();
             async move {
-                let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": title, "outcome": "利用者が迷わない", "stages": ["implementation", "review", "qa"]})).await;
+                let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": title, "outcome": "利用者が迷わない", "stages": ["implementation", "review", "qa"]})).await;
                 let id = res["id"].as_i64().unwrap();
                 let (err, res) = call(&core, McpScope::Task(id), "report", json!({"state": "running", "status_line": "x", "phase": "review", "pr_url": pr, "acceptance": all_ok("implementation")})).await;
                 assert!(!err, "{res}");
@@ -4142,7 +5172,7 @@ mod tests {
     #[tokio::test]
     async fn an_investigation_becomes_development_when_the_secretary_or_pusher_gives_it_stages() {
         let (core, _) = core_with_sink();
-        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "配信が遅い原因を調べる", "stages": []})).await;
+        let (_, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "配信が遅い原因を調べる", "stages": []})).await;
         let id = res["id"].as_i64().unwrap();
         assert_eq!((task_of(&core, id).plan, task_of(&core, id).phase), (Some(vec![]), None));
         let report = |args: Value| call(&core, McpScope::Task(id), "report", args);
@@ -4206,9 +5236,9 @@ mod tests {
         assert!(!err, "{res}");
         assert_eq!(core.store.get_task(t.id).unwrap().unwrap().detail, "## アウトカム\n学生に送料を請求しない\n\n## 元の依頼\n初期値を直す");
 
-        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "直す", "stages": ["implementation"]})).await;
+        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "直す", "stages": ["implementation"]})).await;
         assert!(err && res.as_str().unwrap().contains("outcome に"), "{res}");
-        let (err, _) = call(&core, McpScope::Secretary, "create_task", json!({"title": "返信する", "stages": []})).await;
+        let (err, _) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "返信する", "stages": []})).await;
         assert!(!err, "段階を踏まない仕事には求めない");
     }
 
@@ -4392,12 +5422,12 @@ mod tests {
     async fn create_task_rejects_invalid_values_in_japanese() {
         let (core, _) = core_with_sink();
         for args in [
-            json!({"title": "a", "executor": "robot"}),
-            json!({"title": "a", "status": "running"}),
-            json!({"title": "a", "priority": 5}),
-            json!({"title": "a", "due": "来週"}),
-            json!({"title": "a", "phase": "deploy"}),
-            json!({"title": "   "}),
+            json!({"selection":"specified","title": "a", "executor": "robot"}),
+            json!({"selection":"specified","title": "a", "status": "running"}),
+            json!({"selection":"specified","title": "a", "priority": 5}),
+            json!({"selection":"specified","title": "a", "due": "来週"}),
+            json!({"selection":"specified","title": "a", "phase": "deploy"}),
+            json!({"selection":"specified","title": "   "}),
         ] {
             let (err, body) = call(&core, McpScope::Secretary, "create_task", args.clone()).await;
             assert!(err, "{args}");
@@ -4918,6 +5948,18 @@ mod tests {
         assert!(names().is_empty());
         assert!(!call(&core, scope(), "pstack_guide", args.clone()).await.0);
         assert_eq!(names(), ["ketchup"]);
+        // 版の数字からは推測しない。導入済みで読み取れる場合だけ本人が指定できる。
+        let audit = json!({"name":"no-prose"});
+        assert!(!crate::prompts::pstack_catalog(&path).guides.iter().any(|g|g.name=="no-prose"));
+        assert!(call(&core,scope(),"pstack_guide",audit.clone()).await.0);
+        let folder = root.join("skills/no-prose");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "Check inventory rules").unwrap();
+        assert!(crate::prompts::pstack_catalog(&path).guides.iter().any(|g|g.name=="no-prose"));
+        let (err,guide) = call(&core,scope(),"pstack_guide",audit).await;
+        assert!(!err, "{guide}");
+        assert_eq!(guide["instructions"],"Check inventory rules");
+        assert_eq!(names(), ["ketchup","no-prose"]);
         let done = json!({"state":"done","status_line":"確認済み","result":"出荷可能",
             "verification":[{"method":"在庫を照合","outcome":"passed","observation":"3冊一致","guide":"poteto-mode"}]});
         let (err, retry) = call(&core, scope(), "report", done.clone()).await;
@@ -4925,12 +5967,23 @@ mod tests {
         assert_eq!(retry["reportAccepted"], false);
         assert_eq!(retry["pstackGuide"]["instructions"], "guide text poteto-mode");
         assert_eq!(core.store.get_task(id).unwrap().unwrap().status, TaskStatus::Running);
-        assert_eq!(names(), ["ketchup","poteto-mode"]);
+        assert_eq!(names(), ["ketchup","no-prose","poteto-mode"]);
         let mut invented = done.clone();
         invented["verification"][0]["guide"] = json!("architect");
         assert!(call(&core, scope(), "report", invented).await.0);
-        let (err, result) = call(&core, scope(), "report", done).await;
+        // 手順の取得と検証だけでは、倉庫の再質問に対する照合は済まない。
+        let (err, pending) = call(&core, scope(), "report", done.clone()).await;
+        assert!(!err, "{pending}");
+        assert_eq!(pending["reportAccepted"], false);
+        assert_eq!(pending["matchingAnswer"]["answerId"], prior["matchingAnswer"]["answerId"]);
+        assert_eq!(pending["matchingAnswer"]["answer"], "東側");
+        assert_eq!(core.store.get_task(id).unwrap().unwrap().status, TaskStatus::Running);
+        let mut checked = done;
+        checked["reviewed_answer_id"] = pending["matchingAnswer"]["answerId"].clone();
+        checked["evidence"] = json!("東側の倉庫で出荷対象の3冊を照合しました");
+        let (err, result) = call(&core, scope(), "report", checked).await;
         assert!(!err, "{result}");
+        assert_eq!(result["status"], "done", "{result}");
         let finished = core.store.get_task(id).unwrap().unwrap();
         assert_eq!(finished.status, TaskStatus::Done);
         assert_eq!(finished.brief.unwrap().verification[0].guide.as_deref(), Some("poteto-mode"));
@@ -5009,6 +6062,34 @@ mod tests {
         core.store.update_settings(SettingsPatch { pstack: Some(false), ..Default::default() }).unwrap();
         assert!(call(&core, scope(), "pstack_guide", args).await.0);
         core.runs.unregister_task(id, run);
+    }
+
+    #[tokio::test]
+    async fn approval_history_metadata_stays_out_of_worker_and_secretary_get_task() {
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask { title:"注文の集計".into(), ..Default::default() }).unwrap().id;
+        core.store.update_task(id,TaskPatch{status:Some(TaskStatus::Running),..Default::default()}).unwrap();
+        core.store.insert_approval(&crate::models::Approval {
+            id:"books-approval".into(),task_id:Some(id),requester:"worker".into(),tool_name:"Edit".into(),
+            input:json!({"file_path":"books.txt","new_string":"書籍の変更内容",
+                "belphApproval":{"source":"mcp","action":"edit","target":"books.txt"}}),
+            summary:"書籍の編集".into(),status:ApprovalStatus::Pending,
+            created_at:crate::store::now_rfc3339(),decided_at:None,
+        }).unwrap();
+        core.store.decide_approval("books-approval",ApprovalStatus::Allowed,None).unwrap();
+        let display = core.store.display_events(id,100).unwrap();
+        assert_eq!(display.len(),2);
+        assert!(display.iter().all(|e|e.approval.as_ref().unwrap().input["belphApproval"]["target"]=="books.txt"));
+        for scope in [McpScope::Task(id),McpScope::Secretary] {
+            let (error,res) = call(&core,scope,"get_task",json!({"id":id})).await;
+            assert!(!error,"{res}");
+            let events = res["events"].as_array().unwrap();
+            assert_eq!(events.len(),2);
+            assert!(events.iter().all(|e|e.get("approval").is_none() && e.get("approvalDecision").is_none()));
+            for excluded in ["books-approval","books.txt","書籍の変更内容"] {
+                assert!(!res.to_string().contains(excluded));
+            }
+        }
     }
 
     #[tokio::test]
@@ -5490,6 +6571,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn planned_access_is_optional_and_expires_on_every_new_report() {
+        use crate::approvals::{OpenCodeIntent, take_planned_reason};
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask { title:"書籍の照合".into(),plan:Some(vec![]),..Default::default() }).unwrap().id;
+        let control = crate::runner::RunControl::new();
+        let run = core.runs.try_register_task(id, control.clone()).unwrap();
+        core.store.update_task(id, TaskPatch {status:Some(TaskStatus::Running),
+            session_id:Some("opencode:books".into()),..Default::default()}).unwrap();
+        let peer = Connection { scope:McpScope::Task(id),generation:Some(control.generation()) };
+        let schema = |scope| tool_def("report",&scope,&[],None)["inputSchema"]["properties"]["planned_access"].clone();
+        assert_eq!(schema(McpScope::Task(id))["properties"]["reason"]["maxLength"],60);
+        assert!(schema(McpScope::Desktop).is_null());
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("books.txt");
+        let cwd = dir.path().join("store");
+        let valid = json!({"path":book,"operation":"edit","reason":"書名の誤記を直すため"});
+        let request = json!({"toolCallId":"change","kind":"other","status":"pending","title":dir.path(),
+            "rawInput":{"filepath":book,"parentDir":dir.path()},"locations":[{"path":book},{"path":dir.path()}]});
+        let take = || take_planned_reason(&core,id,control.generation(),Some(OpenCodeIntent::Edit),&request,&cwd);
+        let report = |plan:Value| call_tool(&core,&peer,"report",
+            json!({"state":"running","status_line":"書名を確認中","planned_access":plan}));
+        let accepted = report(valid.clone()).await.unwrap();
+        assert_eq!(accepted["status"],"running");
+        assert!(!accepted.to_string().contains("誤記"));
+        assert!(take().is_some());
+        assert!(take().is_none());
+        for invalid in [
+            json!(null), json!("edit"), json!([valid]), json!({"path":book,"operation":"edit"}),
+            json!({"path":book,"operation":"edit","reason":"訂正","extra":true}),
+            json!({"path":"books.txt","operation":"edit","reason":"訂正"}),
+            json!({"path":dir.path().join("*.txt"),"operation":"edit","reason":"訂正"}),
+            json!({"path":book,"operation":"read","reason":"確認"}),
+            json!({"path":book,"operation":"edit","reason":5}),
+            json!({"path":book,"operation":"edit","reason":"本".repeat(61)}),
+            json!({"path":book,"operation":"edit","reason":"\n訂正"}),
+            json!({"path":book,"operation":"edit","reason":"訂正\u{2028}します"}),
+            json!({"path":book,"operation":"edit","reason":"訂正\u{202e}します"}),
+            json!({"path":book,"operation":"edit","reason":"　"}),
+        ] {
+            report(valid.clone()).await.unwrap();
+            assert_eq!(report(invalid).await.unwrap()["status"],"running");
+            assert!(core.runs.replace_planned_access(id,control.generation(),None).is_none());
+        }
+        report(valid.clone()).await.unwrap();
+        call_tool(&core,&peer,"report",json!({"state":"running","status_line":"書名を照合中"})).await.unwrap();
+        assert!(take().is_none());
+        report(valid.clone()).await.unwrap();
+        assert!(call_tool(&core,&peer,"report",json!({"state":"running"})).await.is_err());
+        assert!(take().is_none());
+        report(valid.clone()).await.unwrap();
+        call_tool(&core,&peer,"report",json!({"state":"blocked","status_line":"在庫待ち",
+            "blocker":"在庫更新を待っています","planned_access":valid})).await.unwrap();
+        assert!(core.runs.replace_planned_access(id,control.generation(),None).is_none());
+        core.runs.unregister_task(id,run);
+    }
+
+    #[tokio::test]
     async fn resumed_worker_rejects_old_url_and_in_flight_batch_even_in_the_same_conversation() {
         let (core, _) = core_with_sink();
         let ep = serve(core.clone()).await.unwrap();
@@ -5610,7 +6748,7 @@ esac"#;
         let core = crate::state::testing::core_with_fake_claude(dir.path(), SECRETARY_RECORDS_WORKER_FINISHES);
         serve(core.clone()).await.unwrap();
 
-        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"title": "Issue とチケットの突合", "stages": [], "start_now": true})).await;
+        let (err, res) = call(&core, McpScope::Secretary, "create_task", json!({"selection":"specified","title": "Issue とチケットの突合", "stages": [], "start_now": true})).await;
         assert!(!err, "{res}");
         let id = res["id"].as_i64().unwrap();
 
@@ -5718,16 +6856,17 @@ esac"#;
         assert_eq!(answer,fallback["matchingAnswer"]["answerId"]);
         let mut progress = json!({"state":"running","status_line":"集計中","reviewed_answer_id":answer});
         assert_eq!(count(),0);
-        assert!(!report(progress.clone()).await.0);
+        let (error, missing) = report(progress.clone()).await;
+        assert!(!error && missing["reportAccepted"] == false);
+        assert_eq!(missing["matchingAnswer"]["answerId"], answer);
         progress["evidence"] = json!("対象の棚に変更なし");
-        assert!(!report(progress.clone()).await.0);
         assert_eq!(count(),0);
-        ask().await;
         let mut wrong = progress.clone();
         wrong["reviewed_answer_id"] = json!(-1);
-        assert!(!report(wrong).await.0);
+        let (error, mismatch) = report(wrong).await;
+        assert!(!error && mismatch["reportAccepted"] == false);
+        assert_eq!(mismatch["matchingAnswer"]["answerId"], answer);
         assert_eq!(count(),0);
-        ask().await;
         let mut invalid = progress.clone();
         invalid["evidence"] = json!("長".repeat(601));
         assert!(report(invalid).await.0);
@@ -5752,6 +6891,238 @@ esac"#;
         core.store.record_answer(id,"棚は？","二段目").unwrap();
         for _ in 0..35 { core.store.add_event(id,"instruction","残りも確認").unwrap(); }
         assert_eq!(linked(),crate::models::ReviewedAnswer { superseded:true, ..before });
+    }
+
+    #[tokio::test]
+    async fn direct_decision_survives_rate_limit_without_consuming_an_older_instruction() {
+        for provider in ["codex","opencode"] {
+            let (core, _) = core_with_sink();
+            let store = &core.store;
+            let id = store.create_task(NewTask {title:"書籍の発送".into(),plan:Some(vec![]),..Default::default()}).unwrap().id;
+            let launch = || store.update_task(id,TaskPatch { status:Some(TaskStatus::Running),
+                session_id:Some(format!("{provider}:books")),needs:Some(String::new()),reset_worker_steps:true,..Default::default() }).unwrap();
+            launch();
+            let get = || call(&core,McpScope::Task(id),"get_task",json!({}));
+            let report = |args| call(&core,McpScope::Task(id),"report",args);
+            store.queue_instruction(id,"在庫は何冊？").unwrap();
+            store.take_instructions(id).unwrap();
+            let instruction = store.pending_reply_ids(id).unwrap()[0];
+            let question = "発送方法は？";
+            assert_eq!(report(json!({"state":"needs_you","needs":question,"status_line":"入荷待ち",
+                "evidence":"1冊が未入荷","choices":[{"label":"分けて発送","consequence":"明日と来週の2回"},
+                    {"label":"まとめて発送","consequence":"来週1回"}]})).await.1["status"],"needs_you");
+            let before = store.get_task(id).unwrap().unwrap();
+            launch();
+            store.record_answer_with_context(id,question,"2番",before.brief.as_ref()).unwrap();
+            let latest = || store.board_cards().unwrap().remove(0).latest_decision.unwrap();
+            let answer = latest();
+            assert_eq!(answer.answer,"2番");
+            assert!(answer.received_at.is_none() && answer.first_report_at.is_none());
+            orchestrator::finalize_worker(&core,id,orchestrator::Outcome::Error {message:"HTTP 429 Too Many Requests".into()}).unwrap();
+            assert_eq!(latest(),answer);
+            for _ in 0..40 { store.add_event(id,"status","確認").unwrap(); }
+            launch();
+            let handoff = get().await.1;
+            assert_eq!(handoff["resumeReport"]["line"],"入荷待ち");
+            assert_eq!(handoff["pendingDecision"],json!(answer));
+            assert_eq!(handoff["pendingDecision"]["previousReport"]["choices"][1]["label"],"まとめて発送");
+            assert!(handoff.get("priorAnswers").is_none());
+            for unlinked in [
+                json!({"state":"running","status_line":"確認中","received_answer_id":instruction}),
+                json!({"state":"running","status_line":"確認中","reply":"まとめて発送します"}),
+                json!({"state":"running","status_line":"確認中","reply_progress":"発送方法を確認中"}),
+                json!({"state":"running","status_line":"確認中","received_answer_id":answer.answer_id,"reply":"2番で進めます"}),
+            ] {
+                assert_eq!(report(unlinked).await.1["reportAccepted"],false);
+                assert_eq!(latest(),answer);
+                assert_eq!(store.pending_reply_ids(id).unwrap(),[instruction]);
+            }
+            assert_eq!(report(json!({"state":"running","status_line":"出荷票を準備",
+                "received_answer_id":answer.answer_id})).await.1["status"],"running");
+            let seen = latest();
+            assert!(seen.first_report_at.is_some() && seen.received_at.is_some());
+            assert!(get().await.1.get("pendingDecision").is_none());
+            assert_eq!(report(json!({"state":"done","status_line":"発送準備完了","reply":"まとめて発送"})).await.1["reportAccepted"],false);
+            assert_eq!(report(json!({"state":"done","status_line":"発送準備完了","reply":"在庫は3冊です",
+                "reply_to_ids":[instruction]})).await.1["status"],"done");
+            assert_eq!(seen,store.latest_decision(id).unwrap().unwrap());
+            assert_eq!(store.awaiting_replies(id).unwrap(),0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_review_after_429_preserves_the_matching_answer_until_the_worker_checks_it() {
+        use orchestrator::{guard_done, Guarded, Outcome};
+        for provider in ["codex", "opencode"] {
+            let (core, _) = core_with_sink();
+            let s = &core.store;
+            let id = s.create_task(NewTask { title: "書籍の発送".into(), plan: Some(vec![]), ..Default::default() }).unwrap().id;
+            let launch = |keep_pending_answer| s.update_task(id, TaskPatch {
+                status: Some(TaskStatus::Running), session_id: Some(format!("{provider}:books")),
+                needs: Some(String::new()), reset_worker_steps: true, keep_pending_answer, ..Default::default()
+            }).unwrap();
+            launch(false);
+            let report = |args| call(&core, McpScope::Task(id), "report", args);
+            s.record_answer(id, "出荷元は？", "西倉庫").unwrap();
+            let warehouse = s.latest_decision(id).unwrap().unwrap().answer_id;
+            s.record_answer(id, "発送方法は？", "船便").unwrap();
+            let shipping = s.latest_decision(id).unwrap().unwrap();
+            let ask = report(json!({"state":"needs_you","status_line":"出荷元は？"})).await.1;
+            assert_eq!(ask["matchingAnswer"]["answerId"], warehouse);
+            orchestrator::finalize_worker(&core, id, Outcome::Error {message:"HTTP 429 Too Many Requests".into()}).unwrap();
+            assert_eq!(s.get_task(id).unwrap().unwrap().status, TaskStatus::NeedsYou);
+            launch(false);
+            let handoff = s.decision_handoff(id).unwrap();
+            assert_eq!(handoff["pendingDecision"]["answerId"], shipping.answer_id);
+            assert_eq!(handoff["matchingAnswer"]["answerId"], warehouse);
+
+            // 報告を事前確認した後、保存時点で番号が食い違った場合も受信確認と照合をまとめて戻す。
+            let stale = TaskPatch {
+                worker_report: true, status: Some(TaskStatus::Running), received_answer_id: Some(shipping.answer_id),
+                continued_answer_id: Some(shipping.answer_id),
+                brief: Some(crate::models::ReportBrief { evidence: Some("船便で発送".into()), ..Default::default() }),
+                ..Default::default()
+            };
+            assert!(s.update_task(id, stale).unwrap_err().to_string().contains("matchingAnswer"));
+            assert_eq!(s.decision_handoff(id).unwrap(), handoff);
+            let mut progress = json!({"state":"running","status_line":"出荷元を照合",
+                "received_answer_id":shipping.answer_id,"reviewed_answer_id":shipping.answer_id,"evidence":"船便で発送"});
+            for attempt in [progress.clone(), json!({"state":"running","status_line":"出荷元を照合","reviewed_answer_id":warehouse}),
+                json!({"state":"done","status_line":"発送を確認"})] {
+                let (error, rejected) = report(attempt).await;
+                assert!(!error && rejected["reportAccepted"] == false, "{provider} {rejected}");
+                assert_eq!(rejected["matchingAnswer"]["answerId"], warehouse);
+                assert_eq!(s.latest_decision(id).unwrap().unwrap(), shipping);
+                assert_eq!(s.get_task(id).unwrap().unwrap().status, TaskStatus::Running);
+            }
+            let Guarded::Retry(prompt) = guard_done(&core, id, Outcome::Unreported).unwrap() else {
+                panic!("回答の照合を実行役に戻さず、本人に回した");
+            };
+            assert!(prompt.contains("西倉庫") && prompt.contains("操作の許可ではありません"));
+            launch(true);
+            progress["reviewed_answer_id"] = json!(warehouse);
+            progress["evidence"] = json!("西倉庫に入荷済み");
+            assert_eq!(report(progress).await.1["status"], "running");
+            assert!(s.decision_handoff(id).unwrap().get("matchingAnswer").is_none());
+            assert!(s.latest_decision(id).unwrap().unwrap().received_at.is_some());
+            assert_eq!(report(json!({"state":"done","status_line":"出荷元を確認"})).await.1["status"], "done");
+            assert_eq!(s.count_events_since_progress(id, "progress", "前回の回答を照合するため再開").unwrap(), 1);
+            assert_eq!(s.list_events(id, 30).unwrap().iter().filter(|e| e.kind == "answer_continued").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_decision_and_earlier_matching_answer_remain_distinct_across_restart() {
+        let (core, _) = core_with_sink();
+        let s = &core.store;
+        let id = s.create_task(NewTask {title:"書籍の注文".into(),status:Some(TaskStatus::Running),..Default::default()}).unwrap().id;
+        let report = |args| call(&core,McpScope::Task(id),"report",args);
+        s.record_answer(id,"倉庫は？","西").unwrap();
+        let warehouse = s.latest_decision(id).unwrap().unwrap().answer_id;
+        s.record_answer(id,"発送方法は？","船便").unwrap();
+        let answer = s.latest_decision(id).unwrap().unwrap();
+        let ask = json!({"state":"needs_you","status_line":"倉庫は？"});
+        assert_eq!(report(ask).await.1["matchingAnswer"]["answerId"],warehouse);
+        for interrupted in [true,false] {
+            if interrupted {
+                orchestrator::finalize_worker(&core,id,orchestrator::Outcome::Error {message:"HTTP 429 Too Many Requests".into()}).unwrap();
+            } else {
+                orchestrator::recover_on_startup(&core).unwrap();
+            }
+            let handoff = s.decision_handoff(id).unwrap();
+            assert_eq!(handoff["matchingAnswer"]["answer"],"西");
+            assert_eq!(handoff["pendingDecision"],json!(answer));
+            s.update_task(id,TaskPatch {status:Some(TaskStatus::Running),reset_worker_steps:true,..Default::default()}).unwrap();
+        }
+        let get = || call(&core,McpScope::Task(id),"get_task",json!({}));
+        assert_eq!(get().await.1["matchingAnswer"]["answerId"],warehouse);
+        assert_eq!(report(json!({"state":"running","status_line":"作業を再開"})).await.1["status"],"running");
+        let after = s.latest_decision(id).unwrap().unwrap();
+        assert!(after.first_report_at.is_some() && after.received_at.is_none());
+        assert!(get().await.1.get("pendingDecision").is_none());
+        assert_eq!(get().await.1["matchingAnswer"]["answerId"],warehouse);
+        let unfinished = report(json!({"state":"done","status_line":"完了"})).await.1;
+        assert_eq!(unfinished["reportAccepted"],false);
+        assert_eq!(unfinished["matchingAnswer"]["answerId"],warehouse);
+        assert_eq!(s.get_task(id).unwrap().unwrap().status,TaskStatus::Running);
+        assert_eq!(report(json!({"state":"running","status_line":"倉庫確認","reviewed_answer_id":warehouse,
+            "evidence":"西側の在庫に変更なし"})).await.1["status"],"running");
+        assert!(get().await.1.get("matchingAnswer").is_none());
+        assert_eq!(s.latest_decision(id).unwrap().unwrap(),after);
+        assert!(s.list_events(id,20).unwrap().iter().any(|e| e.kind=="answer_continued"));
+    }
+
+    #[tokio::test]
+    async fn repeat_question_requires_a_current_review_and_a_changed_reason() {
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask { title:"発送元の選定".into(), status:Some(TaskStatus::Running), ..Default::default() }).unwrap().id;
+        let original = crate::models::ReportBrief { evidence:Some("両方の倉庫に在庫あり".into()), ..Default::default() };
+        core.store.record_answer_with_context(id,"どの倉庫？","西側",Some(&original)).unwrap();
+        let answer = core.store.list_events(id,1).unwrap()[0].id;
+        let ask = |reason| call(&core,McpScope::Task(id),"report",json!({
+            "state":"needs_you","needs":"どの倉庫？","status_line":"出荷の確認","reviewed_answer_id":answer,"evidence":reason,
+        }));
+        // 履歴から直接拾った番号や、照合後に前回の根拠を転載しただけでは同じ質問を再送しない。
+        for reason in ["出荷の確認", "両方の倉庫に在庫あり"] {
+            let (err, response) = ask(reason).await;
+            assert!(!err, "{response}");
+            assert_eq!(response["reportAccepted"],false,"{response}");
+            assert_eq!(response["matchingAnswer"]["answer"],"西側");
+            assert_eq!(core.store.get_task(id).unwrap().unwrap().status,TaskStatus::Running);
+        }
+        assert_eq!(ask("西側は本日休業のため発送できません").await.1["status"],"needs_you");
+    }
+
+    #[tokio::test]
+    async fn review_exit_neither_hands_back_nor_completes_an_unresolved_question() {
+        use orchestrator::{guard_done, Guarded, Outcome};
+        for exit in [Outcome::Unreported, Outcome::Done { result:"調査終了".into() }] {
+            let (core, _) = core_with_sink();
+            let id = core.store.create_task(NewTask { title:"在庫を確認".into(), status:Some(TaskStatus::Running), ..Default::default() }).unwrap().id;
+            let ask = || call(&core,McpScope::Task(id),"report",json!({"state":"needs_you","status_line":"出荷元は？"}));
+            core.store.record_answer(id,"出荷元は？","南倉庫").unwrap();
+            for n in 0..8 { core.store.record_answer(id,&format!("棚{n}"),"集計済み").unwrap(); }
+            assert_eq!(ask().await.1["reportAccepted"],false);
+            let guard = || guard_done(&core,id,exit.clone()).unwrap();
+            assert!(matches!(guard(),Guarded::Retry(prompt) if prompt.contains("南倉庫") && prompt.contains("reviewed_answer_id")));
+            core.store.update_task(id,TaskPatch {
+                status:Some(TaskStatus::Running),reset_worker_steps:true,keep_pending_answer:true,..Default::default()
+            }).unwrap();
+            assert!(core.store.pending_answer_review(&core.store.get_task(id).unwrap().unwrap()).unwrap().is_some());
+            core.store.add_event(id,"note","集計中").unwrap();
+            assert_eq!(ask().await.1["reportAccepted"],false);
+            assert!(matches!(guard(),Guarded::Finalize(Outcome::NeedsYou { .. })));
+            core.store.record_answer(id,"出荷元は？","北倉庫").unwrap();
+            assert_eq!(ask().await.1["reportAccepted"],false);
+            assert!(matches!(guard(),Guarded::Retry(prompt) if prompt.contains("北倉庫") && !prompt.contains("南倉庫")));
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_review_respects_pending_approvals_and_undelivered_instructions() {
+        use crate::models::{Approval, ApprovalStatus};
+        use orchestrator::{guard_done, Guarded, Outcome};
+        let (core, _) = core_with_sink();
+        let id = core.store.create_task(NewTask { title:"配送確認".into(), status:Some(TaskStatus::Running), ..Default::default() }).unwrap().id;
+        core.store.record_answer(id,"配送先は？","書店").unwrap();
+        let ask = || call(&core,McpScope::Task(id),"report",json!({"state":"needs_you","needs":"配送先は？","status_line":"発送準備"}));
+        core.store.insert_approval(&Approval {
+            id:"read".into(),task_id:Some(id),requester:"worker".into(),tool_name:"Read".into(),
+            input:json!({}),summary:"注文の閲覧".into(),status:ApprovalStatus::Pending,
+            created_at:crate::store::now_rfc3339(),decided_at:None,
+        }).unwrap();
+        assert!(ask().await.0);
+        assert!(core.store.waiting_for_approval(id).unwrap());
+        core.store.decide_approval("read",ApprovalStatus::Allowed,None).unwrap();
+        assert_eq!(ask().await.1["reportAccepted"],false);
+        core.store.queue_instruction(id,"配送時間を確認").unwrap();
+        let guard = || guard_done(&core,id,Outcome::Unreported).unwrap();
+        assert!(matches!(guard(),Guarded::Retry(prompt) if prompt.contains("追加指示")));
+        assert_eq!(core.store.claim_retry_instructions(id).unwrap(),["配送時間を確認"]);
+        core.store.launched(id).unwrap();
+        assert!(matches!(guard(),Guarded::Retry(prompt) if prompt.contains("reply")));
+        assert!(core.store.claim_retry_instructions(id).unwrap().is_empty());
+        assert!(matches!(guard(),Guarded::Finalize(Outcome::NeedsYou { .. })));
     }
 
     #[tokio::test]

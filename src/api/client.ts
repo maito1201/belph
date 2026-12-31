@@ -16,14 +16,18 @@ import type {
   Settings,
   SettingsPatch,
   Snapshot,
+  MessageOrigin,
   Task,
+  TaskWorkspace,
   TaskDiff,
+  DiffSubmission,
   TaskEvent,
   TaskEffort,
   Toast,
   Workflow, PersonalizeShow } from "./types";
 
 export interface BackendEvents {
+  "ticket-requested": null;
   "tasks-changed": Task[];
   "approvals-changed": Approval[];
   "chat-message": ChatMessage;
@@ -64,10 +68,15 @@ export interface BelphClient {
   checkAgentModel(provider: AgentProvider): Promise<string>;
   /** 秘書に話しかける。全ての操作は基本これで行う */
   sendChat(text: string): Promise<void>;
-  decideApproval(id: string, allow: boolean, message?: string, repeatRead?: boolean): Promise<void>;
+  decideApproval(id: string, allow: boolean, message?: string, repeatRead?: boolean, compareReadId?: string): Promise<void>;
+  scheduleResumeOnce(taskId: number, updatedAt: string, resetAt?: number, replaceAt?: string): Promise<void>;
+  scheduleResumesOnce(items: { taskId: number; updatedAt: string }[], resetAt: number): Promise<void>;
+  cancelResumeOnce(taskId: number, at: string): Promise<void>;
   revokeRead(taskId: number, grantId: string): Promise<void>;
   getTaskEffort(): Promise<TaskEffort[]>;
   getTaskEvents(taskId: number): Promise<TaskEvent[]>;
+  getTaskWorkspace(taskId: number): Promise<TaskWorkspace | null>;
+  startTicket(taskId: number, updatedAt: string, message: string, workspace: TaskWorkspace | null): Promise<void>;
   /** チケットの仕事で加わったコード差分（実行中なら今の作業ツリーとの差） */
   getTaskDiff(taskId: number): Promise<TaskDiff>;
   /** 受け入れ要件の結果（チケット・段階・項目ごと）と、PR のレビューとのつながり */
@@ -80,11 +89,13 @@ export interface BelphClient {
   moveTask(taskId: number, beforeId: number | null): Promise<Task>;
   /** 緊急停止 */
   acknowledgeDeliveryIssue(taskId: number, eventId: number): Promise<void>;
+  acknowledgeFileDifference(taskId: number, instructionId: number): Promise<void>;
   acknowledgeChanges(changeIds: number[], checkIds?: number[]): Promise<void>;
   readReplies(taskId: number, through: number): Promise<void>;
   editInstruction(taskId: number, eventId: number, revision: number, kind: string, text: string): Promise<void>;
   withdrawInstruction(taskId: number, eventId: number, revision?: number): Promise<void>;
-  messageTask(taskId: number, message: string, target: Pick<Task, "status" | "executor" | "sessionId" | "activeRun" | "blocker">, decision?: string | null, guide?: string): Promise<void>;
+  messageTask(taskId: number, message: string, target: Pick<Task, "status" | "executor" | "sessionId" | "activeRun" | "blocker"> & MessageOrigin,
+    decision?: string | null, guide?: string, review?: DiffSubmission): Promise<void>;
   stopTask(taskId: number): Promise<Task>;
   /** 手動完了。PR 検品をマージ可にする場合のみ確認済みの版が必須。 */
   completeTask(taskId: number, expectedReview?: ExpectedReview): Promise<Task>;
@@ -102,7 +113,8 @@ export interface BelphClient {
   saveWorkflow(workflow: Workflow): Promise<Workflow>;
   /** 既定の図に戻す */
   resetWorkflow(): Promise<Workflow>;
-  setMode(mode: Mode): Promise<void>;
+  setMode(mode: Mode, taskId?: number): Promise<void>;
+  takeTicketRequest(): Promise<number | null>;
   /** ミニ表示の大きさを中身に合わせる */
   resizeMini(width: number, height: number): Promise<void>;
   /** 外部 URL をブラウザで開く */

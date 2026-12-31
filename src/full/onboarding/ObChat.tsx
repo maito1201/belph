@@ -41,8 +41,11 @@ export default function ObChat({ ob, chaptersInStage }: ObChatProps) {
     if (!log) return;
     // 今の拍のやり取り（問い・答え・返事）が全部入る高さにする。前の拍の発言は、その上に少しだけ覗かせる
     const first = log.querySelector<HTMLElement>("[data-here]");
-    const peek = first?.previousElementSibling ? PEEK : 0;
-    log.classList.toggle("has-earlier", peek > 0);
+    const earlier = !!first?.previousElementSibling;
+    const editing = turn === "ask" && (ob.scene === "stages" || ob.scene === "policy" || ob.scene === "profile");
+    // 質問は書き込む場所と一緒に見せる。前の返答は上へ送ると読める。
+    const peek = editing ? parseFloat(getComputedStyle(log).paddingTop) || 0 : earlier ? PEEK : 0;
+    log.classList.toggle("has-earlier", earlier);
     // 前に決めた高さが残っていると、中身より高い時に測り違える
     log.style.height = "";
     if (first) log.style.height = `${log.scrollHeight - first.offsetTop + peek}px`;
@@ -143,12 +146,7 @@ export default function ObChat({ ob, chaptersInStage }: ObChatProps) {
               <StatusIcon status="needs_you" size={12} />
               あなたの番
             </span>
-          ) : (
-            <span className="chat-state">
-              <span className="dot" aria-hidden="true" />
-              待機中
-            </span>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -186,14 +184,9 @@ export default function ObChat({ ob, chaptersInStage }: ObChatProps) {
                   {ob.primary}
                   <kbd>Enter</kbd>
                 </button>
-                {!ob.intro && (
-                  <button type="button" className="btn btn-ghost" onClick={ob.openQuestion} disabled={!ob.canQuestion}>
+                {!ob.intro && ob.canQuestion && (
+                  <button type="button" className="btn btn-ghost" onClick={ob.openQuestion}>
                     質問・修正を頼む
-                  </button>
-                )}
-                {ob.hand && ob.mode === "setup" && (
-                  <button type="button" className="btn btn-ghost" onClick={ob.closeHand}>
-                    説明に戻る
                   </button>
                 )}
                 {!ob.intro && ob.canBack && (

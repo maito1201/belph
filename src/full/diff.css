@@ -18,7 +18,7 @@
   white-space: nowrap;
 }
 .drawer-diff-summary:hover { color: var(--fg); }
-.drawer-diff-name { margin-left: auto; text-overflow: ellipsis; overflow: hidden; }
+.drawer-diff-name { margin-left: auto; white-space: normal; overflow-wrap: anywhere; }
 .diff-add { color: var(--st-done); }
 .diff-del { color: var(--st-blocked); }
 
@@ -99,9 +99,7 @@
 
 .diff-head-title h2 {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   margin: 0;
   font-size: 14px;
   font-weight: 600;
@@ -166,7 +164,7 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(220px, 290px) minmax(0, 1fr);
+  grid-template-columns: clamp(248px, 28%, 310px) minmax(0, 1fr);
 }
 
 .diff-files {
@@ -215,25 +213,33 @@
   min-width: 0;
 }
 
-.diff-file-btn-path .mono {
+.diff-path {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
-  font-size: 12px;
 }
-
-.diff-file-old {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--fg-faint);
-}
+.diff-path strong { font-weight: 550; color: var(--fg); }
+.diff-path span, .diff-file-old { font-size: 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
+.diff-status { align-self: start; margin-top: 2px; }
+.diff-status-added { color: var(--st-done); }
+.diff-status-deleted { color: var(--st-blocked); }
+.diff-status-renamed { color: var(--st-info); }
+.diff-review .mono { word-break: normal; }
+.diff-review .diff-code { font-size: 13px; text-indent: -2ch; padding-left: calc(6px + 2ch); }
+.diff-editor button { justify-self: center; font-size: 12px; }
+.diff-review .diff-send { min-height: 30px; padding-inline: 12px; }
+.diff-count.registered { color: var(--fg-muted); }
+.diff-file-btn-stats { align-self: start; margin-top: 1px; flex-wrap: wrap; justify-content: flex-end; }
+.diff-count { flex-basis: 100%; justify-content: flex-end; }
 
 .diff-file-btn-stats {
   display: inline-flex;
-  gap: 4px;
+  gap: 6px;
   font-size: 12px;
   white-space: nowrap;
-  color: var(--fg-faint);
+  color: var(--fg-muted);
 }
 
 .diff-main {
@@ -297,22 +303,24 @@
   background: color-mix(in srgb, var(--st-info) 10%, var(--bg-card));
   color: var(--fg-muted);
   font-size: 12px;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-lines {
-  min-width: max-content;
+  min-width: 0;
 }
 
 .diff-line {
   display: grid;
   position: relative;
-  grid-template-columns: 48px 48px 16px minmax(0, 1fr);
+  grid-template-columns: minmax(38px, max-content) minmax(38px, max-content) 16px minmax(0, 1fr);
+  padding-left: 30px;
   align-items: baseline;
-  width: max-content;
-  min-width: 100%;
+  width: 100%;
   font-size: 13px;
   line-height: 1.7;
+  scroll-margin: 24px;
 }
 
 .diff-line-add {
@@ -328,25 +336,24 @@
   color: var(--fg-faint);
 }
 
-/* 空いている側の行番号欄だけを使う。コードの選択やコピーを妨げない。 */
+/* 追加と削除を同じ列から操作する。コードと行番号には重ねない。 */
 .diff-ask {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 48px;
+  width: 30px;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
   border-radius: var(--radius-xs);
-  color: var(--fg-strong);
-  background: var(--bg-active);
-  opacity: 0;
+  color: var(--fg-muted);
+  background: transparent;
   cursor: pointer;
 }
-.diff-line-del .diff-ask { left: 48px; }
-.diff-line:hover .diff-ask, .diff-ask:focus-visible { opacity: 1; }
-@media (hover: none) {
-  .diff-ask { opacity: 1; }
+.diff-ask:focus-visible { outline-offset: -2px; }
+.diff-line:hover .diff-ask, .diff-ask:focus-visible, .diff-line.is-writing .diff-ask {
+  background: color-mix(in srgb, var(--st-info) 18%, var(--bg-app));
+  color: var(--fg-strong);
 }
 
 .diff-no {
@@ -372,8 +379,9 @@
 }
 
 .diff-code {
-  padding-right: 16px;
-  white-space: pre;
+  padding: 2px 14px 2px 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--fg);
 }
 
@@ -386,6 +394,94 @@
   color: var(--fg-faint);
 }
 
+.diff-count, .drawer-comment-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--st-info);
+}
+.diff-comment {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 64px);
+  margin: 7px 16px 10px 48px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--st-info);
+  border-radius: var(--radius-s);
+  background: var(--bg-panel);
+  color: var(--fg);
+  line-height: 1.6;
+  text-align: left;
+  font-size: 14px;
+  scroll-margin-block: 42px 16px;
+}
+.diff-comment svg { flex: none; }
+.diff-body-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-draft { cursor: pointer; }
+.diff-draft:hover { background: var(--bg-hover); }
+.diff-draft svg, .diff-send svg { flex: none; }
+.diff-draft svg { color: var(--st-info); }
+.diff-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(28px, auto) 28px;
+  padding: 6px;
+  gap: 2px 6px;
+  border: 1px solid var(--st-info);
+}
+.diff-editor textarea {
+  grid-row: span 2;
+  width: 100%;
+  /* 先頭・末尾へ移動しても上下に隣の文字が欠けて残らないよう、余白は外枠に置く。 */
+  align-self: center;
+  field-sizing: content;
+  resize: none;
+  padding: 0 7px;
+  font: inherit;
+  line-height: 22px;
+  min-height: 2lh;
+  max-height: 5lh;
+  color: var(--fg-strong);
+  background: var(--bg-panel);
+  border: none;
+}
+.diff-editor textarea:focus { outline: none; box-shadow: none; }
+.diff-comment-remove:hover { color: var(--danger); }
+.diff-submitted { font-size: 13px; border-color: var(--line); }
+.diff-submitted button, .diff-unplaced button, .diff-delivery {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.diff-submitted button { margin-left: auto; }
+.diff-delivery { color: var(--fg-muted); }
+.diff-problem, .diff-detached {
+  padding: 9px 16px;
+  margin: 0;
+  flex: none;
+  max-height: 28%;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+.diff-problem { color: var(--danger); }
+.diff-detached strong { color: var(--st-needs); }
+.diff-unplaced { display: flex; gap: 12px; align-items: center; margin: 6px 0; }
+.diff-unplaced .diff-delivery { display: block; }
+.diff-unplaced .diff-body-text { margin-right: auto; }
+.diff-detached summary { cursor: pointer; color: var(--fg-muted); }
+.diff-detached summary svg { vertical-align: middle; margin-right: 5px; }
+.diff-head { max-height: 32%; overflow: auto; }
+.diff-file-btn { flex: none; }
+.diff-single { max-height: 22vh; overflow: auto; }
+.diff-main, .diff-comment, .diff-send { animation: review-in 150ms var(--ease); }
+@keyframes review-in {
+  from { opacity: .6; transform: translateY(-4px); }
+}
 @media (max-width: 760px) {
   .diff-review { width: calc(100vw - 16px); height: calc(100vh - 16px); max-height: none; }
   .diff-head-title { flex-wrap: wrap; gap: 4px 10px; }
@@ -404,7 +500,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .diff-scrim,
+  .diff-scrim, .diff-main, .diff-comment, .diff-send,
   .diff-review {
     animation: none;
   }

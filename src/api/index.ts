@@ -1,5 +1,5 @@
 import type { BelphClient } from "./client";
-import { createMockClient, demoFactoryTasks, demoFirstRun, demoSnapshot } from "./mockClient";
+import { createMockClient, demoFactoryTasks, demoFirstRun, demoSnapshot, demoWorkspaceTicket } from "./mockClient";
 import { playDemoEngine } from "./demoRuns";
 import { tauriClient } from "./tauriClient";
 
@@ -9,7 +9,11 @@ const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 export const client: BelphClient = inTauri ? tauriClient : demoClient();
 
 function demoClient(): BelphClient {
-  const c = createMockClient(browserDemo());
+  const s = browserDemo();
+  const { ticket, workspace } = demoWorkspaceTicket();
+  if (s.settings.onboardingDone) s.tasks.push(ticket);
+  const c = createMockClient(s);
+  c.workspaces.set(ticket.id, workspace);
   playDemoEngine(c);
   return c;
 }

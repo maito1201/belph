@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BackendEvents, EventName } from "./client";
 import { createMockClient, demoFirstRun, demoSnapshot, type MockClient } from "./mockClient";
-import type { OnboardingStep, Snapshot } from "./types";
+import type { Approval, OnboardingStep, Snapshot, Task } from "./types";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -38,6 +38,260 @@ describe("demoFirstRun", () => {
     expect(s.settings.onboardingDone).toBe(false);
     expect(s.settings.onboardingChapter).toBe(0);
     expect(s.chat).toEqual([]);
+  });
+});
+
+describe("利用制限後に1回だけ再開する予約", () => {
+  const setup = (patch?: Partial<Task>) => {
+    const data = demoSnapshot();
+    data.settings.autopilot = false;
+    const task = data.tasks.find(t => t.id === 13)!;
+    Object.assign(task, {
+      status: "needs_you", needs: "エラーで止まりました: HTTP 429 Too Many Requests",
+      activity: "", canScheduleResume: true,
+    }, patch);
+    const client = createMockClient(data);
+    const snapshot = async () => (await client.getSnapshot()).tasks.find(t => t.id === task.id)!;
+    const schedule = () => client.scheduleResumeOnce(task.id, task.updatedAt);
+    return { task, client, snapshot, schedule };
+  };
+
+  it("停止時刻を保ったまま15分後の予約と取消を通知し、質問への回答や指示は増やさない", async () => {
+    const { task, client, snapshot, schedule } = setup();
+    const events: Task[] = [];
+    await client.listen("tasks-changed", list => events.push(list.find(t => t.id === task.id)!));
+    const at = new Date(Date.now() + 15 * 60_000).toISOString();
+    await expect(client.scheduleResumeOnce(task.id, "古い版")).rejects.toThrow("更新されました");
+    await schedule();
+    await expect(schedule()).rejects.toThrow("予約済み");
+    expect(await snapshot()).toMatchObject({ status: "needs_you", updatedAt: task.updatedAt, resumeOnceAt: at });
+    expect(events).toHaveLength(1);
+    expect(events[0].canScheduleResume).toBeFalsy();
+    await client.cancelResumeOnce(task.id, at);
+    expect(events[1]).toMatchObject({ status: "needs_you", updatedAt: task.updatedAt, canScheduleResume: true });
+    expect(events[1].resumeOnceAt).toBeFalsy();
+    expect((await client.getSnapshot()).settings.autopilot).toBe(false);
+    expect((await client.getTaskEvents(task.id)).some(e => e.kind === "note" || e.kind === "instruction")).toBe(false);
+  });
+
+  it("一覧を開いたまま予約が入れ替わっても古い時刻で新しい予約を消さない", async () => {
+    const old = new Date(Date.now() + 60_000).toISOString();
+    const { task, client, schedule, snapshot } = setup({ resumeOnceAt: old, canScheduleResume: false });
+    await client.cancelResumeOnce(task.id, old);
+    await schedule();
+    const current = await snapshot();
+    const changed = vi.fn();
+    await client.listen("tasks-changed", changed);
+    await expect(client.cancelResumeOnce(task.id, old)).rejects.toThrow("予約が変更");
+    expect(current.resumeOnceAt).not.toBe(old);
+    expect(changed).toHaveBeenCalledWith(expect.arrayContaining([current]));
+    expect(await snapshot()).toEqual(current);
+  });
+
+  it.each<Partial<Task>>([
+    { canScheduleResume: false }, { status: "running" }, { needs: "返品を含めますか？" },
+    { executor: "desktop" }, { sessionId: null }, { activeRun: 4 }, { queued: true },
+    { instructionQueue: [{ id: 42, kind: "retry_instruction" }] },
+    { missedInstructions: [42] }, { uncertainInstructions: [42] },
+  ])("手動の予約対象にできない状態を拒否する %o", async patch => {
+    const { schedule, snapshot } = setup(patch);
+    await expect(schedule()).rejects.toThrow("予約できません");
+    expect((await snapshot()).resumeOnceAt).toBeFalsy();
+  });
+
+  it.each(["再開", "停止", "完了", "引き継ぎ", "実行役の変更", "承認待ち"])("%s で前の停止に対する予約を失効させる", async change => {
+    const { task, client, snapshot, schedule } = setup();
+    await schedule();
+    const old = (await snapshot()).resumeOnceAt!;
+    if (change === "再開") await client.messageTask(task.id, "続きから再開", task, task.needs);
+    if (change === "停止") await client.stopTask(task.id);
+    if (change === "完了") await client.completeTask(task.id);
+    if (change === "引き継ぎ") await client.openInDesktop(task.id);
+    if (change === "実行役の変更") await client.updateSettings({ agentProvider: "open_code" });
+    if (change === "承認待ち") client.requestApproval({ ...demoSnapshot().approvals[0], id: "book-list", taskId: task.id });
+    expect((await snapshot()).resumeOnceAt).toBeFalsy();
+    await expect(client.cancelResumeOnce(task.id, old)).rejects.toThrow("予約が変更");
+  });
+});
+
+describe("再読み込みの許可", () => {
+  const folder = "D:\\書店\\仕入れ";
+  const books = folder + "\\新刊の在庫.csv";
+  const orders = folder + "\\新刊の予約.csv";
+  const read = (id: string, path = books, taskId = 12): Approval => ({
+    ...demoSnapshot().approvals[0], id, taskId, toolName: "OpenCode", summary: folder,
+    input: {
+      toolCallId: id, rawInput: { filepath: path, parentDir: folder },
+      belphApproval: { source: "opencode", action: "read", target: path },
+      belphWorkspace: { cwd: "D:\\書店" }, belphRepeatRead: path,
+    },
+  });
+  const setup = (...approvals: Approval[]) => createMockClient({ ...demoSnapshot(), approvals });
+  const ticket = (tasks: Task[], id = 12) => tasks.find(t => t.id === id)!;
+  const grants = async (client: MockClient, id = 12) => ticket((await client.getSnapshot()).tasks, id).readGrants ?? [];
+  const effort = async (client: MockClient, id = 12) => (await client.getTaskEffort()).find(row => row.taskId === id);
+
+  it("許可したファイルだけを同じ仕事で自動許可し、解除後も実績と履歴を保つ", async () => {
+    const client = setup(read("first"), read("other", orders));
+    const cards: Task[] = [];
+    const pending: string[][] = [];
+    await client.listen("tasks-changed", tasks => cards.push(ticket(tasks)));
+    await client.listen("approvals-changed", list => pending.push(list.map(a => a.id)));
+    await client.decideApproval("first", true, undefined, true);
+    const [grant] = await grants(client);
+    expect(grant).toEqual({ id: expect.any(String), path: books, uses: 0 });
+    client.requestApproval(read("again"));
+    expect(cards.map(t => t.readGrants?.[0].uses)).toEqual([0, 1]);
+    expect(pending).toEqual([["other"]]);
+    client.requestApproval(read("other-ticket", books, 13));
+    expect(last(pending)).toEqual(["other", "other-ticket"]);
+    await client.decideApproval("other", true, undefined, true);
+    await client.decideApproval("other-ticket", true);
+    expect(await grants(client, 13)).toEqual([]);
+    expect(await grants(client)).toEqual(expect.arrayContaining([{ ...grant, uses: 1 }, expect.objectContaining({ path: orders, uses: 0 })]));
+    await client.revokeRead(12, grant.id);
+    expect(last(cards).status).toBe("running");
+    expect(await grants(client)).toEqual([expect.objectContaining({ path: orders, uses: 0 })]);
+    await expect(client.revokeRead(12, grant.id)).rejects.toThrow("すでに解除");
+    client.requestApproval(read("recheck"));
+    expect(last(pending)).toEqual(["recheck"]);
+    expect((await client.getSnapshot()).approvals[0].input).toMatchObject({
+      belphApproval: { prior: { allowed: 1, denied: 0 } },
+    });
+    await client.decideApproval("recheck", false, "  予約だけ確認  ");
+    expect(await effort(client)).toMatchObject({ decisions: 3, repeatedPaths: 1, repeatReads: 1, revokedReads: 1 });
+    expect(await effort(client, 13)).toMatchObject({ decisions: 1, repeatedPaths: 0, repeatReads: 0, revokedReads: 0 });
+    const events = (await client.getTaskEvents(12)).slice(3);
+    expect(events.map(e => e.kind)).toEqual(["approval", "repeat_read", "approval", "revoke_read", "approval", "pending_instruction"]);
+    expect(events[1].text).toContain(books);
+    expect(events[3].text).toContain(books);
+    expect(events[4]).toMatchObject({ text: "却下: 予約だけ確認", approvalDecision: true, approval: { id: "recheck", status: "denied" } });
+    expect(last(events)).toMatchObject({ text: "予約だけ確認", isApprovalFeedback: true, taskId: 12 });
+    expect(await effort(client)).toMatchObject({ decisions: 3, unsent: 0, replies: 0 });
+    const instructionId = last(events).id;
+    client.acceptInstruction(13, instructionId);
+    expect(last(await client.getTaskEvents(12)).kind).toBe("pending_instruction");
+    client.acceptInstruction(12, instructionId);
+    client.acceptInstruction(12, instructionId);
+    expect(last(events).kind).toBe("pending_instruction");
+    expect(last(await client.getTaskEvents(12))).toMatchObject({ kind: "instruction", isApprovalFeedback: true, feedbackSent: true });
+    expect(ticket((await client.getSnapshot()).tasks).sentFeedbackId).toBe(instructionId);
+    client.reportProgress(13, "在庫を確認中");
+    expect(ticket((await client.getSnapshot()).tasks).sentFeedbackId).toBe(instructionId);
+    client.reportProgress(12, "予約を集計中");
+    expect(ticket((await client.getSnapshot()).tasks).sentFeedbackId).toBeUndefined();
+    expect(ticket((await client.getSnapshot()).tasks).previousFeedbackId).toBe(instructionId);
+    expect((await client.getTaskEvents(12)).find(e => e.id === instructionId)?.feedbackSent).toBe(true);
+    expect(await effort(client)).toMatchObject({ decisions: 3, unsent: 0, replies: 0 });
+  });
+
+  it("同じ却下文の送信待ち・取消・停止と、別の送信成功を取り違えない", async () => {
+    const client = setup(read("one"), read("two", orders));
+    const current = async () => ticket((await client.getSnapshot()).tasks);
+    await client.decideApproval("one", false, "差だけ報告");
+    await client.decideApproval("two", false, "差だけ報告");
+    const [first, second] = (await current()).instructionQueue!;
+    client.acceptInstruction(12, "差だけ報告");
+    expect((await current()).sentFeedbackId).toBeUndefined();
+    await client.withdrawInstruction(12, first.id);
+    client.acceptInstruction(12, first.id);
+    expect((await current()).sentFeedbackId).toBeUndefined();
+    client.acceptInstruction(12, second.id);
+    expect((await current()).sentFeedbackId).toBe(second.id);
+    client.reportProgress(12, "在庫を照合中");
+    client.reportProgress(12, "入荷日を確認中");
+    expect((await current()).previousFeedbackId).toBe(second.id);
+    await client.messageTask(12, "予約分は何冊ですか", await current());
+    const [later] = (await current()).instructionQueue!;
+    await client.withdrawInstruction(12, later.id);
+    expect((await current()).previousFeedbackId).toBeUndefined();
+    await client.stopTask(12);
+    expect((await current()).sentFeedbackId).toBeUndefined();
+    expect((await current()).previousFeedbackId).toBeUndefined();
+    const events = await client.getTaskEvents(12);
+    expect(events.find(e => e.id === first.id)?.feedbackSent).toBeUndefined();
+    expect(events.find(e => e.id === second.id)?.feedbackSent).toBe(true);
+  });
+
+  it("今回だけ許可・却下・対象が未確認の操作には自動許可を作らない", async () => {
+    const client = setup(read("once"), demoSnapshot().approvals[0]);
+    expect(() => client.requestApproval({ ...read("late"), status: "expired" })).toThrow("処理済み");
+    await expect(client.decideApproval("a-1", true, undefined, true)).rejects.toThrow("許可できません");
+    await expect(client.decideApproval("once", false, undefined, true)).rejects.toThrow("許可できません");
+    expect((await client.getSnapshot()).approvals.map(a => a.id)).toEqual(["once", "a-1"]);
+    await client.decideApproval("once", true);
+    await expect(client.decideApproval("once", true, undefined, true)).rejects.toThrow("処理済み");
+    client.requestApproval(read("again"));
+    await client.decideApproval("again", false);
+    await client.decideApproval("a-1", true);
+    expect(await grants(client)).toEqual([]);
+    expect(await effort(client)).toMatchObject({ decisions: 3, repeatedPaths: 1, repeatReads: 0 });
+  });
+
+  it("同じパスでも解決先が変われば再確認し、確認できなくなったら許可を残さない", async () => {
+    const client = setup(read("first"));
+    await client.decideApproval("first", true, undefined, true);
+    client.readTargets.set(books, orders);
+    client.requestApproval(read("replaced"));
+    expect(await grants(client)).toEqual([]);
+    expect((await client.getSnapshot()).approvals.map(a => a.id)).toEqual(["replaced"]);
+    client.readTargets.set(books, null);
+    await client.decideApproval("replaced", true, undefined, true);
+    expect(await grants(client)).toEqual([]);
+    expect(await effort(client)).toMatchObject({ decisions: 2, repeatReads: 0, revokedReads: 0 });
+  });
+
+  it("同一パスの過去の判断を重複集計せず、書き込みを自動許可しない", async () => {
+    const initial = read("books");
+    const input = initial.input as { belphApproval: object };
+    Object.assign(input.belphApproval, { prior: { allowed: 2, denied: 1 } });
+    const client = setup(initial, { ...initial, id: "pending" });
+    await client.decideApproval("books", true, undefined, true);
+    client.requestApproval({ ...read("edit"), input: {
+      belphApproval: { source: "opencode", action: "edit", target: books }, rawInput: { filepath: books },
+    } });
+    const list = (await client.getSnapshot()).approvals;
+    expect(list.map(a => a.id)).toEqual(["pending", "edit"]);
+    expect(list[1].input).toMatchObject({ belphApproval: { prior: { allowed: 3, denied: 1 } } });
+    await client.decideApproval("edit", false);
+    expect(await grants(client)).toEqual([expect.objectContaining({ path: books, uses: 0 })]);
+    expect(await effort(client)).toMatchObject({ decisions: 5, repeatedPaths: 4, repeatReads: 0 });
+  });
+
+  it("停止時に申請と許可を失効させ、再開後の同じパスを前の許可の番号で解除しない", async () => {
+    const client = setup(read("first"), read("old", orders), read("other", orders, 13));
+    await client.decideApproval("first", true, undefined, true);
+    const [before] = await grants(client);
+    const stopped = await client.stopTask(12);
+    expect(await grants(client)).toEqual([]);
+    expect((await client.getSnapshot()).approvals.map(a => a.id)).toEqual(["other"]);
+    await expect(client.decideApproval("old", true, undefined, true)).rejects.toThrow();
+    expect(() => client.requestApproval(read("late"))).toThrow("実行役は終了");
+    await client.messageTask(12, "再開", stopped);
+    client.requestApproval(read("new"));
+    await client.decideApproval("new", true, undefined, true);
+    const [after] = await grants(client);
+    expect(after.id).not.toBe(before.id);
+    await expect(client.revokeRead(12, before.id)).rejects.toThrow("実行が切り替わりました");
+    await expect(client.revokeRead(13, after.id)).rejects.toThrow();
+    expect(await grants(client)).toEqual([after]);
+    expect(await effort(client)).toMatchObject({ decisions: 2, repeatedPaths: 1, repeatReads: 0, revokedReads: 0 });
+  });
+
+  it.each(["completeTask", "openInDesktop"] as const)("%s で実行中の許可を消し、自動許可回数を実績に残す", async end => {
+    const snapshot = demoSnapshot();
+    snapshot.approvals = [];
+    const task = ticket(snapshot.tasks);
+    task.activeRun = 1;
+    task.readGrants = [{ id: "books", path: books, uses: 2 }];
+    const client = createMockClient(snapshot);
+    await client.messageTask(12, "在庫を確認", task);
+    client.requestApproval(read("again"));
+    expect(await grants(client)).toEqual([{ id: "books", path: books, uses: 3 }]);
+    await client[end](12);
+    expect(await grants(client)).toEqual([]);
+    expect(ticket((await client.getSnapshot()).tasks).activeRun).toBeUndefined();
+    expect(await effort(client)).toMatchObject({ decisions: 0, repeatReads: 3, revokedReads: 0 });
   });
 });
 

@@ -18,7 +18,7 @@ use crate::models::{CheckStatus,
     Executor, IssueRef, IssueStatus, Observation, PrStatus, Task, TaskPatch, TaskStatus, Watch, WatchUntil,
     WatchedState, AutomationRun, RunSource, RunState, RunStep,
 };
-use crate::orchestrator::{self, clear_error, clip, set_error, start_task};
+use crate::orchestrator::{self, clear_error, clip, set_error};
 use crate::phases;
 use crate::prompts;
 use crate::runlog;
@@ -139,6 +139,8 @@ async fn run_tick(core: &SharedCore, clock: &mut Clock) {
         Ok(v) => v,
         Err(e) => return set_error(core, format!("オートメーションの図: {e:#}")),
     };
+    // 利用者が時刻を指定した1回の再開は、全体の自動実行をオンにしなくても動く。
+    report(core, "再開予約", crate::store::resume_once::tick(core, &wf));
     if sw.agent {
         for node in wf.nodes.iter().filter(|n| n.enabled && n.kind == NodeKind::Schedule) {
             let r = match clock.due(core, node) {
@@ -190,14 +192,21 @@ pub(crate) async fn agents_done(core: &SharedCore, wf: &Workflow, sw: Sw) -> Res
             let item = task_item(core, &t, "", &watched)?;
             if is_planner(node) {
                 // 段階が決まったチケットは、新着になった出来事からもう着手へ進んでいることが多い。二重に流さない
-                if t.status != TaskStatus::Todo || queued.contains(&t.id) || core.runs.is_task_running(t.id) {
+                if t.status != TaskStatus::Todo || core.runs.is_task_running(t.id) {
                     continue;
                 }
                 if t.plan.is_none() {
+                    // 指示の予約があっても、段階が決まらずに終わったことは本人へ伝える。
+                    // 終了を拾う前に返事が来た場合は、その返事を前の判断結果で上書きしない。
+                    if !sw.agent || core.store.has_pending_approval(t.id)? || core.store.count_events_since_progress(t.id, PLAN_ASKED, "")? == 0 {
+                        core.store.put_back_arrivals([t.id]);
+                        continue;
+                    }
                     ask_human_after_planner(core, node, &t)?;
                     undecided.push(item);
                     continue;
                 }
+                if queued.contains(&t.id) { continue; }
             }
             items.push(item);
         }
@@ -258,16 +267,16 @@ async fn arrivals(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<()> {
         return Ok(());
     }
     let r = async {
-        let queued: Vec<i64> = core.store.queued_work()?.iter().map(|w| w.task_id).collect();
+        let queued = core.store.queued_work()?;
         let mut list = Vec::new();
         for id in &ids {
             let Some(t) = core.store.get_task(*id)? else { continue };
-            // もう新着でない・実行役に動かすと決まっているチケットは流さない
-            if t.status != TaskStatus::Todo || queued.contains(id) {
+            // 推進役の初回指示は計画の代わりにはならない。旧版の push で止まった新着も拾う。
+            if t.status != TaskStatus::Todo || queued.iter().any(|w| w.task_id == *id &&
+                !(is_push(&w.worker) && t.plan.is_none() && !is_review_task(&t))) {
                 continue;
             }
-            // 前の作業のプロセスが終わりきっていない間は着手できないので、終わってから流す
-            if core.runs.is_task_running(*id) {
+            if core.runs.is_task_running(*id) || core.store.has_pending_approval(*id)? {
                 core.store.put_back_arrivals([*id]);
                 continue;
             }
@@ -857,12 +866,14 @@ pub fn engine_workflow(core: &Core) -> Result<Workflow> {
 pub(crate) struct Sw {
     /// 自動実行（チケットと AI エージェント）
     agent: bool,
+    /// 実行を判定した時点の設定をログにも使う。
+    autopilot: bool,
 }
 
 impl Sw {
     fn read(core: &Core) -> Result<Sw> {
         let s = core.store.get_settings()?;
-        Ok(Sw { agent: s.autopilot && s.onboarding_done })
+        Ok(Sw { agent: s.autopilot && s.onboarding_done, autopilot: s.autopilot })
     }
 }
 
@@ -875,6 +886,8 @@ pub struct Item {
     task: Option<i64>,
     /// 中身（条件で使う。チケットは task_fields、変化は text）
     fields: Map<String, Value>,
+    /// 実行役の利用制限について同じ実行で確認できた解除時刻。
+    window_reset: Option<chrono::DateTime<chrono::Utc>>,
     /// チャットの依頼から来た（自動実行が OFF でも AI に渡す）
     manual: bool,
 }
@@ -887,12 +900,17 @@ struct Batch {
 
 impl Batch {
     fn tick(note: String, manual: bool) -> Batch {
-        Batch { flow: Flow::Tick, items: vec![Item { note, task: None, fields: Map::new(), manual }] }
+        Batch { flow: Flow::Tick, items: vec![Item { note, task: None, fields: Map::new(), window_reset:None, manual }] }
     }
 
     fn note(&self) -> String {
         self.items.iter().map(|i| i.note.as_str()).find(|n| !n.is_empty()).unwrap_or_default().to_string()
     }
+}
+
+fn automation_paused(t: &Task) -> bool {
+    orchestrator::interrupted_limited_run(t)
+        || t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX))
 }
 
 /// チケットの中身（条件で選べる項目。workflow::item_fields と対応）
@@ -923,7 +941,7 @@ fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) 
         "running": core.runs.is_task_running(t.id),
         "ai_waiting": t.status == TaskStatus::Todo && t.executor == Executor::Background,
         "pr_review": is_review_task(t),
-        "paused": t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)),
+        "paused": automation_paused(t),
         "planned": t.plan.is_some(),
         "watching": review_wait || reviewing || (watch.is_some() && !met && setback.is_none()),
         "watch_reviews": if setback.is_some() { since("watch_review")? } else { 0 },
@@ -948,7 +966,7 @@ fn task_fields(core: &Core, t: &Task, watched: &BTreeMap<String, WatchedState>) 
 fn task_item(core: &Core, t: &Task, note: &str, watched: &BTreeMap<String, WatchedState>) -> Result<Item> {
     let fields = task_fields(core, t, watched)?;
     let note = if t.status == TaskStatus::Blocked && fields["watch_failed"] == true { fields["watch_reason"].as_str().unwrap_or(note) } else { note };
-    Ok(Item { note: note.to_string(), task: Some(t.id), fields, manual: false })
+    Ok(Item { note: note.to_string(), task: Some(t.id), fields, window_reset:None, manual: false })
 }
 
 /// どの項目でも使える全体の値
@@ -1214,7 +1232,16 @@ impl<'a> Walk<'a> {
                     let moved = task_action(core, node, self.sw, &batch.items).await?;
                     let acted = !moved.is_empty();
                     // 指示を決めるだけの操作は、まだ何も動かしていない（動かすのは後ろの実行役）
-                    self.note(node, if acted { format!("{}件", moved.len()) } else { "動かす物が無い".into() }, acted && node.select("op") != "instruct");
+                    let result = if acted {
+                        format!("{}件", moved.len())
+                    } else if !self.sw.agent && !batch.items.is_empty() {
+                        let reason = if self.sw.autopilot { "初期設定が未完了" } else { "自動実行がオフ" };
+                        let action = if node.select("op") == "retry" { "再試行を予約しませんでした" } else { "操作を実行しませんでした" };
+                        format!("{reason}のため{action}")
+                    } else {
+                        "動かす物が無い".into()
+                    };
+                    self.note(node, result, acted && node.select("op") != "instruct");
                     // 動かした後のチケットの中身で後ろへ流す（エラーの値は残す）
                     let watched = core.store.get_automaton()?.watched;
                     let mut items = Vec::new();
@@ -1298,7 +1325,7 @@ impl<'a> Walk<'a> {
             fields.insert("has_task".into(), task.is_some().into());
             fields.insert("text".into(), c.text.into());
             fields.insert("url".into(), c.url.into());
-            items.push(Item { note: note.to_string(), task, fields, manual: false });
+            items.push(Item { note: note.to_string(), task, fields, window_reset:None, manual: false });
         }
         self.follow(node, "out", Batch { flow: Flow::Changes, items }).await?;
         self.lit.push(node.id.clone());
@@ -1369,7 +1396,7 @@ pub async fn request_collect(core: &SharedCore) -> Result<bool> {
 }
 
 /// 実行役がエラーで終わった（要対応にする前。出来事「AI の作業がエラーで終わった」）。図の動作が引き受けたら true（やり直す等）。引き受けなければ人に回す
-pub fn on_run_error(core: &SharedCore, id: i64, message: &str) -> Result<bool> {
+pub fn on_run_error(core: &SharedCore, id: i64, message: &str, window_reset: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool> {
     let wf = engine_workflow(core)?;
     let Some(t) = core.store.get_task(id)? else { return Ok(false) };
     let watched = core.store.get_automaton()?.watched;
@@ -1378,7 +1405,8 @@ pub fn on_run_error(core: &SharedCore, id: i64, message: &str) -> Result<bool> {
     for node in wf.events("run_error") {
         let mut item = task_item(core, &t, &node.text("note"), &watched)?;
         item.fields.insert("error".into(), Value::from(message));
-        item.fields.insert("transient".into(), Value::from(orchestrator::is_transient(message)));
+        item.window_reset = window_reset;
+        item.fields.insert("transient".into(), Value::from(window_reset.is_some() || orchestrator::is_transient(message)));
         match run_now(w.fire(node, Batch { flow: Flow::Tasks, items: vec![item] })) {
             Ok(a) => acted = acted.map(|b| a || b),
             Err(e) => {
@@ -1456,7 +1484,11 @@ fn to_plan(core: &Core, node: &Node, items: Vec<Item>) -> Result<Vec<Item>> {
             continue;
         }
         let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
-        if t.plan.is_some() || t.status.is_closed() || core.runs.is_task_running(t.id) || given.contains(&t.id) {
+        if t.plan.is_some() || t.status != TaskStatus::Todo || core.runs.is_task_running(t.id) || given.contains(&t.id) {
+            continue;
+        }
+        if core.store.has_pending_approval(t.id)? {
+            core.store.put_back_arrivals([t.id]);
             continue;
         }
         if core.store.count_events_since_progress(t.id, PLAN_ASKED, "")? > 0 {
@@ -1488,11 +1520,19 @@ fn last_failure(core: &Core, id: i64, name: &str) -> Result<Option<String>> {
 
 /// 踏む段階が決まらないチケットを人に回す。人が詳細パネルで段階を決めると、新着に戻る（phases::set_plan）
 pub fn ask_human_to_plan(core: &Core, t: &Task, needs: &str) -> Result<()> {
-    core.store.add_event(t.id, "handoff", needs)?;
-    core.store.update_task(t.id, TaskPatch { status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), ..Default::default() })?;
+    core.store.update_task(t.id, TaskPatch {
+        planning_from: Some(t.updated_at.clone()), status: Some(TaskStatus::NeedsYou), needs: Some(needs.to_string()), ..Default::default()
+    })?;
     core.emit_tasks();
-    core.toast("needs_you", format!("#{} {needs}", t.id), None);
+    core.show_toast("needs_you", format!("#{} {needs}", t.id), Some(t.id));
     Ok(())
+}
+
+/// 本人が再開を予約したので、同じ停止を別のエージェントに判断させない。
+pub(crate) fn forget_queued_task(core: &Core, id: i64) {
+    for items in core.agent_queue.lock().unwrap().values_mut() {
+        items.retain(|i| i.task != Some(id) || i.manual);
+    }
 }
 
 /// AI エージェントに項目をためる（同じチケット・同じ変化・同じ合図は1つにまとめる）
@@ -1594,6 +1634,9 @@ async fn flush_agents(core: &SharedCore, wf: &Workflow, sw: Sw, only: Option<&[S
 }
 
 fn current_watch_request(core: &Core, item: &Item) -> Result<bool> {
+    if let Some(id) = item.task && core.store.has_resume_once(id)? {
+        return Ok(false);
+    }
     if item.fields.get("watch_reason").and_then(Value::as_str) != Some(&item.note) {
         return Ok(true);
     }
@@ -1616,12 +1659,17 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
         match item.task {
             Some(id) => {
                 let Some(t) = core.store.get_task(id)? else { continue };
-                if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id) {
+                if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id)
+                    || orchestrator::interrupted_limited_run(&t) {
                     continue;
                 }
                 // 順番を待つ間に段階が決まったチケットは、計画役に決め直させない
-                if is_planner(node) && t.plan.is_some() {
-                    continue;
+                if is_planner(node) {
+                    if t.plan.is_some() || t.status != TaskStatus::Todo { continue; }
+                    if core.store.has_pending_approval(id)? {
+                        core.store.put_back_arrivals([id]);
+                        continue;
+                    }
                 }
                 lines.push(task_line(&t, item));
                 tasks.push((id, item.note.clone()));
@@ -1693,6 +1741,25 @@ fn run_one(core: &SharedCore, node: &Node, queued: &[Item]) -> Result<bool> {
 
 /// 推進役の push_task が順番待ちに入れた印（ノードの id の代わり）
 const PUSHED: &str = "push";
+// まだ着手できない新着への初回指示。本人が答える間も保持し、通常の再開予約と区別する。
+pub(crate) const PUSH_AFTER_PLAN: &str = "push:plan";
+
+fn is_push(worker: &str) -> bool {
+    matches!(worker, PUSHED | PUSH_AFTER_PLAN)
+}
+
+pub(crate) fn held_for_human(worker: &str, t: &Task) -> bool {
+    t.status != TaskStatus::Todo && (worker == PUSH_AFTER_PLAN ||
+        (t.plan.is_none() && t.needs.as_deref().is_some_and(|s| s.starts_with(prompts::PLAN_NEEDS_PREFIX))))
+}
+
+// 計画役のノードがある図でも、条件や配線によっては新着の経路がそこで終わる。
+// 新着の取り込み前・別の役から流れている途中と、渡し先がなかった場合とを区別する。
+fn in_planning_flow(core: &Core, id: i64) -> bool {
+    core.store.awaiting_arrival(id)
+        || core.agent_queue.lock().unwrap().values().any(|items| items.iter().any(|item| item.task == Some(id)))
+        || core.agent_given.lock().unwrap().values().any(|tasks| tasks.contains(&id))
+}
 /// 「チケットを操作」が決めた実行役への指示を、項目に付けて後ろへ運ぶ鍵
 const INSTRUCTIONS: &str = "instructions";
 
@@ -1713,6 +1780,18 @@ pub(crate) fn worker_node(core: &Core, id: i64) -> (String, String) {
 /// ノードより前（線をさかのぼった先）にある、有効な「遂行の条件」
 fn gates_before<'a>(wf: &'a Workflow, id: &str) -> Vec<&'a Node> {
     upstream(wf, id, NodeKind::Gate)
+}
+
+pub(crate) fn resume_usage_ceiling(wf: &Workflow) -> f64 {
+    let worker = wf.nodes.iter().find(|n| n.enabled && is_worker(n));
+    let gates = worker.map(|n| gates_before(wf, &n.id)).unwrap_or_default();
+    let ceiling = gates.iter().map(|n| n.num("rate_ceiling")).reduce(f64::min)
+        .unwrap_or_else(|| worker.map_or(95.0, |n| n.num("rate_ceiling")));
+    ceiling / 100.0
+}
+
+pub(crate) fn resume_usage_limited(core: &Core, wf: &Workflow) -> bool {
+    rate_limited(core, resume_usage_ceiling(wf))
 }
 
 /// チケットの今の段階と、まだ満たしていない受け入れ要件（図の「開発の段階」が、再開させる実行役への指示に添える）。
@@ -1771,8 +1850,10 @@ fn upstream<'a>(wf: &'a Workflow, id: &str, kind: NodeKind) -> Vec<&'a Node> {
 fn usage_wait(core: &Core, ceiling: f64) -> Option<String> {
     let engine = core.engine.lock().unwrap();
     let usage = engine.rate_limit_utilization.filter(|u| *u >= ceiling / 100.0)?;
-    let expiry = engine.rate_limit_expires_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|at| format!(" · {} に再判定", at.with_timezone(&chrono::Local).format("%H:%M"))).unwrap_or_default();
+    let expiry = engine.rate_limit_expires_at.filter(|_| engine.rate_limit_reset_known)
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|at| format!(" · {} に再判定", at.with_timezone(&chrono::Local).format("%H:%M")))
+        .unwrap_or_else(|| " · 利用枠の更新時刻は不明".into());
     Some(format!("5時間枠 {:.0}% 使用 · 上限 {ceiling}%{expiry}", usage * 100.0))
 }
 
@@ -1797,7 +1878,7 @@ fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<boo
     for item in items {
         let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) else { continue };
         if !sw.agent || t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(t.id)
-            || t.blocker.as_deref().is_some_and(|s| s.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)) {
+            || automation_paused(&t) {
             continue;
         }
         taken = true;
@@ -1813,8 +1894,8 @@ fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<boo
             let Some(watch) = core.store.get_watch(t.id)? else { continue };
             if item.fields["waiting_for"] != format!("{} が{}",watch.url,watch.until.label())
                 || !core.store.queue_watch_work(t.id,&node.id,instructions.trim(),&watch)? { continue; }
-        } else {
-            core.store.queue_work(t.id, &node.id, instructions.trim())?;
+        } else if !core.store.queue_work_if_free(t.id, &node.id, instructions.trim())? {
+            continue;
         }
         added = true;
         core.store.add_event(t.id, "drive", &format!("{}に渡す: {}", node.name(), item.note))?;
@@ -1827,6 +1908,10 @@ fn queue_workers(core: &Core, node: &Node, sw: Sw, items: &[Item]) -> Result<boo
 
 /// 順番待ちのチケットを、ボードの並び順で実行役に動かす。同時実行の上限・待たせる時刻（やり直し）・5時間枠はここで守る。動かした数を返す
 async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize> {
+    flush_workers_at(core, wf, sw, chrono::Local::now().fixed_offset()).await
+}
+
+async fn flush_workers_at(core: &SharedCore, wf: &Workflow, sw: Sw, now: chrono::DateTime<chrono::FixedOffset>) -> Result<usize> {
     use crate::models::{StartupCause, StartupWait};
     let queue = core.store.queued_work()?;
     let mut waits = BTreeMap::new();
@@ -1840,24 +1925,42 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
         }
         return Ok(0);
     }
-    let now = chrono::Local::now().fixed_offset();
     let max_parallel = core.store.get_settings()?.max_parallel;
     let mut started = 0;
     let mut removed = false;
     for w in queue {
         let id = w.task_id;
+        let start = core.runs.start_lock(id);
+        let Ok(starting) = start.try_lock() else { continue };
         let Some(t) = core.store.get_task(id)? else { continue };
         if t.updated_at != w.task_updated_at {
             continue;
         }
         // 順番待ちに入れたノードが図に残っているか。実行役でなくなったノード（指示を決める部品に変わった昔の実行役）と
         // 推進役が入れたチケットは、図の最初の実行役が、その条件で引き受ける
-        let listed = w.worker == PUSHED || wf.nodes.iter().any(|n| n.id == w.worker && n.enabled);
+        let listed = is_push(&w.worker) || wf.nodes.iter().any(|n| n.id == w.worker && n.enabled);
         let node = wf.nodes.iter().find(|n| n.id == w.worker && n.enabled && is_worker(n)).or_else(|| wf.nodes.iter().find(|n| n.enabled && is_worker(n)));
         // 終わった・人の担当になった・ほかで始まったチケットと、図から外されたノードが入れたチケットは順番待ちから外す
         if t.status.is_closed() || t.executor == Executor::Human || core.runs.is_task_running(id) || !listed
-            || t.blocker.as_deref().is_some_and(|s| s.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX)) {
+            || automation_paused(&t) {
             removed |= core.store.take_queued_work(&w)?;
+            continue;
+        }
+        if held_for_human(&w.worker, &t) || core.store.has_pending_approval(id)? {
+            continue;
+        }
+        // 推進役の指示を保持したまま、新着の経路で計画を先に決める。
+        // まだ人に聞いている間は実行の予約として扱わない。
+        if t.plan.is_none() && t.status == TaskStatus::Todo && !gate::is_gate_or_fix(&t) {
+            if !sw.agent { continue; }
+            let planner = wf.nodes.iter().any(|n| n.enabled && is_planner(n));
+            if planner && (!is_push(&w.worker) || in_planning_flow(core, id)) {
+                waits.insert(id, "計画役の判断待ち".into());
+            } else if planner {
+                ask_human_to_plan(core, &t, &prompts::plan_failed("新着のチケットが計画役に届きませんでした"))?;
+            } else if is_push(&w.worker) || core.store.take_queued_work(&w)? {
+                ask_human_to_plan(core, &t, prompts::PLAN_NO_PLANNER)?;
+            }
             continue;
         }
         // 図の「遂行の条件」: 実行役の前にある条件を、全部満たすまで待つ
@@ -1869,14 +1972,6 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
             }
         }
         if waits.contains_key(&id) {
-            continue;
-        }
-        // 踏む段階がまだ決まっていない新着は始めない（計画役が決めるのを待つ。PR のレビュー・修正は自分の段階を持って生まれる）。
-        // 図に計画役が無ければ待っても決まらないので、人に回す
-        if t.plan.is_none() && t.status == TaskStatus::Todo && !gate::is_gate_or_fix(&t) {
-            if !wf.nodes.iter().any(|n| n.enabled && is_planner(n)) && core.store.take_queued_work(&w)? {
-                ask_human_to_plan(core, &t, prompts::PLAN_NO_PLANNER)?;
-            }
             continue;
         }
         // 使用率の上限は、遂行の条件があればそこで見ている。無い実行役は、自分の上限で待つ
@@ -1920,7 +2015,7 @@ async fn flush_workers(core: &SharedCore, wf: &Workflow, sw: Sw) -> Result<usize
         if let Some(n) = node {
             core.worker_of.lock().unwrap().insert(id, (n.id.clone(), n.name()));
         }
-        let r = work(core, &t, &instructions, w.watch_resume.is_some()).await;
+        let r = work(core, &t, &instructions, w.watch_resume.is_some(), &starting);
         core.worker_of.lock().unwrap().remove(&id);
         match r {
             Ok(()) => {
@@ -1966,7 +2061,7 @@ pub(crate) fn queue_resume(core: &Core, id: i64, instructions: &str) -> Result<(
 }
 
 /// 実行役に、この指示でチケットの仕事をさせる（会話があれば続きから）。待っていた PR・Issue は見るのをやめる
-async fn work(core: &SharedCore, t: &Task, instructions: &str, watch_claimed: bool) -> Result<()> {
+fn work(core: &SharedCore, t: &Task, instructions: &str, watch_claimed: bool, starting: &std::sync::MutexGuard<'_, ()>) -> Result<()> {
     let id = t.id;
     if !watch_claimed && let Some(w) = core.store.get_watch(id)? {
         core.store.set_watch(id, None)?;
@@ -1977,7 +2072,7 @@ async fn work(core: &SharedCore, t: &Task, instructions: &str, watch_claimed: bo
         let text = if instructions.trim().is_empty() { prompts::worker_resume_prompt() } else { instructions.to_string() };
         desktop::delegate_in_background(core, id, desktop::Brief::Nudge(text))?;
     } else {
-        start_task(core, id, Some(instructions.to_string())).await?;
+        orchestrator::start_queued(core, id, instructions.to_string(), starting)?;
     }
     refresh_drive_stats(core);
     Ok(())
@@ -1998,7 +2093,8 @@ async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> 
     // GitHub の変化は、その変化を扱うチケットを動かす
     let mut tasks = Vec::new();
     for item in items {
-        if let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten()) {
+        if let Some(t) = item.task.and_then(|id| core.store.get_task(id).ok().flatten())
+            && !orchestrator::interrupted_limited_run(&t) {
             tasks.push((t, item));
         }
     }
@@ -2015,7 +2111,7 @@ async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> 
         "retry" => {
             for (t, item) in &tasks {
                 let error = item.fields.get("error").and_then(Value::as_str).unwrap_or("");
-                retry(core, t.id, error, node.num("backoff_min") as i64)?;
+                retry(core, t.id, error, node.num("backoff_min") as i64, item.window_reset)?;
                 moved.push((*item).clone());
             }
         }
@@ -2058,7 +2154,7 @@ async fn task_action(core: &SharedCore, node: &Node, sw: Sw, items: &[Item]) -> 
                     core.emit_tasks();
                     // 人に知らせる。チケットを付けずに出す（付けると出来事「チケットが要対応・ブロックになった」がまた図に流れる）
                     if t.status != TaskStatus::NeedsYou {
-                        core.toast("needs_you", format!("#{} {needs}", t.id), None);
+                        core.show_toast("needs_you", format!("#{} {needs}", t.id), Some(t.id));
                     }
                 }
                 moved.push((*item).clone());
@@ -2153,7 +2249,7 @@ fn fill(core: &Core, template: &str, item: &Item) -> String {
 /// 推進役が扱ってよいチケットか（推進役の道具 push_task が確かめる）。実行中・終わった・PR レビュー・人が手で止めた・見張り中のチケットは扱わない
 fn pushable(core: &Core, t: &Task) -> Result<bool> {
     let stopped = |t: &Task| t.status.is_closed() || core.runs.is_task_running(t.id);
-    let manual = t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX));
+    let manual = automation_paused(t);
     let waiting_for_ai = t.status == TaskStatus::Todo && t.executor == Executor::Background;
     if stopped(t) || is_review_task(t) || manual || t.status == TaskStatus::Running || waiting_for_ai {
         return Ok(false);
@@ -2173,22 +2269,30 @@ fn pushable(core: &Core, t: &Task) -> Result<bool> {
 }
 
 /// 一時的なエラーのやり直しの時刻を決める（間は backoff から2倍ずつ）。後ろの実行役は、その時刻まで動かさない
-fn retry(core: &Core, id: i64, message: &str, backoff_min: i64) -> Result<()> {
+fn retry(core: &Core, id: i64, message: &str, backoff_min: i64, window_reset: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
     let n = core.store.count_events_since_progress(id, "retry", "")?;
     let wait = backoff_min << n.min(16);
-    let at = (chrono::Local::now() + chrono::Duration::minutes(wait)).fixed_offset().to_rfc3339();
+    // 使用率は再起動で消える。既定の待機時間と解除時刻の遅い方を予約自体に保存する。
+    let backoff = chrono::Local::now() + chrono::Duration::minutes(wait);
+    let (at, reason, blocker, status) = if let Some(reset) = window_reset {
+        let at = backoff.max(reset.with_timezone(&chrono::Local));
+        (at, format!("利用制限のため{}以降に再試行", at.format("%m/%d %H:%M")),
+            "実行役の5時間枠を使い切りました".to_owned(), "実行役の利用制限で停止".to_owned())
+    } else {
+        (backoff, format!("{wait} 分後にやり直す"), format!("一時的なエラーのため、{wait}分後にやり直す"), format!("{wait}分後にやり直す"))
+    };
     if !message.is_empty() {
         core.store.add_event(id, "error", message)?;
     }
-    core.store.add_event(id, "retry", &format!("{wait} 分後にやり直す（{}回目）", n + 1))?;
+    core.store.add_event(id, "retry", &format!("{reason}（{}回目）", n + 1))?;
     core.store.update_task(
         id,
         TaskPatch {
-            retry_at: Some(at),
+            retry_at: Some(at.to_rfc3339()),
             status: Some(TaskStatus::Blocked),
-            blocker: Some(format!("一時的なエラーのため、{wait}分後にやり直す")),
+            blocker: Some(blocker),
             activity: Some(String::new()),
-            status_line: Some(format!("{wait}分後にやり直す")),
+            status_line: Some(status),
             ..Default::default()
         },
     )?;
@@ -2201,8 +2305,9 @@ fn retry(core: &Core, id: i64, message: &str, backoff_min: i64) -> Result<()> {
 pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor: Option<Executor>) -> Result<Task> {
     let t = orchestrator::get_task(core, id)?;
     // 新着で AI が担当するチケットにも、最初の指示を渡せる
-    let fresh = t.status == TaskStatus::Todo && t.executor == Executor::Background && !t.status.is_closed() && !core.runs.is_task_running(id);
-    if (!fresh && !pushable(core, &t)?) || core.store.pending_approvals()?.iter().any(|a| a.task_id == Some(id)) {
+    let fresh = t.status == TaskStatus::Todo && t.executor == Executor::Background && !automation_paused(&t)
+        && !is_review_task(&t) && !core.runs.is_task_running(id) && !core.store.is_queued(id)?;
+    if (!fresh && !pushable(core, &t)?) || core.store.has_pending_approval(id)? {
         bail!("#{id} は推進役が再開させられる状態ではありません（実行中・完了・PR レビュー・手動で停止・人に回した後・実行役に渡し済みなど）");
     }
     let instructions = instructions.trim();
@@ -2216,9 +2321,15 @@ pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor:
     if executor.unwrap_or(t.executor) == Executor::Human {
         bail!("#{id} は人の担当のままでは再開できません。AI でできる仕事なら executor=background にしてください");
     }
-    let updated = core.store.update_task(id, TaskPatch { executor, status_line: Some("推進役: 実行役に渡す".into()), ..Default::default() })?;
-    core.store.queue_work(id, PUSHED, &prompts::push_instructions(instructions))?;
-    core.store.add_event(id, "push", &format!("推進役が再開させる: {instructions}"))?;
+    let needs_plan = t.status == TaskStatus::Todo && t.plan.is_none();
+    let worker = if needs_plan { PUSH_AFTER_PLAN } else { PUSHED };
+    let push = crate::models::WorkPush { version: t.updated_at, worker, instructions: instructions.into() };
+    let updated = core.store.update_task(id, TaskPatch {
+        executor, status_line: (!needs_plan).then(|| "推進役: 実行役に渡す".into()), push_work: Some(push), ..Default::default()
+    })?;
+    if needs_plan {
+        core.store.note_arrivals([id]);
+    }
     refresh_drive_stats(core);
     core.emit_tasks();
     Ok(updated)
@@ -2228,7 +2339,7 @@ pub async fn push_task(core: &SharedCore, id: i64, instructions: &str, executor:
 pub fn hand_off_task(core: &Core, id: i64, needs: &str, node: &str, mut brief: crate::models::ReportBrief) -> Result<Task> {
     let t = orchestrator::get_task(core, id)?;
     if t.status.is_closed() || t.status == TaskStatus::Running || core.runs.is_task_running(id)
-        || t.blocker.as_deref().is_some_and(|b| b.ends_with(orchestrator::STOPPED_BLOCKER_SUFFIX))
+        || automation_paused(&t)
         || core.store.pending_approvals()?.iter().any(|a| a.task_id == Some(id))
     {
         bail!("#{id} は実行中・終了・手動停止・承認待ちのため人に回せません");
@@ -2600,29 +2711,40 @@ mod tests {
         assert!(!store.take_queued_work(&current).unwrap());
     }
 
-    #[tokio::test]
-    #[ignore = "rustc で実行役の代役を一時ディレクトリにビルドする"]
-    async fn restored_workspace_delivers_the_queued_instruction_once() {
+    fn recording_agent(home: &std::path::Path) -> SharedCore {
         use crate::{env::ClaudeEnv, events::RecordingSink, store::Store};
-        use std::{sync::Arc, time::Duration};
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        use std::sync::Arc;
         let exe = home.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(home.join("worker.rs"), r#"
+        std::fs::write(home.join("worker.rs"), r##"
             fn main() {
                 use std::io::Write;
                 let mut log = std::fs::OpenOptions::new().create(true).append(true).open("received").unwrap();
                 writeln!(log, "{}", std::env::args().last().unwrap()).unwrap();
                 drop(log);
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                for _ in 0..500 {
+                    if std::path::Path::new("finish").is_file() {
+                        println!("{}", r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
             }
-        "#).unwrap();
+        "##).unwrap();
         assert!(std::process::Command::new("rustc").current_dir(home)
             .args(["worker.rs", "-o"]).arg(&exe).status().unwrap().success());
         let env = ClaudeEnv { claude_path: Some(exe), home: home.into(), ..ClaudeEnv::for_tests() };
         let core = Core::new(Store::open_in_memory().unwrap(), Arc::new(RecordingSink::default()), env, home.into());
         core.mcp.set(crate::mcp::McpEndpoint { port: 1 }).ok().unwrap();
         agent_on(&core);
+        core
+    }
+
+    #[tokio::test]
+    #[ignore = "rustc で実行役の代役を一時ディレクトリにビルドする"]
+    async fn restored_workspace_delivers_the_queued_instruction_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let core = recording_agent(home);
         let t = stuck(&core, "注文", TaskStatus::Running, Executor::Background);
         core.store.queue_instruction(t.id, "対象は西側の棚").unwrap();
         core.store.queue_instruction(t.id, "東側も集計").unwrap();
@@ -2764,7 +2886,7 @@ mod tests {
         assert_eq!(core.store.get_task(due.id).unwrap().unwrap().blocker, None, "渡したチケットのブロックは解く");
         // スイッチが OFF なら動かさない
         core.store.queue_work(due.id, "fix_it", "直して").unwrap();
-        assert_eq!(flush_workers(&core, &wf, Sw { agent: false }).await.unwrap(), 0);
+        assert_eq!(flush_workers(&core, &wf, Sw { agent: false, autopilot: false }).await.unwrap(), 0);
     }
 
     // ---- 図をたどる ----
@@ -2819,6 +2941,34 @@ mod tests {
         assert!(core.engine.lock().unwrap().rate_limit_expires_at.is_some());
         runner::expire_rate_limit(&core, expiry + 5 * 3600);
         assert_eq!(core.engine.lock().unwrap().rate_limit_utilization, None);
+    }
+
+    #[tokio::test]
+    async fn preparing_a_workspace_does_not_consume_a_queued_instruction() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        let sw = Sw::read(&core).unwrap();
+        let t = stuck(&core, "注文を調べる", TaskStatus::Blocked, Executor::Desktop);
+        core.store.update_task(t.id, TaskPatch { session_id: Some("s".into()), ..Default::default() }).unwrap();
+        core.store.queue_work(t.id,"worker","入荷を確認").unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let start = core.runs.start_lock(t.id);
+        // 別スレッドで作成中に自動運転の時刻が来た。
+        let (send, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let _starting = start.lock().unwrap();
+            send.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.recv().unwrap();
+        assert!(!core.runs.is_task_running(t.id));
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert_eq!(queued_work(&core),vec![(t.id,"worker".to_string())]);
+        release.send(()).unwrap();
+        owner.join().unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 1);
+        assert!(queued_work(&core).is_empty());
     }
 
     #[tokio::test]
@@ -3634,6 +3784,242 @@ mod tests {
         core.store.create_task(NewTask { title: title.into(), executor: Some(Executor::Background), ..Default::default() }).unwrap()
     }
 
+    // 実際の刻みで新着→計画役→計画の結果→実行役を通す。定期の外部観測だけを止める。
+    fn planning_flow(core: &Core, planner: bool) {
+        save(core, |wf| {
+            for n in wf.nodes.iter_mut().filter(|n| n.kind == NodeKind::Schedule) {
+                n.enabled = false;
+            }
+            if !planner { remove(wf, "planner"); }
+        });
+    }
+
+    fn accept_for_planning(core: &Core, id: i64) {
+        let items = core.agent_queue.lock().unwrap().remove("planner").unwrap();
+        assert_eq!(items.iter().map(|i| i.task).collect::<Vec<_>>(), vec![Some(id)]);
+        core.store.add_event(id, PLAN_ASKED, "計画役が段階を決める").unwrap();
+        core.agent_given.lock().unwrap().insert("planner".into(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_keeps_its_first_instruction_through_planning() {
+        let (core, _) = core_with_sink();
+        planning_flow(&core, true);
+        agent_on(&core);
+        let id = undecided(&core, "在庫を確認").id;
+        push_task(&core, id, "西側の棚に限定", None).await.unwrap();
+        let expected = prompts::push_instructions("西側の棚に限定");
+        let mut clock = Clock::default();
+        run_tick(&core, &mut clock).await;
+        assert_eq!(queued(&core, "planner").len(), 1, "推進役から先に指示を受けても計画を飛ばさない");
+        core.store.note_all_arrivals().unwrap();
+        run_tick(&core, &mut clock).await;
+        assert!(push_task(&core, id, "別の指示", None).await.is_err());
+        assert!(!core.store.queue_work_if_free(id, "worker", "後着の指示").unwrap());
+        assert!(!core.store.claim_work(&core.store.queued_work().unwrap()[0]).unwrap());
+        assert_eq!(instructions(&core, id), expected);
+        accept_for_planning(&core, id);
+        phases::set_plan(&core, id, vec![], None, "計画役").unwrap();
+        run_tick(&core, &mut clock).await;
+        assert!(queued(&core, "planner").is_empty());
+        assert!(core.agent_given.lock().unwrap().is_empty());
+        assert_eq!(core.store.list_events(id, 20).unwrap().iter().filter(|e| e.kind == "push").count(), 1);
+        let work = core.store.queued_work().unwrap().pop().unwrap();
+        assert_eq!(work.instructions, expected);
+        assert!(core.store.claim_work(&work).unwrap());
+        assert!(!core.store.claim_work(&work).unwrap());
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_does_not_wait_for_an_unreachable_planner() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        save(&core, |wf| wf.edges.retain(|e| e.to != "planner"));
+        let id = undecided(&core, "書籍の照合").id;
+        push_task(&core, id, "西側の棚に限定", None).await.unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        assert_eq!(core.store.get_task(id).unwrap().unwrap().status, TaskStatus::Todo);
+        look_at_new_tasks(&core).await;
+        assert_eq!(flush_workers(&core, &wf, sw).await.unwrap(), 0);
+        let card = &core.store.board_cards().unwrap()[0];
+        assert_eq!(card.task.status, TaskStatus::NeedsYou);
+        assert!(card.task.needs.as_deref().unwrap().contains("計画役に届きませんでした"));
+        assert!(!card.queued);
+        assert_eq!(instructions(&core, id), prompts::push_instructions("西側の棚に限定"));
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_from_a_previous_version_defers_to_approval_even_after_startup() {
+        use crate::models::{Approval, ApprovalStatus};
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        planning_flow(&core, true);
+        let id = undecided(&core, "書店の在庫を照合").id;
+        core.store.queue_work(id, PUSHED, "東側の棚").unwrap();
+        core.store.take_arrivals();
+        core.store.note_all_arrivals().unwrap();
+        let approval = |name: &str| Approval {
+            id:name.into(), task_id:Some(id), requester:"worker".into(), tool_name:"Read".into(), input:json!({}),
+            summary:"在庫の確認".into(), status:ApprovalStatus::Pending, created_at:now_rfc3339(), decided_at:None,
+        };
+        let mut clock = Clock::default();
+        core.store.insert_approval(&approval("books")).unwrap();
+        run_tick(&core, &mut clock).await;
+        assert!(queued(&core, "planner").is_empty());
+        core.store.set_approval_status("books", ApprovalStatus::Denied).unwrap();
+        run_tick(&core, &mut clock).await;
+        accept_for_planning(&core, id);
+        phases::set_plan(&core, id, vec![], None, "計画役").unwrap();
+        let queued = core.store.queued_work().unwrap().pop().unwrap();
+        core.store.insert_approval(&approval("inventory")).unwrap();
+        assert!(!core.store.claim_work(&queued).unwrap(), "起動直前の承認で予約を取り消さない");
+        run_tick(&core, &mut clock).await;
+        assert_eq!(instructions(&core, id), "東側の棚");
+        core.store.set_approval_status("inventory", ApprovalStatus::Denied).unwrap();
+        assert!(core.store.claim_work(&queued).unwrap());
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_does_not_consume_a_newer_human_decision() {
+        let (core, _) = core_with_sink();
+        agent_on(&core);
+        planning_flow(&core, true);
+        let id = undecided(&core, "書店の棚卸し").id;
+        push_task(&core, id, "西側の棚に限定", None).await.unwrap();
+        let mut clock = Clock::default();
+        run_tick(&core, &mut clock).await;
+        accept_for_planning(&core, id);
+        let old = core.store.get_task(id).unwrap().unwrap();
+        core.store.update_task(id, TaskPatch {
+            status: Some(TaskStatus::NeedsYou), needs: Some("返品分も含めますか".into()), ..Default::default()
+        }).unwrap();
+        assert!(ask_human_to_plan(&core, &old, prompts::PLAN_UNDECIDED).is_err());
+        assert!(phases::plan_new_task(&core, &old, vec![], None, "旧版".into()).is_err());
+        run_tick(&core, &mut clock).await;
+        let card = &core.store.board_cards().unwrap()[0];
+        assert_eq!(card.task.needs.as_deref(), Some("返品分も含めますか"));
+        assert!(!card.queued && card.task.plan.is_none());
+        assert_eq!(core.store.count_events_since_progress(id, "handoff", "").unwrap(), 0);
+        assert_eq!(instructions(&core, id), prompts::push_instructions("西側の棚に限定"));
+    }
+
+    #[tokio::test]
+    #[ignore = "rustc で計画役と実行役の代役を一時ディレクトリにビルドする"]
+    async fn pushed_arrival_mcp_plan_reaches_the_worker_process_exactly_once() {
+        use crate::mcp::{McpScope, test_call};
+        let dir = tempfile::tempdir().unwrap();
+        let core = recording_agent(dir.path());
+        planning_flow(&core, true);
+        let cwd = dir.path().join("shop");
+        std::fs::create_dir(&cwd).unwrap();
+        let pusher = || McpScope::Agent("pusher".into());
+        let (err, created) = test_call(&core, pusher(), "create_task",
+            json!({"title":"書店の在庫差を調べる","cwd":cwd,"executor":"background"})).await;
+        assert!(!err, "{created}");
+        let id = created["id"].as_i64().unwrap();
+        let (err, pushed) = test_call(&core, pusher(), "push_task",
+            json!({"id":id,"instructions":"西側の棚に限定"})).await;
+        assert!(!err, "{pushed}");
+        let mut clock = Clock::default();
+        run_tick(&core, &mut clock).await;
+        assert!(core.runs.is_agent_running("planner"));
+        assert_eq!(core.engine.lock().unwrap().worker_waits[&id], "計画役の判断待ち");
+        assert!(!core.runs.is_task_running(id));
+        let current = core.workspace_dir();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(current.join("received")).unwrap_or_default().contains("書店の在庫差を調べる") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let (err, plan) = test_call(&core, McpScope::Agent("planner".into()), "plan_task",
+            json!({"id":id,"stages":["implementation"],"outcome":"帳簿と実在庫の差を把握できる"})).await;
+        assert!(!err, "{plan}");
+        std::fs::write(current.join("finish"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while core.runs.is_agent_running("planner") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        run_tick(&core, &mut clock).await;
+        assert!(core.runs.is_task_running(id));
+        run_tick(&core, &mut clock).await;
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(prompt) = std::fs::read_to_string(cwd.join("received")) && prompt.contains("西側の棚に限定") {
+                    break prompt;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        orchestrator::stop_task(&core, id, None).await.unwrap();
+        let prompt = received.unwrap();
+        assert_eq!(prompt.matches("西側の棚に限定").count(), 1);
+        assert!(prompt.contains("帳簿と実在庫の差を把握できる"));
+        assert_eq!(core.store.list_events(id, 30).unwrap().iter().filter(|e| e.kind == PLAN_ASKED).count(), 1);
+        assert!(queued_work(&core).is_empty() && queued(&core, "planner").is_empty());
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_never_overrides_a_human_or_an_approval() {
+        use crate::models::{Approval, ApprovalStatus};
+        let (core, _) = core_with_sink();
+        planning_flow(&core, false);
+        let id = undecided(&core, "在庫を照合").id;
+        push_task(&core, id, "西側の棚に限定", None).await.unwrap();
+        let expected = prompts::push_instructions("西側の棚に限定");
+        let mut clock = Clock::default();
+        let task = || core.store.get_task(id).unwrap().unwrap();
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().status, TaskStatus::Todo, "自動実行がオフなら計画を催促しない");
+        core.store.insert_approval(&Approval {
+            id:"check".into(), task_id:Some(id), requester:"worker".into(), tool_name:"Read".into(), input:json!({}),
+            summary:"在庫の確認".into(), status:ApprovalStatus::Pending, created_at:now_rfc3339(), decided_at:None,
+        }).unwrap();
+        agent_on(&core);
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().status, TaskStatus::Todo);
+        assert_eq!(instructions(&core, id), expected);
+        core.store.set_approval_status("check", ApprovalStatus::Denied).unwrap();
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().needs.as_deref(), Some(prompts::PLAN_NO_PLANNER));
+        assert!(!core.store.board_cards().unwrap()[0].queued, "本人が段階を決めるまでは本人の判断待ち");
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().status, TaskStatus::NeedsYou);
+        assert_eq!(core.store.count_events_since_progress(id, "handoff", "").unwrap(), 1);
+        assert_eq!(instructions(&core, id), expected);
+        phases::set_plan(&core, id, vec![], None, "利用者").unwrap();
+        run_tick(&core, &mut clock).await;
+        assert!(core.store.board_cards().unwrap()[0].queued);
+        assert_eq!(instructions(&core, id), expected);
+    }
+
+    #[tokio::test]
+    async fn pushed_arrival_waits_for_the_planner_answer_and_handles_no_result() {
+        let (core, _) = core_with_sink();
+        planning_flow(&core, true);
+        agent_on(&core);
+        let id = undecided(&core, "在庫を確認").id;
+        push_task(&core, id, "西側の棚に限定", None).await.unwrap();
+        let mut clock = Clock::default();
+        run_tick(&core, &mut clock).await;
+        accept_for_planning(&core, id);
+        let task = || core.store.get_task(id).unwrap().unwrap();
+        ask_human_to_plan(&core, &task(), &prompts::plan_failed("どの棚ですか")).unwrap();
+        assert!(!core.store.board_cards().unwrap()[0].queued);
+        // 計画役の終了を拾う前の返事を、古い依頼の結果なしと取り違えない。
+        orchestrator::reply_to_task(&core, id, "文庫の棚".into()).await.unwrap();
+        run_tick(&core, &mut clock).await;
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().status, TaskStatus::Todo);
+        accept_for_planning(&core, id);
+        run_tick(&core, &mut clock).await;
+        assert_eq!(task().needs.as_deref(), Some(prompts::PLAN_UNDECIDED));
+        assert!(!core.store.board_cards().unwrap()[0].queued);
+        assert_eq!(instructions(&core, id), prompts::push_instructions("西側の棚に限定"));
+    }
+
     #[tokio::test]
     async fn a_new_task_without_stages_goes_to_the_planner_first_and_starts_once_decided() {
         let (core, _) = core_with_sink();
@@ -3890,6 +4276,68 @@ mod tests {
         assert_eq!(queued(&core, "pusher"), vec![]);
     }
 
+    #[tokio::test]
+    async fn window_reset_preserves_policy_limits_and_does_not_start_early_after_restart() {
+        use crate::{env::ClaudeEnv, events::RecordingSink, store::Store};
+        let dir = tempfile::tempdir().unwrap();
+        let reopen = || Core::new(Store::open(&dir.path().join("orders.db")).unwrap(),
+            std::sync::Arc::new(RecordingSink::default()), ClaudeEnv::for_tests(), dir.path().to_owned());
+        let core = reopen();
+        agent_on(&core);
+        save(&core, |wf| {
+            rules(node_mut(wf,"transient"),json!([{"field":"transient","op":"is_true"},{"field":"retries","op":"lt","value":1}]));
+            node_mut(wf,"retry").config.insert("backoff_min".into(),json!(5));
+        });
+        let id = stuck(&core,"注文の処理",TaskStatus::Running,Executor::Background).id;
+        let now = chrono::Utc::now();
+        let expiry = Some(now + chrono::Duration::seconds(20));
+        assert!(on_run_error(&core,id,"Usage limit reached",expiry).unwrap());
+        let backoff = core.store.queued_work().unwrap().pop().unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(backoff.not_before.as_ref().unwrap()).unwrap();
+        assert!(at >= now + chrono::Duration::minutes(5));
+        core.store.unqueue_work(id).unwrap();
+        assert!(!on_run_error(&core,id,"Usage limit reached",expiry).unwrap());
+        let next = stuck(&core,"出荷日の確認",TaskStatus::Running,Executor::Background).id;
+        let reset = now + chrono::Duration::minutes(30);
+        assert!(on_run_error(&core,next,"HTTP 429",Some(reset)).unwrap());
+        drop(core);
+        let core = reopen();
+        orchestrator::recover_on_startup(&core).unwrap();
+        let wf = engine_workflow(&core).unwrap();
+        let sw = Sw::read(&core).unwrap();
+        let queued = core.store.queued_work().unwrap().pop().unwrap();
+        assert_eq!(queued.task_id,next);
+        let at = chrono::DateTime::parse_from_rfc3339(queued.not_before.as_ref().unwrap()).unwrap();
+        assert_eq!(at,reset);
+        flush_workers_at(&core,&wf,sw,at-chrono::Duration::seconds(1)).await.unwrap();
+        assert!(core.engine.lock().unwrap().startup_waits.is_empty());
+        // テスト環境には実行役を置かない。時刻が来た時だけ起動条件の検査まで進み、予約は残る。
+        flush_workers_at(&core,&wf,sw,at).await.unwrap();
+        assert!(core.engine.lock().unwrap().startup_waits.contains_key(&next));
+        assert!(core.store.claim_work(&queued).unwrap());
+        assert!(!core.store.claim_work(&queued).unwrap());
+        assert!(!on_run_error(&core,next,"HTTP 429",Some(reset)).unwrap());
+        assert!(core.store.queued_work().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disabled_automation_explains_why_throttled_work_was_not_retried() {
+        let (core, _) = core_with_sink();
+        core.store.update_settings(crate::models::SettingsPatch {
+            onboarding_done:Some(true), autopilot:Some(false), ..Default::default()
+        }).unwrap();
+        let t = stuck(&core, "注文の処理", TaskStatus::Running, Executor::Background);
+        let error = "HTTP 429 Too Many Requests";
+        orchestrator::finalize_worker(&core, t.id, orchestrator::Outcome::Error { message:error.into() }).unwrap();
+        let after = core.store.get_task(t.id).unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::NeedsYou);
+        assert!(after.needs.unwrap().contains("自動実行がオフ"));
+        assert!(core.store.list_events(t.id, 10).unwrap().iter().any(|e| e.kind == "error" && e.text == error));
+        assert!(core.store.list_runs().unwrap().iter().flat_map(|run| &run.steps)
+            .any(|step| step.node == "retry" && !step.acted && step.result.contains("自動実行がオフ")));
+        assert!(core.store.queued_work().unwrap().is_empty());
+    }
+
     #[test]
     fn errors_are_retried_only_as_the_workflow_says() {
         let (core, _) = core_with_sink();
@@ -3899,16 +4347,16 @@ mod tests {
             rules(node_mut(wf, "transient"), json!([{ "field": "transient", "op": "is_true" }, { "field": "retries", "op": "lt", "value": 1 }]));
             node_mut(wf, "retry").config.insert("backoff_min".into(), json!(5));
         });
-        assert!(on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap());
+        assert!(on_run_error(&core, t.id, "API Error: 529 Overloaded", None).unwrap());
         assert_eq!(core.store.get_task(t.id).unwrap().unwrap().status_line, "5分後にやり直す");
-        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap(), "1回使い切ったら人に回す");
-        assert!(!on_run_error(&core, t.id, "boom").unwrap(), "一時的でないエラーはやり直さない");
+        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded", None).unwrap(), "1回使い切ったら人に回す");
+        assert!(!on_run_error(&core, t.id, "boom", None).unwrap(), "一時的でないエラーはやり直さない");
         // エラー文で分ける条件にも差し替えられる
         core.store.add_event(t.id, "note", "自分: もう一度").unwrap();
         save(&core, |wf| rules(node_mut(wf, "transient"), json!([{ "field": "error", "op": "contains", "value": "boom" }])));
-        assert!(on_run_error(&core, t.id, "boom").unwrap());
+        assert!(on_run_error(&core, t.id, "boom", None).unwrap());
         save(&core, |wf| remove(wf, "run_error"));
-        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded").unwrap(), "きっかけが無ければ引き受けない");
+        assert!(!on_run_error(&core, t.id, "API Error: 529 Overloaded", None).unwrap(), "きっかけが無ければ引き受けない");
     }
 
     #[tokio::test]

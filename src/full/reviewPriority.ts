@@ -1,3 +1,4 @@
+import { approvalHeadline } from "../lib/approval";
 import type { Snapshot } from "../api/types";
 import { handlingStep } from "../lib/overview";
 import { REVIEW_LABEL, reviewStateOf, type DevRow, type ReviewState } from "./dev";
@@ -15,7 +16,7 @@ export function reviewPriority(snapshot: Snapshot, row: DevRow) {
   const { gate, fix, review } = row;
   if (!gate || !review) return null;
   const approval = snapshot.approvals.find((a) => a.status === "pending" && (a.taskId === gate.id || a.taskId === fix?.id));
-  if (approval) return { state: "approval" as const, taskId: approval.taskId!, reason: approval.summary, human: true };
+  if (approval) return { state: "approval" as const, taskId: approval.taskId!, reason: approvalHeadline(approval), human: true };
   if (review !== "needsYou") return { state: review, taskId: gate.id, reason: null, human: false };
   const owner = fix && reviewStateOf(gate, null) === "fixing" && gate.status === "blocked" ? fix : gate;
   const handling = handlingStep(snapshot, owner);

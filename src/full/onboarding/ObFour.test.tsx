@@ -36,7 +36,7 @@ describe("決める4つ", () => {
     four("edit", now);
     const items = now.settings.phaseRules.reduce((n, r) => n + r.acceptance.length, 0);
     expect(cell("業務の説明")).toHaveTextContent("ネット書店の注文 API を開発するバックエンドエンジニア");
-    expect(cell("自走方針")).toHaveTextContent("2項目");
+    expect(cell("自走方針")).toHaveTextContent("CI は最後まで待つ ほか1項目");
     expect(cell("オートメーション")).toHaveTextContent("5分ごと · 全部のステップが有効");
     expect(cell("段階と受け入れ要件")).toHaveTextContent(`${now.settings.phaseRules.length}つの段階 · 受け入れ要件 ${items}項目`);
     expect(screen.queryByRole("status")).toBeNull();
@@ -83,6 +83,13 @@ describe("今の内容のまとめ", () => {
 
   it("自走方針が空なら、項目を数えずに既定の内容と出す", () => {
     expect(fourSummary(personalization(), catalog)[1]).toBe("既定の内容");
+  });
+
+  it("方針の末尾にある禁止条件が途中で切れるときは、用途だけを示す", () => {
+    const now = personalization((p) => {
+      p.settings.autoPrompts.autonomy = "- " + "注文の確認と".repeat(12) + "返金はしない";
+    });
+    expect(fourSummary(now, catalog)[1]).toBe("実行役に任せる作業と、事前に確認する条件");
   });
 
   it("オートメーションは、きっかけの間隔を図の設定から読み、無ければ止めた数だけを出す", () => {

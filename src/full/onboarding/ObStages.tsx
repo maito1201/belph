@@ -4,6 +4,7 @@ import type { PhaseRule } from "../../api/types";
 import "../dev.css";
 import "../pr.css";
 import ObTicket from "./ObTicket";
+import { reducedMotion } from "./viewTransition";
 import "./ob-stages.css";
 import type { Change, ObStagesProps } from "./types";
 
@@ -239,10 +240,10 @@ export default function ObStages({ rules, tab, changed, askField, hero, row, onT
   const rule: PhaseRule | undefined = rules.find((r) => r.phase === tab) ?? rules[0];
   const view = rule && compose(rule, marks, live);
 
-  // 見える位置へ送る物: 書いて見せている項目のうち最後の物。無ければ、書き足す場所
+  // 質問中は書き足す場所を優先し、それ以外では最後に変更した項目を見せる。
   const asking = askField === "acceptance";
   const liveItem = rule?.acceptance.filter((it) => live.has(`item:${rule.phase}:${it.id}`)).pop();
-  const focus = !rule ? null : liveItem ? `item:${liveItem.id}` : asking ? "ask" : null;
+  const focus = !rule ? null : asking ? "ask" : askField === "cautions" ? "caution" : liveItem ? `item:${liveItem.id}` : null;
   const focusKey = focus && `${rule?.phase}:${focus}`;
 
   /** 主役でない物を薄く出す。主役の tabs は、タブの全部 */
@@ -277,8 +278,10 @@ export default function ObStages({ rules, tab, changed, askField, hero, row, onT
 
   // 変えた項目と、書き足す場所を、見える位置へ送る（項目が多い段階では、下に隠れている）
   useEffect(() => {
-    if (focusKey) target.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [focusKey]);
+    if (!focusKey) return;
+    const field = focus === "caution" ? slot.current?.closest(".phr-field") : target.current;
+    field?.scrollIntoView({ block: "nearest", behavior: askField || reducedMotion() ? "instant" : "smooth" });
+  }, [focus, focusKey, askField]);
 
   const touched = (phase: string) => [...marks.values()].some((m) => m.change.phase === phase);
   const n = items.length + 1;
@@ -354,6 +357,7 @@ export default function ObStages({ rules, tab, changed, askField, hero, row, onT
                           role="textbox"
                           aria-multiline="true"
                           aria-label={`${rule.label}の注意点に足す行`}
+                          aria-placeholder="守ってほしいこと"
                           contentEditable="plaintext-only"
                           spellCheck={false}
                           data-ans=""
@@ -378,6 +382,7 @@ export default function ObStages({ rules, tab, changed, askField, hero, row, onT
                             className="prc-input prc-title"
                             role="textbox"
                             aria-label={`項目${n}の名前`}
+                            aria-placeholder="満たす条件"
                             contentEditable="plaintext-only"
                             spellCheck={false}
                             data-ans=""
@@ -393,6 +398,7 @@ export default function ObStages({ rules, tab, changed, askField, hero, row, onT
                           role="textbox"
                           aria-multiline="true"
                           aria-label={`項目${n}の確かめ方`}
+                          aria-placeholder="確かめ方"
                           contentEditable="plaintext-only"
                           spellCheck={false}
                           data-ans=""

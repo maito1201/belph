@@ -150,7 +150,15 @@
   transition: opacity 160ms var(--ease);
 }
 
-/* ---------- ボード: 列を下に詰めて、チケットを発言の近くに置く ---------- */
+/* 最後の見本では最初に判断する対象を見せる。操作はボードに移ってから。 */
+.ob-scene > .board .board-content:has(.attention-list) :is(.bcols, .board-updates, .update-shortcut, .tcard-answer, .board-resume) {
+  display: none;
+}
+
+.ob-scene > .board .board-content:has(.attention-list) {
+  margin-block: auto;
+  flex: none;
+}
 
 .ob-scene > .board {
   display: flex;
@@ -190,7 +198,7 @@
 }
 
 /* 場面が替わったら、次の場面は薄く現れる */
-.ob-scene.is-play {
+.ob-scene.is-play:where(:not(:has(.ob-four-open))) {
   animation: ob-fade 240ms var(--ease) backwards;
 }
 
@@ -259,6 +267,18 @@
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation-duration: 240ms;
+}
+
+/* 設定を変更するときは4つの入口を同時に読めるようにする。
+   古い設定画面の画像が重なったまま、背後でボタンだけが有効になるのを防ぐ。 */
+:root:has(.ob-four-open)::view-transition-group(*),
+:root:has(.ob-four-open)::view-transition-old(*),
+:root:has(.ob-four-open)::view-transition-new(*) {
+  animation: none;
+}
+
+:root:has(.ob-four-open)::view-transition-old(*) {
+  display: none;
 }
 
 @keyframes ob-vt-out {

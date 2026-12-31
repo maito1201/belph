@@ -1,0 +1,78 @@
+.workspace-choice {
+  margin: 8px 0 12px;
+  font-size: 13px;
+}
+.workspace-choice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 28px;
+  cursor: pointer;
+  color: var(--fg);
+}
+.workspace-choice input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--fg-strong);
+}
+.workspace-preview {
+  margin: 4px 0 0 7px;
+  padding-left: 16px;
+  border-left: 1px solid var(--line-strong);
+}
+.workspace-location,
+.workspace-problem {
+  margin: 12px 0 16px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.workspace-problem { color: var(--st-needs); }
+.workspace-location summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  width: fit-content;
+  min-height: 30px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.workspace-location summary bdi { color: var(--fg-muted); }
+.workspace-location[open] summary bdi { display: none; }
+.workspace-location summary:hover { color: var(--fg-strong); }
+.workspace-location dl,
+.workspace-preview dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 3px 14px;
+  margin: 0;
+  color: var(--fg-muted);
+}
+.workspace-location dl { margin: 6px 0 10px 15px; }
+.workspace-location dd,
+.workspace-preview dd {
+  margin: 0;
+  color: var(--fg-strong);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.workspace-preview code { color: var(--fg-muted); font-size: 12px; }
+.workspace-location dd {
+  display: grid;
+  grid-template-columns: minmax(0, auto) 28px;
+  justify-content: start;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-location .icon-btn { width: 28px; height: 28px; }
+.workspace-location .icon-btn svg { width: 15px; height: 15px; }
+.workspace-location [role="status"] { grid-column: 1 / -1; font-size: 12px; color: var(--fg-muted); }
+.workspace-location .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-preview, .workspace-location[open] dl { animation: show-workspace 130ms var(--ease); }
+  @keyframes show-workspace { from { opacity: .6; translate: 0 -3px; } }
+}
+.workspace-wait p { margin: 0 0 8px; color: var(--fg); line-height: 1.65; }

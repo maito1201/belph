@@ -7,6 +7,20 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub(crate) mod resume_once;
+mod approval_history;
+mod completed_feedback;
+mod decisions;
+mod worktrees;
+#[cfg(test)]
+mod message_origin_tests;
+
+pub(crate) struct SteerMessage {
+    pub text: String,
+    pub is_approval_feedback: bool,
+    pub source_approval: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// 新着になってから、まだ図に流していないチケット。どこから書き込んでもここを通るので、エンジンは探しに行かなくてよい
@@ -17,6 +31,14 @@ pub struct Store {
     git: Mutex<crate::taskdiff::GitConfig>,
     /// アプリのデータディレクトリ（作業ディレクトリの既定を作るのに使う）
     data_dir: Mutex<Option<PathBuf>>,
+}
+
+/// 同じ質問の再照合用。列名やプレースホルダーだけを渡し、原文・回答・条件は変えない。
+/// 前後の空白と末尾の感嘆符・疑問符だけを無視する。記号だけの質問は原文同士で比べる。
+fn question_key_sql(column: &'static str) -> String {
+    const SPACES: &str = "char(9,10,11,12,13,32,160,12288)";
+    let text = format!("trim({column},{SPACES})");
+    format!("coalesce(nullif(rtrim({text},{SPACES}||'!?！？'),''),{text})")
 }
 
 /// チケットごとのコード差分の記録（DB の task_diffs 1行）
@@ -436,7 +458,33 @@ CREATE TABLE check_digest(
     failures INTEGER NOT NULL, recoveries INTEGER NOT NULL,
     check_at TEXT NOT NULL, check_label TEXT NOT NULL, recovered INTEGER NOT NULL
 );
-"#];
+"#, resume_once::SCHEMA, decisions::SCHEMA, r#"
+ALTER TABLE tasks ADD COLUMN running_once INTEGER NOT NULL DEFAULT 0;
+-- 承認待ちの間も同じ実行が続く。実行が終わった時だけ限定実行の印を外す。
+CREATE TRIGGER clear_running_once AFTER UPDATE OF status,executor,approval_wait_id ON tasks
+WHEN NEW.running_once=1
+ AND (NEW.executor<>'background' OR
+    (NEW.status<>'running' AND (NEW.status<>'needs_you' OR NEW.approval_wait_id IS NULL)))
+BEGIN
+    UPDATE tasks SET running_once=0 WHERE id=NEW.id;
+END;
+"#, resume_once::LIMIT_SCHEMA, resume_once::ACTION_SCHEMA, approval_history::SCHEMA, worktrees::SCHEMA,
+    resume_once::WORKSPACE_SCHEMA, resume_once::stopped::SCHEMA, r#"
+ALTER TABLE tasks ADD COLUMN running_review INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER clear_running_review AFTER UPDATE OF status,executor,approval_wait_id ON tasks
+WHEN NEW.running_review=1
+ AND (NEW.executor<>'background' OR
+    (NEW.status<>'running' AND (NEW.status<>'needs_you' OR NEW.approval_wait_id IS NULL)))
+BEGIN
+    UPDATE tasks SET running_review=0 WHERE id=NEW.id;
+END;
+"#, r#"
+-- report の応答に同梱した既存の instruction には送信結果が残っていない。
+ALTER TABLE task_events ADD COLUMN feedback_sent INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX latest_instruction ON task_events(task_id,id)
+    WHERE kind IN ('instruction','pending_instruction','steering_instruction','retry_instruction',
+                   'launching_instruction','missed_instruction','uncertain_instruction','withdrawn_instruction');
+"#, completed_feedback::SCHEMA];
 
 /// チケットごとの段階の並び（plan 列）を足したマイグレーションの番号（1始まり）。これを通った時に1度だけ、既存のチケットの plan を埋める
 const PLAN_MIGRATION: usize = 13;
@@ -688,6 +736,12 @@ impl Store {
             if i + 1 == PLAN_MIGRATION {
                 backfill_plans(&conn).context("既存のチケットの段階の並び")?;
             }
+            if *sql == decisions::SCHEMA {
+                decisions::backfill(&conn).context("中断直前の本人回答の引き継ぎ")?;
+            }
+            if *sql == resume_once::ACTION_SCHEMA {
+                resume_once::backfill_actions(&conn).context("利用制限後の再開操作の分類")?;
+            }
             conn.pragma_update(None, "user_version", (i + 1) as i64)?;
             migration.commit()?;
         }
@@ -718,7 +772,7 @@ impl Store {
 
     // ---- tasks ----
 
-    fn note_arrivals(&self, ids: impl IntoIterator<Item = i64>) {
+    pub(crate) fn note_arrivals(&self, ids: impl IntoIterator<Item = i64>) {
         self.arrivals.lock().unwrap().extend(ids);
         self.arrived.notify_one();
     }
@@ -734,12 +788,82 @@ impl Store {
         std::mem::take(&mut *self.arrivals.lock().unwrap())
     }
 
+    pub fn awaiting_arrival(&self, id: i64) -> bool {
+        self.arrivals.lock().unwrap().contains(&id)
+    }
+
     /// 今は流せなかったチケットを戻す。合図は出さない（次の時計で流し直す）
     pub fn put_back_arrivals(&self, ids: impl IntoIterator<Item = i64>) {
         self.arrivals.lock().unwrap().extend(ids);
     }
 
     pub fn create_task(&self, t: NewTask) -> Result<Task> {
+        self.create_with_selection(t, false)
+    }
+
+    /// 直近の履歴の表示範囲に関係なく、最後の採否を返す。
+    pub fn improvement_finding(&self, task: i64) -> Result<Option<ImprovementFinding>> {
+        Self::last_finding(&self.conn.lock().unwrap(),task)
+    }
+
+    fn finding(id: i64, kind: String, text: String) -> ImprovementFinding {
+        let (candidate,evidence) = text.split_once('\n').unwrap_or((&text,""));
+        ImprovementFinding { id, selected:kind=="improvement_selected", candidate:candidate.into(), evidence:evidence.into() }
+    }
+
+    fn last_finding(conn: &Connection, task: i64) -> Result<Option<ImprovementFinding>> {
+        Ok(conn.query_row("SELECT id,kind,text FROM task_events
+            WHERE task_id=?1 AND kind IN ('improvement_selected','improvement_ruled_out')
+              AND id>COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='improvement_withdrawn'),0)
+            ORDER BY id DESC LIMIT 1",
+            [task], |r| Ok(Self::finding(r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+    }
+
+    fn review_improvement(tx: &rusqlite::Transaction<'_>, id: i64, review: &crate::models::ImprovementReview, evidence: &str) -> Result<()> {
+        use crate::models::ImprovementReview::*;
+        match review {
+            Requested(answer) => {
+                // 旧チケットでは、今回届いた本人回答への最初の報告に限り選定の委任を記録する。
+                let changed = tx.execute("INSERT INTO task_events(task_id,at,kind,text)
+                    SELECT t.id,?3,'improvement_search',?4 FROM tasks t JOIN task_events a
+                    ON a.id=t.latest_decision_id AND a.task_id=t.id
+                    WHERE t.id=?1 AND t.status='running' AND t.executor='background' AND t.source<>?5
+                      AND a.id=?2 AND a.answered_question IS NOT NULL AND a.first_report_at IS NULL
+                      AND COALESCE((SELECT kind FROM task_events WHERE task_id=t.id
+                        AND kind IN ('improvement_search','improvement_withdrawn') ORDER BY id DESC LIMIT 1),'')<>'improvement_search'",
+                    params![id,answer,now_rfc3339(),"本人の回答に基づき改善箇所を調査",crate::gate::SOURCE_GATE])?;
+                if changed != 1 { return Err(anyhow!("改善点の選定を依頼した本人の回答を確認できません")); }
+            }
+            Selected(candidate) | RuledOut(candidate) => {
+                if !Self::search_active(tx, id)? { return Err(anyhow!("選定の依頼が取り消されました。本人の最新の回答を確認してください")); }
+                if evidence.trim().is_empty() { return Err(anyhow!("改善案の根拠が必要です")); }
+                let kind = if matches!(review, Selected(_)) { "improvement_selected" } else { "improvement_ruled_out" };
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,?3,?4)",
+                    params![id,now_rfc3339(),kind,format!("{candidate}\n{evidence}")])?;
+            }
+            Verified(event) => {
+                if Self::last_finding(tx,id)?.is_none_or(|f| !f.selected || f.id != *event) {
+                    return Err(anyhow!("改善対象が変わりました。最新の採用理由と成果を照合してください"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn selects_improvement(&self, id: i64) -> Result<bool> {
+        Self::search_active(&self.conn.lock().unwrap(), id)
+    }
+
+    fn search_active(conn: &Connection, id: i64) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT COALESCE((SELECT kind FROM task_events WHERE task_id=?1
+                AND kind IN ('improvement_search','improvement_withdrawn') ORDER BY id DESC LIMIT 1),'')='improvement_search'",
+            [id], |row| row.get(0),
+        )?)
+    }
+
+    // 起票と同時に選定の委任を記録する。題や詳細の編集、直近の履歴の件数には依存しない。
+    pub fn create_with_selection(&self, t: NewTask, discover: bool) -> Result<Task> {
         let title = t.title.trim();
         if title.is_empty() {
             return Err(anyhow!("タスクの題が空です"));
@@ -752,7 +876,8 @@ impl Store {
         let plan = plan.or_else(|| t.phase.map(|_| crate::phases::default_rules()));
         let plan = plan.as_ref().map(serde_json::to_string).transpose()?;
         let id = {
-            let conn = self.conn.lock().unwrap();
+            let mut db = self.conn.lock().unwrap();
+            let conn = db.transaction()?;
             conn.execute(
                 "INSERT INTO tasks (title, detail, status, executor, status_line, blocker, needs, source, source_url, \
                  cwd, priority, due, created_at, updated_at, phase, plan) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15)",
@@ -776,6 +901,11 @@ impl Store {
             )?;
             let id = conn.last_insert_rowid();
             place_by_priority(&conn, id, priority)?;
+            if discover {
+                conn.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'improvement_search',?3)",
+                    params![id, now, "現状を調査して改善点を選ぶ依頼"])?;
+            }
+            conn.commit()?;
             id
         };
         let task = self.get_task(id)?.ok_or_else(|| anyhow!("作成したタスク #{id} が読めません"))?;
@@ -864,10 +994,12 @@ impl Store {
     }
 
     pub fn board_cards(&self) -> Result<Vec<BoardTask>> {
+        // 完了列の保存期間を過ぎても、本人が確認していない不一致は要対応に残す。
         let since = (chrono::Local::now() - chrono::Duration::days(7)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_COLUMNS}, previous_steps, worker_steps, observed_checks, resume_report,
+            "SELECT {TASK_COLUMNS}, previous_steps, worker_steps, observed_checks, resume_report, latest_decision_id,
+             finding_id, finding_kind, finding_text,
              (SELECT json_object('matched',COUNT(*) FILTER (WHERE resolution_kind='matched'),
                      'reported',COUNT(*) FILTER (WHERE resolution_kind='reported'),
                      'explained',COUNT(*) FILTER (WHERE resolution_kind='explained'),
@@ -891,44 +1023,74 @@ impl Store {
              (SELECT json_group_array(json_object('id',id,'kind',kind,'revision',instruction_revision)) FROM
                (SELECT id,kind,instruction_revision FROM task_events WHERE task_id=tasks.id
                 AND kind IN ('pending_instruction','steering_instruction','retry_instruction','launching_instruction') ORDER BY id)) AS instruction_queue,
+             ({latest_feedback}) AS latest_feedback,
+             cf.evidence AS completed_feedback,
              (SELECT json_group_array(id) FROM task_events WHERE task_id=tasks.id AND kind='missed_instruction' AND reply_due=1) AS missed_ids,
              (SELECT json_group_array(id) FROM task_events WHERE task_id=tasks.id AND kind='uncertain_instruction' AND reply_due=1) AS uncertain_ids,
              CASE WHEN tasks.status='needs_you' AND tasks.executor='background' AND tasks.approval_wait_id IS NULL
                 AND tasks.source<>?2 AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.task_id=tasks.id AND a.status='pending')
                 THEN (SELECT json_object('answer',substr(e.text,5),'at',e.at,'context',e.answer_context)
                      FROM task_events e WHERE e.task_id=tasks.id
-                     AND e.answered_question IS NOT NULL AND e.answered_question=trim(tasks.needs)
+                     AND e.answered_question IS NOT NULL AND {answered}={current}
                      ORDER BY e.id DESC LIMIT 1) END AS previous_answer,
+             CASE WHEN tasks.status='running' THEN
+               (SELECT json_array(e.at,e.answered_question) FROM task_events e
+                WHERE e.task_id=tasks.id AND e.answered_question IS NOT NULL
+                ORDER BY e.id DESC LIMIT 1) END AS latest_answer,
              (SELECT json_group_array(json_object('previous',previous,'current',current,'at',at,
                      'reason',CASE WHEN length(reason)>240 THEN substr(reason,1,240)||'…' ELSE reason END))
               FROM (SELECT previous,current,at,reason FROM status_changes WHERE task_id=tasks.id ORDER BY id DESC)) AS changes_json,
              sd.initial_status, sd.change_count, sd.last_change,
              cd.last_event, cd.failures, cd.recoveries, cd.check_at, cd.check_label, cd.recovered,
-             u.first_reply, u.last_reply, u.reply_count,
+             u.first_reply, u.last_reply, u.reply_count, u.reply_ids,
              (SELECT substr(text,1,101) FROM task_events WHERE id=u.last_reply) AS preview,
-             d.worker IS NOT NULL AS queued, d.not_before, d.watch_url, d.watch_until
+             d.worker AS queued_by, d.not_before, d.watch_url, d.watch_until
              FROM tasks LEFT JOIN task_drive d ON d.task_id = tasks.id
+             LEFT JOIN completed_feedback cf ON cf.task_id=tasks.id AND tasks.status='done' AND tasks.executor='background'
              LEFT JOIN status_digest sd ON sd.task_id=tasks.id
+             LEFT JOIN (SELECT id AS finding_id,kind AS finding_kind,text AS finding_text FROM task_events) f
+               ON f.finding_id=CASE WHEN tasks.status IN ('running','needs_you') THEN
+                 (SELECT MAX(id) FROM task_events WHERE task_id=tasks.id AND kind IN ('improvement_selected','improvement_ruled_out')
+                   AND id>COALESCE((SELECT MAX(id) FROM task_events WHERE task_id=tasks.id AND kind='improvement_withdrawn'),0)) END
              LEFT JOIN check_digest cd ON cd.task_id=tasks.id
-             LEFT JOIN (SELECT task_id, MIN(id) AS first_reply, MAX(id) AS last_reply, COUNT(*) AS reply_count
+             LEFT JOIN (SELECT task_id, MIN(id) AS first_reply, MAX(id) AS last_reply, COUNT(*) AS reply_count, json_group_array(id ORDER BY id) AS reply_ids
                         FROM task_events WHERE unread_reply=1 GROUP BY task_id) u ON u.task_id=tasks.id
-             WHERE status NOT IN ('done','dropped') OR updated_at >= ?1 ORDER BY rank, id"
+             WHERE status NOT IN ('done','dropped') OR updated_at >= ?1
+                OR CASE WHEN json_valid(cf.evidence) THEN
+                     (json_extract(cf.evidence,'$.comparison')='changed' OR json_extract(cf.evidence,'$.unresolvedRead')=1)
+                     AND json_extract(cf.evidence,'$.reviewed') IS NOT 1
+                     AND cf.instruction_id=({latest_feedback})
+                   END
+             ORDER BY rank, id",
+            latest_feedback = completed_feedback::LATEST,
+            answered = question_key_sql("e.answered_question"), current = question_key_sql("tasks.needs"),
         ))?;
         let mut diagnosis = conn.prepare_cached(
             "SELECT at FROM task_events WHERE task_id=?1 AND failure_series=?2 AND kind='check_diagnosis'"
         )?;
         let rows = stmt.query_map(params![since, crate::gate::SOURCE_GATE], |r| {
             let task = task_from_row(r)?;
+            let latest_decision = if task.source != crate::gate::SOURCE_GATE && task.executor == Executor::Background
+                && let Some(answer) = r.get::<_,Option<i64>>("latest_decision_id")? {
+                Self::decision_in(&conn,task.id,answer)?
+            } else { None };
+            let last_answered_at = r.get::<_, Option<String>>("latest_answer")?
+                .and_then(|s| serde_json::from_str::<(String, String)>(&s).ok())
+                .filter(|(_, question)| !crate::orchestrator::is_rate_limit_notice(question))
+                .map(|(at, _)| at);
             let previous = r.get::<_, Option<String>>("previous_answer")?
+                .filter(|_| !task.needs.as_deref().is_some_and(crate::orchestrator::is_rate_limit_notice))
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
             let previous_answer = previous.as_ref().and_then(|p| p["answer"].as_str()).map(str::to_owned);
             let previous_context = previous.map(|p| serde_json::json!({
                 "at":p["at"], "report":p["context"].as_str().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             }));
-            let waiting = matches!(task.status, TaskStatus::Todo | TaskStatus::Blocked | TaskStatus::NeedsYou)
+            let interrupted_once = crate::orchestrator::interrupted_once(&task);
+            let waiting = !crate::orchestrator::interrupted_limited_run(&task) && matches!(task.status, TaskStatus::Todo | TaskStatus::Blocked | TaskStatus::NeedsYou)
                 && task.executor != Executor::Human
                 && !task.blocker.as_deref().is_some_and(|s| s.ends_with(crate::orchestrator::STOPPED_BLOCKER_SUFFIX));
-            let queued = waiting && r.get::<_, bool>("queued")?;
+            let queued = waiting && r.get::<_, Option<String>>("queued_by")?
+                .is_some_and(|worker| !crate::automaton::held_for_human(&worker, &task));
             let retry_at = if queued { r.get("not_before")? } else { None };
             let watch = if waiting && !queued && task.status == TaskStatus::Blocked {
                 let url: Option<String> = r.get("watch_url")?;
@@ -951,6 +1113,8 @@ impl Store {
             }
             let unread_replies = if let Some(last_id) = r.get::<_,Option<i64>>("last_reply")? {
                 Some(UnreadReplies {
+                    ids: serde_json::from_str(&r.get::<_, String>("reply_ids")?).map_err(|e|
+                        rusqlite::Error::FromSqlConversionFailure(r.as_ref().column_index("reply_ids").unwrap_or(0), rusqlite::types::Type::Text, Box::new(e)))?,
                     first_id: r.get("first_reply")?, last_id, count: r.get("reply_count")?,
                     preview: r.get("preview")?,
                 })
@@ -978,9 +1142,14 @@ impl Store {
             let resolution_summary = r.get::<_,Option<String>>("resolution_summary")?.and_then(|v|serde_json::from_str(&v).ok());
             let step_messages = serde_json::from_str(&r.get::<_,String>("step_messages")?).unwrap_or_default();
             let pending_progress = serde_json::from_str(&r.get::<_,String>("pending_progress")?).unwrap_or_default();
-            Ok(BoardTask { pending_progress, step_messages, resolution_summary, open_failures, operation_issues, reconciled_operations, reviewed_operations, resume_report, instruction_queue, status_digest, check_digest, quiet_since: None, active_run: None, active_operations: vec![], missed_instructions, uncertain_instructions, status_changes, read_grants: vec![], previous_answer, previous_context, unread_replies, awaiting_replies: r.get("awaiting_replies")?, observed_checks, previous_steps, worker_steps, task, queued, retry_at, watch, watch_sample: None })
+            let improvement_finding = if let Some(id) = r.get("finding_id")? {
+                Some(Self::finding(id,r.get("finding_kind")?,r.get("finding_text")?))
+            } else { None };
+            let completed_feedback = completed_feedback::read(r)?;
+            Ok(BoardTask { improvement_finding, interrupted_once, latest_decision, pending_progress, step_messages, resolution_summary, open_failures, operation_issues, reconciled_operations, reviewed_operations, resume_report, instruction_queue, latest_feedback: r.get("latest_feedback")?, sent_feedback_id: None, previous_feedback_id: None, completed_feedback, status_digest, check_digest, quiet_since: None, active_run: None, active_operations: vec![], missed_instructions, uncertain_instructions, status_changes, read_grants: vec![], previous_answer, last_answered_at, previous_context, unread_replies, awaiting_replies: r.get("awaiting_replies")?, observed_checks, previous_steps, worker_steps, task, queued, retry_at, watch, watch_sample: None, resume_once_at: None, resume_limit_at: None, resume_limit_at_unknown: false, can_schedule_resume: false, can_schedule_resumes_once: false })
         })?;
         let mut cards = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        resume_once::annotate(&conn, &mut cards)?;
         if cards.iter().any(|c| c.watch.is_some()) {
             let history = read_automaton(&conn)?.watch_history;
             for card in &mut cards {
@@ -1143,13 +1312,35 @@ impl Store {
             params![id, json, now_rfc3339()])? == 1)
     }
 
+    pub(crate) fn running_once(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row("SELECT running_once FROM tasks WHERE id=?1", [id], |row| row.get(0))?)
+    }
+
+    pub(crate) fn running_review(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row("SELECT running_review FROM tasks WHERE id=?1", [id], |row| row.get(0))?)
+    }
+
+    /// 元の実行枠を外す前に保存する。次の実行の起動・登録中に終了しても新着に戻さない。
+    pub(crate) fn begin_completion_review(&self, id: i64, session: &str) -> Result<()> {
+        if self.conn.lock().unwrap().execute(
+            "UPDATE tasks SET running_review=1 WHERE id=?1 AND session_id=?2 AND status='running'
+             AND executor='background' AND running_once=0 AND approval_wait_id IS NULL", params![id,session])? != 1 {
+            return Err(anyhow!("照合前に仕事の状態が変わりました"));
+        }
+        Ok(())
+    }
+
     /// 呼び出し元の確認後に停止された場合も、実行役からの書き込みは確定させない。
     fn ensure_not_stopped(conn: &Connection, id: i64) -> Result<()> {
-        if conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='blocked'
-             AND substr(blocker,-length(?2))=?2)",
-            params![id, crate::orchestrator::STOPPED_BLOCKER_SUFFIX], |row| row.get::<_, bool>(0))? {
-            return Err(anyhow!("#{id} は手動停止中です"));
+        let paused = conn.query_row(
+            "SELECT status FROM tasks WHERE id=?1 AND
+             ((status='blocked' AND substr(blocker,-length(?2))=?2) OR
+              (status='needs_you' AND executor='background' AND needs IN (?3,?4) AND report_brief IS NULL))",
+            params![id, crate::orchestrator::STOPPED_BLOCKER_SUFFIX, crate::orchestrator::INTERRUPTED_ONCE, crate::orchestrator::INTERRUPTED_REVIEW],
+            |row| row.get::<_, String>(0)).optional()?;
+        if let Some(status) = paused {
+            if status == "blocked" { return Err(anyhow!("#{id} は手動停止中です")); }
+            return Err(anyhow!("#{id} の実行は中断しました"));
         }
         Ok(())
     }
@@ -1183,6 +1374,12 @@ impl Store {
     pub fn update_task(&self, id: i64, patch: TaskPatch) -> Result<Task> {
         // 着手できるかを決める項目に触る時だけ、前の中身と比べる
         let before = if patch.status.is_some() || patch.executor.is_some() || patch.plan.is_some() { self.get_task(id)? } else { None };
+        let completed = patch.completed_feedback.filter(|_| {
+            patch.worker_report && patch.status == Some(TaskStatus::Done)
+                && patch.result.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && patch.session_id.is_none() && patch.executor.is_none()
+                && before.as_ref().is_some_and(|t| t.status == TaskStatus::Running && t.executor == Executor::Background)
+        });
         let mut sets: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         let mut push = |col: &str, v: rusqlite::types::Value| {
@@ -1199,10 +1396,13 @@ impl Store {
         if let Some(active) = patch.pstack_active {
             push("pstack_active", V::Integer(i64::from(active)));
         }
-        if patch.worker_report || patch.reset_worker_steps {
+        if (patch.worker_report && patch.status != Some(TaskStatus::Running))
+            || (patch.reset_worker_steps && !patch.keep_pending_answer) {
             push("pending_answer_id", V::Null);
         }
         if patch.reset_worker_steps {
+            push("running_once", V::Integer(i64::from(patch.resume_once)));
+            push("running_review", V::Integer(i64::from(patch.running_review)));
             push("worker_steps", V::Null);
             push("steps_reminded", V::Integer(0));
             push("check_reminded", V::Integer(0));
@@ -1280,6 +1480,13 @@ impl Store {
             }
             let ending_wait = patch.status.is_some() && before.as_ref().is_some_and(|b| b.status == TaskStatus::NeedsYou)
                 && Self::waiting_in(&tx, id)?;
+            if let Some(version) = &patch.planning_from {
+                let fresh: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?2 AND status='todo' AND plan IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'))",
+                    params![id, version], |r| r.get(0))?;
+                anyhow::ensure!(fresh, "チケットが更新されたか承認待ちです。最新の状況を確認してください");
+            }
             if let Some(version) = &patch.handoff_from {
                 let current: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?2
@@ -1289,6 +1496,19 @@ impl Store {
                 if !current {
                     return Err(anyhow!("チケットが更新されたか、実行予約・承認待ちがあります。人に回さず最新の状況を確認してください"));
                 }
+            }
+            if let Some(push) = &patch.push_work {
+                let current: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND updated_at=?2
+                     AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending'))",
+                    params![id, push.version], |r| r.get(0))?;
+                anyhow::ensure!(current && Self::queue_in(&tx, id, push.worker, &crate::prompts::push_instructions(&push.instructions), false)?,
+                    "チケットが更新されたか、実行予約・承認待ちがあります。最新の状況を確認してください");
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'push',?3)",
+                    params![id, now_rfc3339(), format!("推進役が再開させる: {}", push.instructions)])?;
+            }
+            if patch.worker_report && ending_wait {
+                return Err(anyhow!("操作の承認待ちです。判断が届いてから再報告してください"));
             }
             if patch.worker_report && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM task_events WHERE task_id=?1 AND kind IN ('pending_instruction','steering_instruction','launching_instruction'))",
@@ -1345,7 +1565,7 @@ impl Store {
             if patch.worker_report {
                 // 直前の差し戻しと同じ回答を明示した続行報告だけを集計する。
                 // 記録後の検査で報告が通らなければ、照合履歴もロールバックする。
-                if let Some(answer) = patch.continued_answer_id
+                let continued = if let Some(answer) = patch.continued_answer_id
                     && matches!(patch.status, Some(TaskStatus::Running | TaskStatus::Done))
                     && let Some(reason) = patch.brief.as_ref().and_then(|b| b.evidence.as_deref()).filter(|s| !s.trim().is_empty()) {
                     tx.execute(
@@ -1356,7 +1576,16 @@ impl Store {
                          AND t.approval_wait_id IS NULL AND e.answered_question IS NOT NULL
                          AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=t.id AND status='pending')
                          AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.id AND id>e.id AND answered_question=e.answered_question)",
-                        params![id, answer, now_rfc3339(), reason])?;
+                        params![id, answer, now_rfc3339(), reason])? == 1
+                } else { false };
+                // 照合の途中で別の回答番号を指定しても、未照合の回答を消さない。
+                if patch.status == Some(TaskStatus::Running) && patch.continued_answer_id.is_some() {
+                    if continued {
+                        tx.execute("UPDATE tasks SET pending_answer_id=NULL WHERE id=?1", [id])?;
+                    } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND pending_answer_id IS NOT NULL)",
+                        [id], |r| r.get::<_,bool>(0))? {
+                        return Err(anyhow!("未照合の回答があります。get_task の matchingAnswer と照合して再報告してください"));
+                    }
                 }
                 // 途中経過を質問に紐づける。最終回答の未読・返信済み判定・取得手順の確定には使わない。
                 if let Some(progress) = &patch.reply_progress {
@@ -1420,8 +1649,41 @@ impl Store {
                        FROM json_each(tasks.observed_checks) WHERE json_extract(value,'$.failed')=1 OR json_extract(value,'$.outdated')=1
                      ) WHERE id=?1 AND observed_checks IS NOT NULL", [id])?;
             }
+            // 一時停止のトリガーが照合待ちを消す前に退避する。手動の状態変更・終了には引き継がない。
+            if patch.interrupted || patch.retry_at.is_some() {
+                tx.execute("UPDATE tasks SET suspended_answer_id=pending_answer_id
+                    WHERE id=?1 AND status='running' AND executor='background' AND pending_answer_id IS NOT NULL",[id])?;
+            } else if patch.status.is_some_and(|s| s != TaskStatus::Running) {
+                tx.execute("UPDATE tasks SET suspended_answer_id=NULL WHERE id=?1 AND suspended_answer_id IS NOT NULL",[id])?;
+            }
             let changed = tx.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+            if changed == 1 {
+                Self::resolve_message_origin(&tx, id, patch.message_origin)?;
+                if let Some(limit) = patch.stopped_limit {
+                    resume_once::stopped::save(&tx, id, limit)?;
+                }
+            }
+            if changed == 1 && let Some((question,answer,context)) = patch.direct_answer {
+                Self::insert_answer(&tx,id,&question,&answer,context)?;
+            }
+            if changed == 1 && patch.reset_worker_steps {
+                tx.execute("UPDATE tasks SET pending_answer_id=suspended_answer_id,suspended_answer_id=NULL
+                    WHERE id=?1 AND status='running' AND executor='background' AND suspended_answer_id IS NOT NULL",[id])?;
+            }
             if changed == 1 && patch.worker_report {
+                if let Some(proof) = completed {
+                    completed_feedback::save(&tx, id, proof)?;
+                }
+                if let Some(review) = &patch.improvement {
+                    let evidence = patch.brief.as_ref().and_then(|b| b.evidence.as_deref()).unwrap_or_default();
+                    Self::review_improvement(&tx, id, review, evidence)?;
+                }
+                // 報告の受理と同じ取引で記録する。開始・停止・承認や差し戻した報告では印を付けない。
+                tx.execute("UPDATE task_events SET first_report_at=COALESCE(first_report_at,?3),
+                        answer_received_at=CASE WHEN id=?2 THEN COALESCE(answer_received_at,?3) ELSE answer_received_at END
+                        WHERE task_id=?1 AND answered_question IS NOT NULL
+                          AND id=(SELECT latest_decision_id FROM tasks WHERE id=?1 AND executor='background' AND source<>?4)",
+                    params![id,patch.received_answer_id,now_rfc3339(),crate::gate::SOURCE_GATE])?;
                 // 完了報告の事前確認後にも再照合する。同じ方法で再度失敗したら古い照合IDは無効。
                 for failure in Self::open_failures_in(&tx, id)? {
                     if let Some((kind, reason)) = failure.resolution(patch.brief.as_ref(), &patch.reviewed_failure_ids) {
@@ -1471,9 +1733,22 @@ impl Store {
                 tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,?3,'pstack 指定で着手')",
                     params![id, now_rfc3339(), kind])?;
             }
+            if changed == 1 && patch.manual_resume {
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text,resume_action)
+                    VALUES(?1,?2,'status',?3,'manual_resume')", params![id,now_rfc3339(),crate::orchestrator::RESUME_MESSAGE])?;
+            }
             if patch.handoff_from.is_some() {
                 tx.execute("INSERT INTO task_events(task_id,at,kind,text) SELECT id,?2,'handoff','推進役が人に回す: ' || needs FROM tasks WHERE id=?1",
                     params![id, now_rfc3339()])?;
+            }
+            if patch.planning_from.is_some() && patch.status == Some(TaskStatus::NeedsYou) {
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text) SELECT id,?2,'handoff',needs FROM tasks WHERE id=?1",
+                    params![id, now_rfc3339()])?;
+            }
+            let stopped = patch.status.is_some_and(|s| s != TaskStatus::Running)
+                || patch.executor.is_some_and(|e| e != Executor::Background);
+            if stopped || patch.interrupted || patch.retry_at.is_some() {
+                Self::close_approval_feedback(&tx, Some(id))?;
             }
             if patch.interrupted || patch.status.is_some_and(|s| s != TaskStatus::Running) {
                 tx.execute("UPDATE task_events SET kind='uncertain_instruction' WHERE task_id=?1 AND kind IN ('steering_instruction','launching_instruction')", [id])?;
@@ -1484,8 +1759,7 @@ impl Store {
             }
             if patch.retry_at.is_some() || patch.interrupted {
                 tx.execute("UPDATE task_events SET kind='retry_instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])?;
-            } else if patch.status.is_some_and(|s| s != TaskStatus::Running)
-                || patch.executor.is_some_and(|e| e != Executor::Background) {
+            } else if stopped {
                 tx.execute("UPDATE task_events SET kind='missed_instruction' WHERE task_id=?1 AND kind IN ('pending_instruction','retry_instruction')", [id])?;
             }
             tx.commit()?;
@@ -1555,13 +1829,42 @@ impl Store {
     }
 
     pub fn save_task_diff_row(&self, row: &TaskDiffRow) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO task_diffs (task_id, repo_root, base_tree, head_tree, state, message, diff_json, captured_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-             ON CONFLICT(task_id) DO UPDATE SET repo_root = excluded.repo_root, base_tree = excluded.base_tree, \
-             head_tree = excluded.head_tree, state = excluded.state, message = excluded.message, \
-             diff_json = excluded.diff_json, captured_at = excluded.captured_at, updated_at = excluded.updated_at",
+        Self::save_task_diff_in(&self.conn.lock().unwrap(), row)
+    }
+
+    /// Git の取得が遅れても、終了時の記録や別の取得で確定した版には書き戻さない。
+    pub(crate) fn save_live_task_diff_row(
+        &self, row: &TaskDiffRow, previous_at: &str, previous_head: Option<&str>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_diffs d JOIN tasks t ON t.id=d.task_id
+                WHERE d.task_id=?1 AND d.updated_at=?2 AND d.head_tree IS ?3
+                  AND (t.status='running' OR (t.status='needs_you' AND t.approval_wait_id IS NOT NULL)))",
+            params![row.task_id, previous_at, previous_head], |r| r.get(0),
+        )?;
+        if current {
+            Self::save_task_diff_in(&tx, row)?;
+        }
+        tx.commit()?;
+        Ok(current)
+    }
+
+    // git の実行中に専用の作業ツリーが決まっても、遅れて届いた別の基準で上書きしない。
+    fn save_task_diff_in(conn: &Connection, row: &TaskDiffRow) -> Result<()> {
+        let changed = conn.execute(
+            "INSERT INTO task_diffs (task_id, repo_root, base_tree, head_tree, state, message, diff_json, captured_at, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+             WHERE NOT EXISTS (SELECT 1 FROM ticket_checkouts WHERE task_id<>?1
+                 AND root_key IN (SELECT value FROM json_each(?10)))
+               AND NOT EXISTS (SELECT 1 FROM ticket_checkouts WHERE task_id=?1 AND admin IS NULL)
+             ON CONFLICT(task_id) DO UPDATE SET repo_root = excluded.repo_root, base_tree = excluded.base_tree,
+             head_tree = excluded.head_tree, state = excluded.state, message = excluded.message,
+             diff_json = excluded.diff_json, captured_at = excluded.captured_at, updated_at = excluded.updated_at
+             WHERE task_diffs.base_tree IS NULL OR
+                 (task_diffs.repo_root IS excluded.repo_root AND task_diffs.base_tree IS excluded.base_tree
+                  AND task_diffs.captured_at IS excluded.captured_at)",
             params![
                 row.task_id,
                 row.repo_root,
@@ -1572,8 +1875,10 @@ impl Store {
                 row.diff_json,
                 row.captured_at,
                 row.updated_at,
+                worktrees::root_keys(row.repo_root.as_deref())?,
             ],
         )?;
+        anyhow::ensure!(changed == 1, "作業ツリーまたは差分の記録開始時点が一致しません");
         Ok(())
     }
 
@@ -1759,7 +2064,12 @@ impl Store {
         self.queue_for_worker(&task, message, target, guide)
     }
 
+    #[cfg(test)]
     pub fn queue_for_worker(&self, task: &Task, message: &str, target: Option<&str>, guide: Option<&str>) -> Result<()> {
+        self.queue_message(task, message, target, guide, MessageOrigin::default())
+    }
+
+    pub fn queue_message(&self, task: &Task, message: &str, target: Option<&str>, guide: Option<&str>, origin: MessageOrigin) -> Result<()> {
         let id = task.id;
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -1781,6 +2091,7 @@ impl Store {
             }
             Some(i64::try_from(target.index)?)
         } else { None };
+        Self::resolve_message_origin(&tx, id, origin)?;
         tx.execute("INSERT INTO task_events(task_id,at,kind,text,reply_due,requested_guide,step_index)
             VALUES(?1,?2,'pending_instruction',?3,1,?4,?5)", params![id,at,message,guide,step_index])?;
         tx.commit()?;
@@ -1834,10 +2145,29 @@ impl Store {
         Ok(())
     }
 
+    /// 却下に添えた伝言は今回の操作に限る。次の起動には持ち越さない。
+    /// 未送信・受信未確認の間だけ reply_due を利用者の確認待ちとして使う。
+    fn close_approval_feedback(conn: &Connection, task_id: Option<i64>) -> Result<()> {
+        // 全件を見るのは起動時だけ。通常の終了時は task_id の索引を使う。
+        let scope = if task_id.is_some() { "task_id=?1" } else { "?1 IS NULL" };
+        conn.execute(
+            &format!("UPDATE task_events SET reply_due=1, kind=CASE
+               WHEN kind IN ('steering_instruction','launching_instruction') THEN 'uncertain_instruction'
+               ELSE 'missed_instruction' END
+             WHERE {scope} AND source_approval IS NOT NULL
+               AND kind IN ('pending_instruction','steering_instruction','retry_instruction','launching_instruction')"),
+            [task_id])?;
+        Ok(())
+    }
+
     /// プロセス終了後の指示を次の起動に回す。起動に失敗したら未送信のまま残す。
     pub fn defer_instructions(&self, id: i64) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.execute("UPDATE task_events SET kind='retry_instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])? > 0)
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::close_approval_feedback(&tx, Some(id))?;
+        let changed = tx.execute("UPDATE task_events SET kind='retry_instruction' WHERE task_id=?1 AND kind='pending_instruction'", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// 実行役の登録後、プロンプトに載せる前に確保。新たに保留された指示は今回の起動に含めない。
@@ -1862,6 +2192,10 @@ impl Store {
         let kind = if not_started { "retry_instruction" } else { "uncertain_instruction" };
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        // 起動時は旧版が保留した却下の伝言も先に切り離す。
+        if id.is_none() {
+            Self::close_approval_feedback(&tx, None)?;
+        }
         tx.execute("UPDATE tasks SET updated_at=?2 WHERE (?1 IS NULL OR id=?1)
             AND EXISTS(SELECT 1 FROM task_events WHERE task_id=tasks.id AND kind='launching_instruction')",
             params![id,now_rfc3339()])?;
@@ -1892,50 +2226,67 @@ impl Store {
     }
 
     /// report と同じロックで先頭の1件だけ確保する。却下理由も追加指示と同じ順に渡す。
-    pub fn claim_steer(&self, id: i64, session: &str) -> Result<Option<(i64, String)>> {
+    pub(crate) fn claim_steer(&self, id: i64, session: &str) -> Result<Option<(i64, SteerMessage)>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let item = tx.query_row(
-            "SELECT e.id,e.text FROM task_events e JOIN tasks t ON t.id=e.task_id
+            "SELECT e.id,e.text,e.source_approval FROM task_events e JOIN tasks t ON t.id=e.task_id
              WHERE t.id=?1 AND t.status='running' AND t.executor='background'
              AND e.kind IN ('pending_instruction','steering_instruction') ORDER BY e.id LIMIT 1",
-            [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?))).optional()?;
-        let Some((event, text)) = item else { return Ok(None) };
+            [id], |r| {
+                let source_approval: Option<String> = r.get(2)?;
+                Ok((r.get::<_,i64>(0)?, SteerMessage {
+                    text: r.get(1)?, is_approval_feedback: source_approval.is_some(), source_approval,
+                }))
+            }).optional()?;
+        let Some((event, message)) = item else { return Ok(None) };
         if tx.execute("UPDATE task_events SET kind='steering_instruction', steer_session=?2
             WHERE id=?1 AND kind='pending_instruction'", params![event, session])? == 0 {
             return Ok(None);
         }
         tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
         tx.commit()?;
-        Ok(Some((event, text)))
+        Ok(Some((event, message)))
     }
 
-    /// ACP の終了応答より先に、同じ会話の報告で返信まで確定したか。
+    /// ACP の終了応答より先に、同じ会話の報告で返信（却下の伝言は受信）が確定したか。
     pub fn steer_answered(&self, id: i64, event: i64, session: &str) -> Result<bool> {
         Ok(self.conn.lock().unwrap().query_row(
             "SELECT EXISTS(SELECT 1 FROM task_events e JOIN tasks t ON t.id=e.task_id
               WHERE t.id=?1 AND e.id=?2 AND e.steer_session=?3 AND t.session_id=?3
-              AND e.kind='instruction' AND e.reply_event_id IS NOT NULL)",
+              AND e.kind='instruction' AND (e.reply_event_id IS NOT NULL OR e.source_approval IS NOT NULL))",
             params![id,event,session], |r| r.get(0))?)
     }
 
     /// 遅れて届いた受信確認を元の会話の指示にだけ結び付ける。再送や返答の代用はしない。
-    pub fn confirm_steer_receipt(&self, id: i64, event: i64, session: &str) -> Result<bool> {
+    pub(crate) fn confirm_steer_receipt(&self, id: i64, event: i64, session: &str, feedback: bool) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE task_events SET kind='instruction'
+            "UPDATE task_events SET kind='instruction', feedback_sent=?4,
+               reply_due=CASE WHEN source_approval IS NOT NULL THEN 0 ELSE reply_due END
              WHERE task_id=?1 AND id=?2 AND steer_session=?3
+               AND (source_approval IS NOT NULL)=?4
                AND (kind='steering_instruction' OR (kind='uncertain_instruction' AND reply_due=1))
                AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND session_id=?3
-                          AND status='running' AND executor='background')",
-            params![id,event,session],
+                          AND (status='running' OR (?4 AND status='needs_you' AND approval_wait_id IS NOT NULL))
+                          AND executor='background')",
+            params![id,event,session,feedback],
         )? == 1;
         if changed {
             tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// 受信済みで未回答のままなら、ACP の応答後も同じ会話からの返答を照合できる。
+    pub fn awaiting_steer_reply(&self, id: i64, event: i64) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_events e JOIN tasks t ON t.id=e.task_id
+              WHERE t.id=?1 AND e.id=?2 AND t.session_id=e.steer_session AND t.session_id LIKE 'opencode:%'
+              AND t.status='running' AND t.executor='background' AND e.kind='instruction' AND e.reply_due=1)",
+            params![id,event], |r| r.get(0))?)
     }
 
     /// 明示的に拒否された場合だけ報告待ちに戻す。通信断では再送せず受信未確認とする。
@@ -1947,11 +2298,45 @@ impl Store {
         };
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        if tx.execute("UPDATE task_events SET kind=?3 WHERE task_id=?1 AND id=?2 AND kind='steering_instruction'",
+        if tx.execute("UPDATE task_events SET
+            kind=CASE WHEN source_approval IS NOT NULL AND ?3='pending_instruction' THEN 'missed_instruction' ELSE ?3 END,
+            reply_due=CASE WHEN source_approval IS NOT NULL THEN ?3<>'instruction' ELSE reply_due END
+            WHERE task_id=?1 AND id=?2 AND kind='steering_instruction'",
             params![id,event,kind])? == 1 {
             tx.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_rfc3339()])?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 起動前にも確認する。古い下書きや別の仕事からは再送できない。
+    pub fn check_message_origin(&self, task_id: i64, origin: MessageOrigin) -> Result<()> {
+        if origin == MessageOrigin::default() { return Ok(()); }
+        Self::validate_message_origin(&self.conn.lock().unwrap(), task_id, origin)
+    }
+
+    fn validate_message_origin(conn: &Connection, task_id: i64, origin: MessageOrigin) -> Result<()> {
+        if let Some(id) = origin.restored_from
+            && !conn.prepare("SELECT 1 FROM task_events WHERE task_id=?1 AND id=?2
+                AND kind='missed_instruction' AND reply_due=1 AND source_approval IS NULL")?.exists(params![task_id, id])? {
+            return Err(anyhow!("元の指示はすでに確認済みか、再送できません"));
+        }
+        if let Some(id) = origin.quoted_reply_id
+            && !conn.prepare("SELECT 1 FROM task_events WHERE task_id=?1 AND id=?2 AND kind='worker_reply'")?.exists(params![task_id, id])? {
+            return Err(anyhow!("返信先が見つかりません。引用を確認してください"));
+        }
+        Ok(())
+    }
+
+    /// 受付と同じ取引で、復元元の通知と引用先だけを消す。履歴や別の返答の未読は維持する。
+    fn resolve_message_origin(tx: &rusqlite::Transaction<'_>, task_id: i64, origin: MessageOrigin) -> Result<()> {
+        Self::validate_message_origin(tx, task_id, origin)?;
+        if let Some(id) = origin.restored_from {
+            tx.execute("UPDATE task_events SET reply_due=0 WHERE task_id=?1 AND id=?2", params![task_id,id])?;
+        }
+        if let Some(id) = origin.quoted_reply_id {
+            tx.execute("UPDATE task_events SET unread_reply=0 WHERE task_id=?1 AND id=?2", params![task_id,id])?;
+        }
         Ok(())
     }
 
@@ -2074,16 +2459,25 @@ impl Store {
         self.record_answer_with_context(task_id, question, answer, None)
     }
 
+    #[cfg(test)]
     pub fn record_answer_with_context(&self, task_id: i64, question: &str, answer: &str, brief: Option<&ReportBrief>) -> Result<()> {
         let context = brief.map(|b| b.answer_context().to_string());
         let conn = self.conn.lock().unwrap();
+        Self::insert_answer(&conn,task_id,question,answer,context)
+    }
+
+    fn insert_answer(conn: &Connection, task_id: i64, question: &str, answer: &str, context: Option<String>) -> Result<()> {
         conn.execute(
             "INSERT INTO task_events(task_id,at,kind,text,answered_question,answer_context) VALUES(?1,?2,'note',?3,?4,?5)",
             params![task_id, now_rfc3339(), format!("自分: {answer}"), question, context])?;
+        if crate::selection::withdrawn(answer) && Self::search_active(conn,task_id)? {
+            conn.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'improvement_withdrawn','本人が改善点の選定を取り消しました')",
+                params![task_id,now_rfc3339()])?;
+        }
         Ok(())
     }
 
-    /// 推進役が受け持つ版の質問と完全に一致する、同じチケットの最後の直接回答だけ。
+    /// 推進役が受け持つ版の質問と照合した、同じチケットの最後の直接回答だけ。
     pub fn matching_answer(&self, id: i64, version: &str) -> Result<Option<serde_json::Value>> {
         self.answer_for_version(id, version, None)
     }
@@ -2097,6 +2491,31 @@ impl Store {
         Ok(())
     }
 
+    /// 差し戻した質問に実際に提示した回答だけ。再回答や承認待ちを経た古い照合は使わない。
+    pub fn pending_answer_review(&self, task: &Task) -> Result<Option<(i64, serde_json::Value)>> {
+        let pending = self.conn.lock().unwrap().query_row(
+            "SELECT e.id,e.answered_question FROM tasks t JOIN task_events e ON e.id=t.pending_answer_id
+             WHERE t.id=?1 AND e.task_id=t.id AND e.answered_question IS NOT NULL",
+            [task.id], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,String>(1)?)),
+        ).optional()?;
+        let Some((id, question)) = pending else { return Ok(None) };
+        Ok(self.answer_before_handoff(task, &question)?
+            .filter(|a| a["answerId"] == id).map(|a| (id, a)))
+    }
+
+    /// 同じ回答の再照合は一度まで。段階変更や別のメモでは回数を戻さない。
+    pub fn retry_answer_review(&self, task: &Task, answer_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute(
+            "INSERT INTO task_events(task_id,at,kind,text,reviewed_answer_id)
+             SELECT t.id,?3,'progress','前回の回答を照合するため再開',?2 FROM tasks t
+             WHERE t.id=?1 AND t.pending_answer_id=?2 AND t.updated_at=?4
+               AND t.status='running' AND t.executor='background' AND t.approval_wait_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM approvals WHERE task_id=t.id AND status='pending')
+               AND NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=t.id AND kind='progress' AND reviewed_answer_id=?2)",
+            params![task.id, answer_id, now_rfc3339(), task.updated_at])? == 1)
+    }
+
     /// 実行役の質問はまだチケットに登録されていない。報告元の実行中の版だけを対象にする。
     pub fn answer_before_handoff(&self, task: &Task, question: &str) -> Result<Option<serde_json::Value>> {
         self.answer_for_version(task.id, &task.updated_at, Some(question.trim()))
@@ -2104,13 +2523,15 @@ impl Store {
 
     fn answer_for_version(&self, id: i64, version: &str, proposed: Option<&str>) -> Result<Option<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
+        Ok(conn.query_row(&format!(
             "SELECT e.at,e.answered_question,e.text,e.answer_context,e.id FROM tasks t JOIN task_events e ON e.task_id=t.id
              WHERE t.id=?1 AND t.updated_at=?2 AND t.executor='background'
                AND ((?4 IS NULL AND t.status='needs_you') OR (?4 IS NOT NULL AND t.status='running'))
-               AND t.approval_wait_id IS NULL AND t.source<>?3 AND e.answered_question=COALESCE(?4,trim(t.needs))
+               AND t.approval_wait_id IS NULL AND t.source<>?3 AND e.answered_question IS NOT NULL
+               AND {answered}={current}
                AND NOT EXISTS(SELECT 1 FROM approvals a WHERE a.task_id=t.id AND a.status='pending')
              ORDER BY e.id DESC LIMIT 1",
+            answered = question_key_sql("e.answered_question"), current = question_key_sql("COALESCE(?4,t.needs)")),
             params![id, version, crate::gate::SOURCE_GATE, proposed], |r| {
                 let text: String = r.get(2)?;
                 Ok(serde_json::json!({
@@ -2120,26 +2541,32 @@ impl Store {
                     "answer":text.strip_prefix("自分: ").unwrap_or(&text)
                 }))
             },
-        ).optional()?)
+        ).optional()?.filter(|a| !a["question"].as_str().is_some_and(crate::orchestrator::is_rate_limit_notice)))
     }
 
     /// 同じチケットで最後に回答した5問。質問ごとに最新の回答とその時の判断材料だけを渡す。通常のメモ・承認・秘書の要約は含めない。
     pub fn recent_answers(&self, task_id: i64) -> Result<Vec<serde_json::Value>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT at,answered_question,text,answer_context FROM task_events WHERE id IN
-               (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND answered_question IS NOT NULL
-                GROUP BY answered_question ORDER BY MAX(id) DESC LIMIT 5)
-             ORDER BY id DESC")?;
-        let rows = stmt.query_map([task_id], |r| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT at,answered_question,text,answer_context FROM task_events WHERE id IN (
+               SELECT MAX(id) FROM task_events WHERE task_id=?1 AND answered_question IS NOT NULL
+               GROUP BY {question})
+             ORDER BY id DESC", question = question_key_sql("answered_question")))?;
+        let mut rows = stmt.query([task_id])?;
+        let mut answers = Vec::new();
+        while let Some(r) = rows.next()? {
+            let question: String = r.get(1)?;
+            // 旧版が質問への回答として記録した再開操作で、本物の回答を押し出さない。
+            if crate::orchestrator::is_rate_limit_notice(&question) { continue; }
             let text: String = r.get(2)?;
-            Ok(serde_json::json!({
+            answers.push(serde_json::json!({
                 "previousReport": r.get::<_,Option<String>>(3)?.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()),
-                "at": r.get::<_,String>(0)?, "question": r.get::<_,String>(1)?,
+                "at": r.get::<_,String>(0)?, "question": question,
                 "answer": text.strip_prefix("自分: ").unwrap_or(&text)
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            }));
+            if answers.len() == 5 { break; }
+        }
+        Ok(answers)
     }
 
     /// 終了通知を対応付けられる操作だけを完了時の照合対象にする。
@@ -2278,7 +2705,7 @@ impl Store {
             "INSERT INTO task_events (task_id, at, kind, text) VALUES (?1, ?2, ?3, ?4)",
             params![task_id, at, kind, text],
         )?;
-        Ok(TaskEvent { reply_progress:None, resolution_kind:None, verification_record:None, revision:None, reviewed_answer:None, later_answer_id:None, requested_guide:None, guide_event_id:None, guide_at:None, tool_start_id:None, tool_started_at:None, answered_question: None, awaiting_reply: false, reply_event_id: None, id: conn.last_insert_rowid(), task_id, at, kind: kind.into(), text: text.into() })
+        Ok(TaskEvent { approval:None, approval_decision:None, feedback_sent:false, is_approval_feedback:false, reply_progress:None, resolution_kind:None, verification_record:None, revision:None, reviewed_answer:None, later_answer_id:None, requested_guide:None, guide_event_id:None, guide_at:None, tool_start_id:None, tool_started_at:None, answered_question: None, awaiting_reply: false, reply_event_id: None, id: conn.last_insert_rowid(), task_id, at, kind: kind.into(), text: text.into() })
     }
 
     /// kind の履歴のうち text が prefix で始まるものを、工程が動いた（phase）・人が書き込んだ（note）最後の履歴より後の分だけ数える
@@ -2300,21 +2727,45 @@ impl Store {
     }
 
     pub fn events_with_replies(&self, task_id: i64, limit: i64, include_unread: bool) -> Result<Vec<TaskEvent>> {
+        self.read_events(task_id, limit, include_unread, false)
+    }
+
+    /// Tauri の履歴だけに申請と判断の対応を添える。履歴の原本と実行役に渡す記録は変更しない。
+    pub(crate) fn display_events(&self, task_id: i64, limit: i64) -> Result<Vec<TaskEvent>> {
+        let mut events = self.read_events(task_id, limit, true, true)?;
+        // 旧版ではシェルのパスの途中で切れ、コマンドが一文字も残らなかった。
+        // 近くの申請を同じ操作とみなさず、既知の切り詰め形式だけに適用する。
+        const SHELL: &str = r#""C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe""#;
+        for event in &mut events {
+            if matches!(event.kind.as_str(), "tool" | "tool_end" | "tool_failed" | "tool_cancelled")
+                && event.text.strip_suffix('…').is_some_and(|s| s.eq_ignore_ascii_case(&SHELL[..40]))
+            {
+                event.text = "PowerShell（操作名の記録なし）".into();
+            }
+        }
+        Ok(events)
+    }
+
+    fn read_events(&self, task_id: i64, limit: i64, include_unread: bool, for_display: bool) -> Result<Vec<TaskEvent>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, task_id, at, kind, text, (kind='instruction' AND reply_due=1), reply_event_id, answered_question,
                     tool_start_id, (SELECT s.at FROM task_events s WHERE s.id=task_events.tool_start_id AND s.task_id=task_events.task_id),
                     requested_guide,guide_event_id,(SELECT g.at FROM task_events g WHERE g.id=task_events.guide_event_id
                       AND g.task_id=task_events.task_id AND g.kind='pstack_guide' AND g.text=task_events.requested_guide),
                     CASE WHEN answered_question IS NOT NULL THEN
                       (SELECT MAX(a.id) FROM task_events a WHERE a.task_id=task_events.task_id
-                       AND a.answered_question=task_events.answered_question AND a.id>task_events.id) END,
+                       AND a.id>task_events.id AND a.answered_question IS NOT NULL AND {later}={original}) END,
                     CASE WHEN source_approval IS NULL AND kind IN ('pending_instruction','retry_instruction')
                          AND reply_due=1 THEN instruction_revision END,
                     CASE WHEN ?3 THEN verification_record END, resolution_kind,
                     (SELECT json_object('id',p.id,'text',p.text,'at',p.at) FROM task_events p
-                      WHERE p.id=task_events.reply_progress_id AND p.task_id=task_events.task_id AND p.kind='reply_progress')
+                      WHERE p.id=task_events.reply_progress_id AND p.task_id=task_events.task_id AND p.kind='reply_progress'),
+                    source_approval IS NOT NULL
              FROM task_events WHERE task_id = ?1 AND ((kind='instruction' AND reply_due=1)
+                OR (?4 AND id IN (SELECT instruction_id FROM completed_feedback WHERE task_id=?1
+                                  UNION ALL SELECT decision_id FROM completed_feedback WHERE task_id=?1))
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('improvement_selected','improvement_ruled_out') ORDER BY id DESC LIMIT 3))
                 OR (?3 AND id IN (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND verification_record IS NOT NULL
                     AND json_extract(verification_record,'$.reportedAt') IS NOT
                         (SELECT json_extract(report_brief,'$.reportedAt') FROM tasks WHERE id=?1)
@@ -2325,10 +2776,10 @@ impl Store {
                 OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('operation_issue','operation_reconciled') ORDER BY id DESC LIMIT 10))
                 OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND kind IN ('tool_failed','tool_cancelled') ORDER BY id DESC LIMIT 5))
                 OR (?3 AND reply_due=1 AND kind IN ('missed_instruction','uncertain_instruction'))
-                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND reviewed_answer_id IS NOT NULL
+                OR (?3 AND id IN (SELECT id FROM task_events WHERE task_id=?1 AND reviewed_answer_id IS NOT NULL AND kind='answer_continued'
                                    ORDER BY id DESC LIMIT 5))
                 OR (?3 AND id IN (SELECT MAX(id) FROM task_events WHERE task_id=?1 AND answered_question IS NOT NULL
-                                   GROUP BY answered_question ORDER BY MAX(id) DESC LIMIT 5))
+                                   GROUP BY {question} ORDER BY MAX(id) DESC LIMIT 5))
                 OR (?3 AND (unread_reply=1 OR reply_event_id IN
                     (SELECT id FROM task_events WHERE task_id=?1 AND unread_reply=1)))
                 OR reply_event_id=(SELECT MAX(id) FROM task_events WHERE task_id=?1 AND kind='worker_reply')
@@ -2339,28 +2790,38 @@ impl Store {
              (SELECT id FROM task_events WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2) OR id IN
              (SELECT id FROM task_events WHERE task_id = ?1 AND (kind IN ('instruction','worker_reply','missed_instruction','uncertain_instruction','brief','answer_continued')
                 OR (kind='note' AND substr(text,1,3)='自分:')) ORDER BY id DESC LIMIT 16)) ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map(params![task_id, limit, include_unread], |r| {
-            Ok(TaskEvent { reply_progress:r.get::<_,Option<String>>(17)?.and_then(|v|serde_json::from_str(&v).ok()),
+            later = question_key_sql("a.answered_question"), original = question_key_sql("task_events.answered_question"),
+            question = question_key_sql("answered_question"),
+        ))?;
+        let rows = stmt.query_map(params![task_id, limit, include_unread, for_display], |r| {
+            Ok(TaskEvent { approval:None, approval_decision:None, feedback_sent:false, is_approval_feedback:r.get(18)?, reply_progress:r.get::<_,Option<String>>(17)?.and_then(|v|serde_json::from_str(&v).ok()),
                 resolution_kind:r.get::<_,Option<String>>(16)?.and_then(|v|serde_json::from_value(v.into()).ok()),
                 verification_record:r.get::<_,Option<String>>(15)?.and_then(|v|serde_json::from_str(&v).ok()),
                 revision:r.get(14)?, reviewed_answer:None, later_answer_id:r.get(13)?, requested_guide:r.get(10)?, guide_event_id:r.get(11)?, guide_at:r.get(12)?, tool_start_id:r.get(8)?, tool_started_at:r.get(9)?, answered_question: r.get(7)?, awaiting_reply: r.get(5)?, reply_event_id: r.get(6)?, id: r.get(0)?, task_id: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, text: r.get(4)? })
         })?;
         let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for event in &mut list {
+            if event.answered_question.as_deref().is_some_and(crate::orchestrator::is_rate_limit_notice) {
+                event.answered_question = None;
+                event.later_answer_id = None;
+            }
+        }
         // 回答本文や当時の判断材料は詳細画面だけに渡す。後から同じ質問に答え直しても差し替えない。
         if include_unread && list.iter().any(|e| e.kind=="answer_continued") {
-            let mut linked = conn.prepare(
+            let mut linked = conn.prepare(&format!(
                 "SELECT c.id,a.id,a.at,a.answered_question,a.text,a.answer_context,
                     EXISTS(SELECT 1 FROM task_events newer WHERE newer.task_id=a.task_id
-                           AND newer.answered_question=a.answered_question AND newer.id>a.id)
+                           AND newer.id>a.id AND newer.answered_question IS NOT NULL AND {later}={original})
                  FROM task_events c JOIN task_events a ON a.id=c.reviewed_answer_id AND a.task_id=c.task_id
                  WHERE c.task_id=?1 AND c.reviewed_answer_id IS NOT NULL AND c.kind='answer_continued'
-                   AND a.answered_question IS NOT NULL AND a.id<c.id ORDER BY c.id DESC LIMIT 5")?;
+                   AND a.answered_question IS NOT NULL AND a.id<c.id ORDER BY c.id DESC LIMIT 5",
+                later = question_key_sql("newer.answered_question"), original = question_key_sql("a.answered_question")))?;
             let mut rows = linked.query([task_id])?;
             while let Some(row) = rows.next()? {
                 let event_id: i64 = row.get(0)?;
                 let Some(event) = list.iter_mut().find(|e| e.id == event_id) else { continue };
                 let question: String = row.get(3)?;
+                if crate::orchestrator::is_rate_limit_notice(&question) { continue; }
                 let text: String = row.get(4)?;
                 let Some(reason) = event.text.strip_prefix(&format!("{question} — ")) else { continue };
                 event.reviewed_answer = Some(ReviewedAnswer {
@@ -2370,6 +2831,9 @@ impl Store {
                     report: row.get::<_,Option<String>>(5)?.and_then(|raw| serde_json::from_str(&raw).ok()),
                 });
             }
+        }
+        if for_display {
+            approval_history::attach(&conn, task_id, &mut list)?;
         }
         list.reverse();
         Ok(list)
@@ -2382,7 +2846,10 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         Ok(conn.query_row(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE status='denied') FROM approvals WHERE task_id=?1 AND status IN ('allowed','denied')
-             AND CASE WHEN json_valid(input) THEN json_extract(input,'$.rawInput.filepath') END = ?2",
+             AND CASE WHEN json_valid(input) THEN CASE
+                    WHEN json_type(input,'$.belphApproval') IS NULL THEN NULLIF(json_extract(input,'$.rawInput.filepath'),'')
+                    WHEN json_extract(input,'$.belphApproval.action') IN ('path','file','read','edit','delete')
+                    THEN json_extract(input,'$.belphApproval.target') END END = ?2",
             params![task_id, path], |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
@@ -2393,6 +2860,12 @@ impl Store {
 
     pub fn waiting_for_approval(&self, id: i64) -> Result<bool> {
         Self::waiting_in(&self.conn.lock().unwrap(), id)
+    }
+
+    /// 実行中以外のチケットに紐づく申請も含む。
+    pub fn has_pending_approval(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')", [id], |r| r.get(0))?)
     }
 
     pub fn insert_approval(&self, a: &Approval) -> Result<()> {
@@ -2422,7 +2895,8 @@ impl Store {
                 "UPDATE tasks SET approval_wait_id=?2, status='needs_you', needs=?3, updated_at=?4
                  WHERE id=?1 AND executor='background' AND (status='running' OR approval_wait_id IS NOT NULL)",
                 params![task, a.id, needs, at])? == 1 {
-                tx.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(?1,?2,'approval',?3)", params![task,at,needs])?;
+                tx.execute("INSERT INTO task_events(task_id,at,kind,text,approval_id,approval_decision)
+                    VALUES(?1,?2,'approval',?3,?4,0)", params![task,at,needs,a.id])?;
             }
         }
         tx.commit()?;
@@ -2437,13 +2911,31 @@ impl Store {
     }
 
     /// RPC の判断応答には自由文を載せられない。却下と実行役への伝言は一緒に確定する。
-    pub fn decide_approval(&self, id: &str, status: ApprovalStatus, feedback: Option<&str>) -> Result<()> {
+    /// 最後の承認待ちが解けて実行に戻った場合だけ、そのチケット番号を返す。
+    pub fn decide_approval(&self, id: &str, status: ApprovalStatus, feedback: Option<&str>) -> Result<Option<i64>> {
+        self.decide_approval_with_details(id, status, feedback, None, false)
+    }
+
+    pub(crate) fn decide_approval_with_details(&self, id: &str, status: ApprovalStatus, feedback: Option<&str>, message: Option<&str>, repeat_read: bool) -> Result<Option<i64>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let at = now_rfc3339();
         if tx.execute("UPDATE approvals SET status=?1, decided_at=?2 WHERE id=?3 AND status='pending'",
             params![status.as_str(), at, id])? != 1 {
             return Err(anyhow!("この承認はすでに処理済みです"));
+        }
+        let note = match status {
+            ApprovalStatus::Allowed if repeat_read => Some("許可 · 今回の実行中は同じファイルの再読み込みも許可".to_owned()),
+            ApprovalStatus::Allowed => Some("許可".to_owned()),
+            ApprovalStatus::Denied => Some(message.map(|m| format!("却下: {m}")).unwrap_or_else(|| "却下".to_owned())),
+            ApprovalStatus::Expired => None,
+            ApprovalStatus::Pending => return Err(anyhow!("承認の判断を確認できません")),
+        };
+        if let Some(note) = note {
+            tx.execute(
+                "INSERT INTO task_events(task_id,at,kind,text,approval_id,approval_decision)
+                 SELECT t.id,?2,'approval',?3,a.id,1 FROM approvals a JOIN tasks t ON t.id=a.task_id WHERE a.id=?1",
+                params![id,at,note])?;
         }
         if let Some(text) = feedback {
             tx.execute(
@@ -2456,20 +2948,24 @@ impl Store {
         // この依頼を待っていたチケットだけ戻す。停止や新しい質問は優先する。
         let task = tx.query_row("SELECT id FROM tasks WHERE approval_wait_id=?1 AND status='needs_you'",
             [id], |r| r.get::<_,i64>(0)).optional()?;
+        let mut resumed = None;
         if let Some(task) = task {
             let next = tx.query_row(
                 "SELECT id,summary FROM approvals WHERE task_id=?1 AND status='pending' ORDER BY created_at,rowid LIMIT 1",
                 [task], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).optional()?;
             let (waiting, needs) = match next {
                 Some((id, summary)) => (Some(id), Some(format!("承認待ち: {summary}"))),
-                None => (None, None),
+                None => {
+                    resumed = Some(task);
+                    (None, None)
+                }
             };
             tx.execute("UPDATE tasks SET approval_wait_id=?2, needs=?3, updated_at=?4,
                 status=CASE WHEN ?2 IS NULL THEN 'running' ELSE 'needs_you' END WHERE id=?1",
                 params![task, waiting, needs, at])?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(resumed)
     }
 
     /// decided_at を現在時刻にして更新後の値を返す。存在しなければ None
@@ -2581,13 +3077,23 @@ impl Store {
 
     /// 実行役の順番待ちに入れる（worker は動かすと決めたノードの id か "push"。同じチケットは置き換える）
     pub fn queue_work(&self, task_id: i64, worker: &str, instructions: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO task_drive (task_id, worker, next_instructions) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(task_id) DO UPDATE SET worker = excluded.worker, next_instructions = excluded.next_instructions, watch_resume=NULL",
-            params![task_id, worker, instructions],
-        )?;
+        anyhow::ensure!(Self::queue_in(&self.conn.lock().unwrap(), task_id, worker, instructions, true)?,
+            "本人がこの仕事の再開を予約しています");
         Ok(())
+    }
+
+    pub fn queue_work_if_free(&self, task_id: i64, worker: &str, instructions: &str) -> Result<bool> {
+        Self::queue_in(&self.conn.lock().unwrap(), task_id, worker, instructions, false)
+    }
+
+    fn queue_in(conn: &Connection, task_id: i64, worker: &str, instructions: &str, replace: bool) -> Result<bool> {
+        Ok(conn.execute(
+            "INSERT INTO task_drive (task_id, worker, next_instructions) SELECT ?1, ?2, ?3 \
+             WHERE NOT EXISTS (SELECT 1 FROM resume_once WHERE task_id=?1) \
+             ON CONFLICT(task_id) DO UPDATE SET worker = excluded.worker, next_instructions = excluded.next_instructions, watch_resume=NULL
+             WHERE ?4 OR task_drive.worker IS NULL",
+            params![task_id, worker, instructions, replace],
+        )? == 1)
     }
 
     /// 人や推進役が先に決めた予約を置き換えない。監視の差し替え・観測の更新も照合する。
@@ -2605,7 +3111,8 @@ impl Store {
     /// 条件判定はチケットごとに呼ばれるので、全員の指示を読み直さず主キーで確認する。
     pub fn is_queued(&self, task_id: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM task_drive WHERE task_id=?1 AND worker IS NOT NULL)", [task_id], |row| row.get(0))?)
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM task_drive WHERE task_id=?1 AND worker IS NOT NULL)
+            OR EXISTS(SELECT 1 FROM resume_once WHERE task_id=?1)", [task_id], |row| row.get(0))?)
     }
 
     /// 順番待ちのチケット（ボードの並び順）。これより前には動かさない時刻も添える
@@ -2623,6 +3130,10 @@ impl Store {
     /// 条件の確認中に取り消し・差し替え・延期された予約は消費しない。
     pub fn take_queued_work(&self, work: &QueuedWork) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
+        Self::take_in(&conn, work)
+    }
+
+    fn take_in(conn: &Connection, work: &QueuedWork) -> Result<bool> {
         Ok(conn.execute(
             "UPDATE task_drive SET worker=NULL, next_instructions=NULL, not_before=NULL, watch_resume=NULL
              WHERE task_id=?1 AND worker=?2 AND watch_resume IS ?6 AND COALESCE(next_instructions,'')=?3 AND not_before IS ?4
@@ -2633,9 +3144,22 @@ impl Store {
 
     /// 予約の確保・監視解除・判断の記録を同じトランザクションで行う。
     pub fn claim_work(&self, work: &QueuedWork) -> Result<bool> {
-        let Some(watch) = &work.watch_resume else { return self.take_queued_work(work) };
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        if work.worker == crate::automaton::PUSH_AFTER_PLAN && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='todo' AND plan IS NOT NULL AND executor<>'human')",
+            [work.task_id], |row| row.get::<_,bool>(0))? {
+            return Ok(false);
+        }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE task_id=?1 AND status='pending')",
+            [work.task_id], |row| row.get::<_,bool>(0))? {
+            return Ok(false);
+        }
+        let Some(watch) = &work.watch_resume else {
+            let claimed = Self::take_in(&tx, work)?;
+            tx.commit()?;
+            return Ok(claimed);
+        };
         let st = read_automaton(&tx)?;
         let Some(sample) = st.watched.get(&watch.url).filter(|s| s.satisfies(watch.until)) else { return Ok(false) };
         if tx.execute("UPDATE task_drive SET worker=NULL,next_instructions=NULL,not_before=NULL,
@@ -2683,9 +3207,12 @@ impl Store {
         let since = (chrono::Local::now() - chrono::Duration::days(7)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
         // 承認を履歴に直接 JOIN すると、履歴と承認の件数の積だけ重複する。
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "WITH judged AS (
-                SELECT task_id, CASE WHEN json_valid(input) THEN NULLIF(json_extract(input,'$.rawInput.filepath'),'') END AS path
+                SELECT task_id, CASE WHEN json_valid(input) THEN CASE
+                    WHEN json_type(input,'$.belphApproval') IS NULL THEN NULLIF(json_extract(input,'$.rawInput.filepath'),'')
+                    WHEN json_extract(input,'$.belphApproval.action') IN ('path','file','read','edit','delete')
+                    THEN json_extract(input,'$.belphApproval.target') END END AS path
                 FROM approvals WHERE status IN ('allowed','denied') AND task_id IS NOT NULL
              ), decisions AS (
                 SELECT task_id, COUNT(*) AS n, COUNT(path)-COUNT(DISTINCT path) AS repeated FROM judged GROUP BY task_id
@@ -2693,7 +3220,8 @@ impl Store {
                 SELECT task_id, MIN(id) AS first_id FROM task_events WHERE kind='operation_issue' GROUP BY task_id
              )
              SELECT t.id,
-               COUNT(CASE WHEN e.kind IN ('instruction','uncertain_instruction','steering_instruction') OR (e.kind='note' AND substr(e.text,1,3)='自分:') THEN 1 END),
+               COUNT(CASE WHEN e.kind IN ('instruction','uncertain_instruction','steering_instruction')
+                 OR (e.kind='note' AND substr(e.text,1,3)='自分:' AND e.resume_action IS NOT 'manual_resume') THEN 1 END),
                COALESCE(d.n,0),
                COUNT(CASE WHEN e.kind='status' AND (e.text LIKE '停止: %' OR e.text LIKE '% → 完了（手動）') THEN 1 END),
                COUNT(CASE WHEN e.kind IN ('pending_instruction','retry_instruction','launching_instruction','missed_instruction') THEN 1 END),
@@ -2705,7 +3233,8 @@ impl Store {
                     THEN MAX(CASE WHEN e.kind='result' THEN e.at END) END, COALESCE(d.repeated,0),
                COUNT(CASE WHEN e.kind='repeat_read' THEN 1 END),
                COUNT(CASE WHEN e.kind='revoke_read' THEN 1 END),
-               COUNT(e.answered_question)-COUNT(DISTINCT e.answered_question),
+               COUNT(e.answered_question) FILTER (WHERE e.resume_action IS NULL)
+                 -COUNT(DISTINCT {question}) FILTER (WHERE e.resume_action IS NULL),
                COUNT(CASE WHEN e.kind='answer_continued' THEN 1 END),
                COUNT(CASE WHEN e.kind='check_recovered' THEN 1 END),
                COUNT(CASE WHEN e.kind='operation_issue' THEN 1 END),
@@ -2714,22 +3243,28 @@ impl Store {
                    e.kind IN ('instruction','uncertain_instruction','steering_instruction','pending_instruction','retry_instruction',
                               'launching_instruction','missed_instruction','revoke_read','handoff')
                    OR (e.kind='note' AND substr(e.text,1,3)='自分:')
+                   OR e.resume_action IS NOT NULL
                    OR (e.kind='status' AND (e.text LIKE '停止: %' OR e.text LIKE '% → 完了（手動）'))
                  ) THEN 1 ELSE 0 END)=1 OR EXISTS (
                    SELECT 1 FROM approvals a WHERE a.task_id=t.id AND a.status IN ('allowed','denied')
-                   AND COALESCE(julianday(a.decided_at)>=julianday(first.at),1)))
+                   AND COALESCE(julianday(a.decided_at)>=julianday(first.at),1))),
+               COUNT(CASE WHEN e.resume_action='manual_resume' THEN 1 END),
+               COUNT(CASE WHEN e.resume_action='resume_scheduled' THEN 1 END),
+               COUNT(CASE WHEN e.resume_action='resume_cancelled' THEN 1 END)
              FROM tasks t LEFT JOIN decisions d ON d.task_id=t.id
              LEFT JOIN issues i ON i.task_id=t.id LEFT JOIN task_events first ON first.id=i.first_id
              LEFT JOIN task_events e ON e.task_id=t.id AND e.source_approval IS NULL AND e.kind IN
                ('note','status','instruction','steering_instruction','uncertain_instruction','pending_instruction','retry_instruction','launching_instruction','missed_instruction','handoff','retry','push','unblock','watch_ready','result','repeat_read','revoke_read','answer_continued','check_recovered','operation_issue','operation_reconciled')
              WHERE t.executor IN ('background','desktop') AND (t.status NOT IN ('done','dropped') OR t.created_at>=?1)
-             GROUP BY t.id"
-        )?;
+             GROUP BY t.id",
+            question = question_key_sql("e.answered_question"),
+        ))?;
         let rows = stmt.query_map([since], |row| Ok(TaskEffort {
             task_id: row.get(0)?, replies: row.get(1)?, decisions: row.get(2)?, manual: row.get(3)?,
             unsent: row.get(4)?, handoffs: row.get(5)?, retries: row.get(6)?, resumes: row.get(7)?, result_at: row.get(8)?, repeated_paths: row.get(9)?,
             repeat_reads: row.get(10)?, revoked_reads: row.get(11)?, repeated_questions: row.get(12)?, answer_continuations: row.get(13)?, check_recoveries: row.get(14)?,
             operation_incidents: row.get(15)?, operation_reconciliations: row.get(16)?, assisted_since_issue: row.get(17)?,
+            manual_resumes: row.get(18)?, resume_schedules: row.get(19)?, resume_cancellations: row.get(20)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -2840,7 +3375,10 @@ impl Store {
 
     /// 保存したオートメーションの図。無ければ None（既定の図を使う）
     pub fn get_workflow(&self) -> Result<Option<crate::workflow::Workflow>> {
-        let conn = self.conn.lock().unwrap();
+        Self::read_workflow(&self.conn.lock().unwrap())
+    }
+
+    fn read_workflow(conn: &Connection) -> Result<Option<crate::workflow::Workflow>> {
         let json: Option<String> = conn.query_row("SELECT json FROM workflow WHERE id = 1", [], |r| r.get(0)).optional()?;
         json.map(|j| serde_json::from_str(&j).context("オートメーションの図の JSON が壊れています")).transpose()
     }
@@ -2970,6 +3508,22 @@ mod tests {
     }
 
     #[test]
+    fn truncated_shell_name_is_explained_only_in_displayed_operation_rows() {
+        let s = store();
+        let id = s.create_task(new_task("在庫確認")).unwrap().id;
+        let shell = r#""C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe""#;
+        let old = format!("{}…", &shell[..40]);
+        s.add_event(id, "tool_failed", &old).unwrap();
+        s.add_event(id, "note", &old).unwrap();
+        s.add_event(id, "tool_end", "Git · 作業ツリーの一覧を確認").unwrap();
+        let rows = s.display_events(id, 3).unwrap();
+        assert_eq!(rows[0].text, "PowerShell（操作名の記録なし）");
+        assert_eq!(rows[1].text, old);
+        assert_eq!(rows[2].text, "Git · 作業ツリーの一覧を確認");
+        assert_eq!(s.events_with_replies(id, 3, true).unwrap()[0].text, old);
+    }
+
+    #[test]
     fn board_tracks_instruction_delivery_without_message_bodies() {
         let s = store();
         let id = s.create_task(new_task("集計")).unwrap().id;
@@ -3075,6 +3629,96 @@ mod tests {
         assert!(s.take_instructions(id).unwrap().is_empty());
         assert!(!s.defer_instructions(id).unwrap());
         assert_eq!(s.list_events(id,1).unwrap().last().unwrap().kind,"uncertain_instruction");
+    }
+
+    #[test]
+    fn denial_feedback_only_requests_a_check_when_delivery_failed() {
+        let s = store();
+        let id = s.create_task(new_task("書棚")).unwrap().id;
+        let session = "opencode:books";
+        let running = || TaskPatch { status: Some(TaskStatus::Running), session_id: Some(session.into()), ..Default::default() };
+        s.update_task(id, running()).unwrap();
+        let deny = |name: &str| {
+            s.insert_approval(&Approval { task_id: Some(id), ..approval(name) }).unwrap();
+            s.decide_approval(name, ApprovalStatus::Denied, Some("棚の確認だけ")).unwrap();
+            s.list_events(id, 10).unwrap().last().unwrap().id
+        };
+        let card = || s.board_cards().unwrap().pop().unwrap();
+        let pending = deny("pending");
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::NeedsYou), ..Default::default() }).unwrap();
+        assert_eq!(card().missed_instructions, [pending]);
+        let events = s.events_with_replies(id, 1, true).unwrap();
+        let reason = events.iter().find(|e| e.id == pending).unwrap();
+        assert_eq!(serde_json::json!(reason)["isApprovalFeedback"], true);
+        assert!(!reason.awaiting_reply);
+        s.acknowledge_delivery_issue(id, pending).unwrap();
+        s.update_task(id, running()).unwrap();
+        let lost = deny("lost");
+        assert_eq!(s.claim_steer(id, session).unwrap().unwrap().0, lost);
+        s.finish_steer(id, lost, None).unwrap();
+        assert_eq!(card().uncertain_instructions, [lost]);
+        assert!(s.confirm_steer_receipt(id, lost, session, true).unwrap());
+        assert!(card().uncertain_instructions.is_empty());
+        assert!(s.steer_answered(id, lost, session).unwrap());
+        let rejected = deny("rejected");
+        s.claim_steer(id, session).unwrap().unwrap();
+        s.finish_steer(id, rejected, Some(false)).unwrap();
+        assert_eq!(card().missed_instructions, [rejected]);
+        let unsent = deny("unsent");
+        assert!(!s.defer_instructions(id).unwrap());
+        assert_eq!(card().missed_instructions, [rejected, unsent]);
+        assert!(s.take_instructions(id).unwrap().is_empty());
+        assert!(s.claim_retry_instructions(id).unwrap().is_empty());
+        assert!(s.pending_reply_ids(id).unwrap().is_empty());
+        assert!(!s.retry_reply(id).unwrap());
+        assert_eq!(s.task_effort().unwrap()[0].decisions, 4);
+    }
+
+    #[test]
+    fn interrupted_denial_feedback_is_not_replayed_with_real_instructions() {
+        let s = store();
+        let id = s.create_task(new_task("棚卸し")).unwrap().id;
+        s.update_task(id, TaskPatch { status:Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        for name in ["first", "second"] {
+            s.insert_approval(&Approval { task_id: Some(id), ..approval(name) }).unwrap();
+            s.decide_approval(name, ApprovalStatus::Denied, Some("書名だけ確認")).unwrap();
+        }
+        s.queue_instruction(id, "在庫数を教えて").unwrap();
+        let (in_flight, _) = s.claim_steer(id, "codex:books").unwrap().unwrap();
+        s.update_task(id, TaskPatch { status:Some(TaskStatus::Todo), interrupted:true, ..Default::default() }).unwrap();
+        let card = s.board_cards().unwrap().pop().unwrap();
+        assert_eq!(card.uncertain_instructions, [in_flight]);
+        assert_eq!(card.missed_instructions.len(), 1);
+        assert_eq!(s.claim_retry_instructions(id).unwrap(), ["在庫数を教えて"]);
+        s.launched(id).unwrap();
+        assert_eq!(s.awaiting_replies(id).unwrap(), 1);
+        assert_eq!(s.task_effort().unwrap()[0].decisions, 2);
+    }
+
+    #[test]
+    fn startup_separates_legacy_denial_feedback_from_retryable_user_instructions() {
+        let s = store();
+        let id = s.create_task(new_task("書棚")).unwrap().id;
+        s.update_task(id, TaskPatch { status:Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        s.queue_instruction(id, "棚の空きを確認").unwrap();
+        s.defer_instructions(id).unwrap();
+        for kind in ["retry_instruction", "launching_instruction"] {
+            s.insert_approval(&Approval { task_id: Some(id), ..approval(kind) }).unwrap();
+            s.decide_approval(kind, ApprovalStatus::Denied, Some("棚を動かさない")).unwrap();
+            s.conn.lock().unwrap().execute("UPDATE task_events SET kind=?1 WHERE source_approval=?1", [kind]).unwrap();
+        }
+        s.release_retry_instructions(None, false).unwrap();
+        let card = s.board_cards().unwrap().pop().unwrap();
+        assert_eq!(card.missed_instructions.len(), 1);
+        assert_eq!(card.uncertain_instructions.len(), 1);
+        assert_eq!(s.claim_retry_instructions(id).unwrap(), ["棚の空きを確認"]);
+        s.acknowledge_delivery_issue(id, card.missed_instructions[0]).unwrap();
+        s.acknowledge_delivery_issue(id, card.uncertain_instructions[0]).unwrap();
+        s.launched(id).unwrap();
+        s.release_retry_instructions(None, false).unwrap();
+        let card = s.board_cards().unwrap().pop().unwrap();
+        assert!(card.missed_instructions.is_empty() && card.uncertain_instructions.is_empty());
+        assert_eq!(card.awaiting_replies, 1);
     }
 
     #[test]
@@ -3360,7 +4004,7 @@ mod tests {
         s.queue_instruction(id, "入荷数は？").unwrap();
         let (event, _) = s.claim_steer(id, session).unwrap().unwrap();
         assert!(!s.steer_answered(id, event, session).unwrap());
-        assert!(s.confirm_steer_receipt(id, event, session).unwrap());
+        assert!(s.confirm_steer_receipt(id, event, session, false).unwrap());
         assert!(!s.steer_answered(id, event, session).unwrap());
         s.update_task(id, TaskPatch {
             status: Some(TaskStatus::Running), worker_report: true,
@@ -3407,6 +4051,80 @@ mod tests {
         assert_eq!(events.iter().filter(|e| e.answered_question.is_some() && e.later_answer_id.is_none()).count(),5);
         s.record_answer(id,"倉庫は？","未定").unwrap();
         assert!(s.recent_answers(id).unwrap()[0]["previousReport"].is_null());
+    }
+
+    #[test]
+    fn running_task_carries_only_its_own_latest_answer_time() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("本の集計")).unwrap().id;
+        let other = s.create_task(new_task("発送")).unwrap().id;
+        let time = || s.board_cards().unwrap().into_iter().find(|c| c.task.id == id).unwrap().last_answered_at;
+        s.record_answer(other, "倉庫は？", "東").unwrap();
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        assert_eq!(time(), None);
+        s.record_answer(id, "返品も？", "含む").unwrap();
+        let at = s.list_events(id, 10).unwrap().into_iter().find(|e| e.answered_question.is_some()).unwrap().at;
+        assert_eq!(time(), Some(at));
+        s.record_answer(id, "エラーで止まりました: HTTP 429 Too Many Requests", "続きから再開").unwrap();
+        assert_eq!(time(), None);
+    }
+
+    #[test]
+    fn repeated_question_uses_the_latest_direct_answer_across_trailing_marks_and_spaces() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("書籍の受取")).unwrap().id;
+        let other = s.create_task(new_task("別の注文")).unwrap().id;
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        s.record_answer(id, "受取場所は？", "店頭").unwrap();
+        let original = "　受取場所は ?！\n";
+        let context = ReportBrief { evidence: Some("店頭は改装中".into()), ..Default::default() };
+        s.record_answer_with_context(id, original, "北口", Some(&context)).unwrap();
+        let latest = s.latest_decision(id).unwrap().unwrap().answer_id;
+        s.record_answer(other, "受取場所は？", "南口").unwrap();
+        s.record_answer(id, "受取場所は駅前ですか？", "いいえ").unwrap();
+        let task = s.get_task(id).unwrap().unwrap();
+        for q in ["受取場所は？", "受取場所は?", "\t受取場所は　", "受取場所は！？", "受取場所は!"] {
+            let matched = s.answer_before_handoff(&task, q).unwrap().unwrap();
+            assert_eq!(matched["answerId"], latest, "{q}");
+            assert_eq!(matched["answer"], "北口");
+            assert_eq!(matched["question"], original);
+            assert_eq!(matched["previousReport"]["evidence"], "店頭は改装中");
+        }
+        s.begin_answer_review(&task, latest).unwrap();
+        assert_eq!(s.pending_answer_review(&task).unwrap().unwrap().0, latest);
+        let recent = s.recent_answers(id).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[1]["question"], original);
+        assert_eq!(recent[1]["answer"], "北口");
+        let events = s.events_with_replies(id, 10, true).unwrap();
+        let old = events.iter().find(|e| e.answered_question.as_deref() == Some("受取場所は？")).unwrap();
+        assert_eq!(old.later_answer_id, Some(latest));
+        let asked = s.update_task(id, TaskPatch {
+            status: Some(TaskStatus::NeedsYou), needs: Some("受取場所は？".into()), ..Default::default()
+        }).unwrap();
+        assert_eq!(s.matching_answer(id, &asked.updated_at).unwrap().unwrap()["answerId"], latest);
+        let card = s.board_cards().unwrap().into_iter().find(|c| c.task.id == id).unwrap();
+        assert_eq!(card.previous_answer.as_deref(), Some("北口"));
+        let rows = s.task_effort().unwrap();
+        assert_eq!(rows.iter().find(|r|r.task_id==id).unwrap().repeated_questions,1);
+        assert_eq!(rows.iter().find(|r|r.task_id==other).unwrap().repeated_questions,0);
+    }
+
+    #[test]
+    fn repeated_question_keeps_numbers_conditions_and_internal_punctuation_distinct() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.create_task(new_task("書籍を発注")).unwrap().id;
+        s.update_task(id, TaskPatch { status: Some(TaskStatus::Running), ..Default::default() }).unwrap();
+        s.record_answer(id, "1冊 500円なら発注？", "はい").unwrap();
+        s.record_answer(id, "買う？売る？", "買う").unwrap();
+        s.record_answer(id, "？", "確認します").unwrap();
+        let task = s.get_task(id).unwrap().unwrap();
+        for q in ["2冊 500円なら発注?", "1冊 5000円なら発注！", "1冊 500円以上なら発注？",
+            "1冊500円なら発注？", "買う売る？", "買う!売る？", "！", ""] {
+            assert!(s.answer_before_handoff(&task, q).unwrap().is_none(), "{q}");
+            s.record_answer(id, q, "別の回答").unwrap();
+        }
+        assert_eq!(s.task_effort().unwrap()[0].repeated_questions, 0);
     }
 
     #[test]
@@ -3905,6 +4623,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.task_id != human.id));
         assert_eq!(rows.iter().find(|r| r.task_id == other.id).unwrap().decisions, 0);
         assert!(rows.contains(&TaskEffort {
+            manual_resumes:0, resume_schedules:0, resume_cancellations:0,
             operation_incidents:0, operation_reconciliations:0, assisted_since_issue:false,
             task_id: task.id, replies: 2, decisions: 2, repeated_paths: 0, repeated_questions: 0, answer_continuations: 0, check_recoveries: 0, repeat_reads: 2, revoked_reads: 1, manual: 2, unsent: 2, handoffs: 1,
             retries: 2, resumes: 2, result_at: Some(at),
@@ -4133,6 +4852,53 @@ mod tests {
             params![title, source, phase],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn approval_history_migration_does_not_guess_from_matching_labels_or_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("books.db");
+        let before = MIGRATIONS.iter().position(|sql| *sql==approval_history::SCHEMA).unwrap();
+        old_db(&path, before, |conn| {
+            old_task(conn,"絵本の在庫照合","chat",None);
+            conn.execute_batch("
+                INSERT INTO approvals(id,task_id,requester,tool_name,input,summary,status,created_at,decided_at)
+                VALUES('books',1,'worker','Read','{}','蔵書一覧','allowed','2026-12-01','2026-12-01');
+                INSERT INTO task_events(task_id,at,kind,text) VALUES
+                    (1,'2026-12-01','approval','承認待ち: 蔵書一覧'),(1,'2026-12-01','approval','許可');").unwrap();
+        });
+        let store = Store::open(&path).unwrap();
+        let events = store.display_events(1,100).unwrap();
+        assert_eq!(events.iter().map(|e|e.text.as_str()).collect::<Vec<_>>(),["承認待ち: 蔵書一覧","許可"]);
+        assert!(events.iter().all(|e|e.approval.is_none() && e.approval_decision.is_none()));
+    }
+
+    #[test]
+    fn direct_decision_migration_only_restores_unreported_answers_before_a_provider_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let migration = MIGRATIONS.iter().position(|sql| *sql==decisions::SCHEMA).unwrap();
+        old_db(&path,migration,|conn| {
+            for id in 1..=5 {
+                old_task(conn,"在庫","chat",None);
+                conn.execute("UPDATE tasks SET status='needs_you',needs=?2 WHERE id=?1",
+                    params![id, if id==4 { "新しい質問です" } else { "エラーで止まりました: HTTP 429 Too Many Requests" }]).unwrap();
+                let question = if id==5 { "エラーで止まりました: HTTP 429 Too Many Requests" } else { "出荷元は？" };
+                conn.execute("INSERT INTO task_events(task_id,at,kind,text,answered_question,answer_context)
+                    VALUES(?1,'2026-01-01T00:01:00Z','note','自分: 2番',?2,?3)",
+                    params![id,question,r#"{"choices":[{"label":"東"},{"label":"西"}]}"#]).unwrap();
+            }
+            conn.execute("INSERT INTO task_events(task_id,at,kind,text) VALUES(2,'2026-01-01T00:02:00Z','progress','確認済み')",[]).unwrap();
+            conn.execute("UPDATE tasks SET last_worker_report=json_object('at','2026-01-01T00:03:00Z') WHERE id=3",[]).unwrap();
+        });
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            let decision = s.latest_decision(1).unwrap().unwrap();
+            assert_eq!(decision.answer,"2番");
+            assert_eq!(decision.previous_report.unwrap()["choices"][1]["label"],"西");
+            assert!(decision.first_report_at.is_none() && decision.received_at.is_none());
+            for id in 2..=5 { assert!(s.latest_decision(id).unwrap().is_none()); }
+        }
     }
 
     #[test]

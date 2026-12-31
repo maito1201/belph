@@ -1,5 +1,5 @@
 import { FolderOpen, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Catalog, ConfigValue, FieldSpec, Flow, ItemField, KindSpec, Rule, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
 import { CATEGORY_LABEL, flowLabel, inPorts, nameOf, outPorts, str, value, type Specs } from "./workflowGraph";
 
@@ -19,9 +19,9 @@ interface NodeInspectorProps {
   specs: Specs;
   /** ファンクションの中を開く */
   onOpen(): void;
-  linkProblem(port: string, to: string, toPort: string): string | null;
+  linkProblem(from: string, port: string, to: string, toPort: string): string | null;
   onPatch(f: (n: WorkflowNode) => WorkflowNode): void;
-  onLink(port: string, to: string, toPort: string): void;
+  onLink(from: string, port: string, to: string, toPort: string): void;
   onUnlink(edge: WorkflowEdge): void;
   onRemove(): void;
 }
@@ -39,6 +39,54 @@ export default function NodeInspector({ node, spec, draft, catalog, specs, inflo
       return { ...n, config };
     });
   const incoming = draft.edges.filter((e) => e.to === node.id);
+  const disconnected = inputs.length > 0 && !incoming.length;
+  // 接続した直後に入口の表示が画面の下へ飛ばないよう、選択中は同じ位置に保つ。
+  const [startedDisconnected] = useState(disconnected);
+  const inlet = useRef<HTMLElement>(null);
+  const sources = disconnected ? level.flatMap(n => {
+    if (!n.enabled || n.id === node.id) return [];
+    const outputs = outPorts(draft, n, specs);
+    return outputs.flatMap(port => inputs.flatMap(input => {
+      if (linkProblem(n.id, port.id, node.id, input.id)) return [];
+      const from = label(n.id) + (outputs.length > 1 ? " · " + port.label : "");
+      return [{ node: n.id, port: port.id, input: input.id, text: from + (inputs.length > 1 ? " → " + input.label : "") }];
+    }));
+  }) : [];
+  const inletFirst = disconnected || startedDisconnected;
+  const entry = inputs.length > 0 && (
+    <section ref={inlet} tabIndex={-1} className="wf-sec wf-incoming" aria-label="入口">
+      {disconnected ? <>
+        <p className="wf-link-issue">
+          {node.kind === "function" ? "入口が未接続です。外からの入力は届きません" : "入口が未接続のため、この工程は動きません"}
+        </p>
+        {sources.length ? (
+          <select className="prc-input" aria-label="接続元" value="" onChange={e => {
+            const source = sources[e.target.selectedIndex - 1];
+            if (!source) return;
+            onLink(source.node, source.port, node.id, source.input);
+            inlet.current?.focus({ preventScroll: true });
+          }}>
+            <option value="">接続元を選ぶ…</option>
+            {sources.map((s, i) => <option key={i} value={i}>
+              {s.text}{sources.some(other => other !== s && other.text === s.text) && `（${s.node}・${s.port}）`}
+            </option>)}
+          </select>
+        ) : <p className="settings-note">同じ階層に接続できる有効な出口がありません</p>}
+      </> : <>
+        <h3>{inletFirst ? "接続元" : "入口"}{!inletFirst && inflow && <span className="wf-flow">{flowLabel(inflow)}が流れてくる</span>}</h3>
+        <ul className="wf-links">
+          {incoming.map(e => {
+            const source = level.find(n => n.id === e.from);
+            const outputs = source ? outPorts(draft, source, specs) : [];
+            return <li key={`${e.from}:${e.port}:${e.toPort}`}>
+              ← {label(e.from)}{outputs.length > 1 && " · " + (outputs.find(p => p.id === e.port)?.label ?? e.port)}
+              {inputs.length > 1 && `（${inputs.find(x => x.id === e.toPort)?.label ?? e.toPort}へ）`}
+            </li>;
+          })}
+        </ul>
+      </>}
+    </section>
+  );
   /** つなぐ先の名前。入口が2つ以上あるノードはどの入口かも出す */
   const target = (id: string, toPort: string) => {
     const n = draft.nodes.find((x) => x.id === id);
@@ -69,7 +117,8 @@ export default function NodeInspector({ node, spec, draft, catalog, specs, inflo
         {spec.label !== CATEGORY_LABEL[spec.category] && <span className="wf-kind">{spec.label}</span>}
       </p>
       <p className="settings-note">{spec.summary}</p>
-      {lastWorked && <p className="settings-note num">最後に働いた: {lastWorked.text}</p>}
+      {lastWorked && <p className="settings-note wf-last-run num">{!lastWorked.running && "最終実行 "}{lastWorked.text}</p>}
+      {inletFirst && entry}
       {node.kind === "function" && (
         <button type="button" className="btn btn-s wf-open" onClick={onOpen}>
           <FolderOpen width={14} height={14} aria-hidden="true" />
@@ -107,7 +156,7 @@ export default function NodeInspector({ node, spec, draft, catalog, specs, inflo
           <h3>出口</h3>
           {ports.map((p) => {
             const out = draft.edges.filter((e) => e.from === node.id && e.port === p.id);
-            const candidates = level.flatMap((n) => inPorts(draft, n, specs).map((i) => ({ n, toPort: i.id }))).filter(({ n, toPort }) => !linkProblem(p.id, n.id, toPort));
+            const candidates = level.flatMap((n) => inPorts(draft, n, specs).map((i) => ({ n, toPort: i.id }))).filter(({ n, toPort }) => !linkProblem(node.id, p.id, n.id, toPort));
             return (
               <div key={p.id} className="wf-port-row">
                 <p className="wf-port-name">{p.label}</p>
@@ -128,7 +177,7 @@ export default function NodeInspector({ node, spec, draft, catalog, specs, inflo
                     value=""
                     onChange={(e) => {
                       const [to, toPort] = e.target.value.split("|");
-                      if (to) onLink(p.id, to, toPort);
+                      if (to) onLink(node.id, p.id, to, toPort);
                     }}
                   >
                     <option value="">つなぐ先を足す…</option>
@@ -145,23 +194,7 @@ export default function NodeInspector({ node, spec, draft, catalog, specs, inflo
         </section>
       )}
 
-      {spec.input !== "none" && (node.kind !== "function" || inputs.length > 0) && (
-        <section className="wf-sec" aria-label="入口">
-          <h3>入口{inflow && <span className="wf-flow">{flowLabel(inflow)}が流れてくる</span>}</h3>
-          {incoming.length ? (
-            <ul className="wf-links">
-              {incoming.map((e) => (
-                <li key={`${e.from}:${e.port}:${e.toPort}`}>
-                  ← {label(e.from)}
-                  {inputs.length > 1 && `（${inputs.find((x) => x.id === e.toPort)?.label ?? e.toPort}へ）`}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="settings-note">つながっていないので動きません</p>
-          )}
-        </section>
-      )}
+      {!inletFirst && entry}
 
       <div className="wf-sec">
         <button type="button" className="btn btn-ghost btn-s wf-remove" onClick={onRemove}>

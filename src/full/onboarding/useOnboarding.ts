@@ -331,7 +331,8 @@ class Machine {
     this.error = null;
     this.leaving = false;
     this.base = this.shown();
-    const instant = !play || reducedMotion();
+    // 編集を開く時はすぐに入力できるようにする。固定の案内に応答待ちを出さない。
+    const instant = this.mode === "edit" || !play || reducedMotion();
     this.moving = !instant && next.motion !== undefined;
     this.revealed = instant ? next.pre.length : 0;
     this.settled = instant || (next.pre.length === 0 && !this.moving);

@@ -14,6 +14,7 @@
 }
 
 .wf-main {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -33,9 +34,34 @@
   margin-right: 4px;
 }
 
-.wf-spacer {
-  flex: 1;
+.wf-save {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 12px;
 }
+
+@container (max-width: 620px) {
+  .wf-toolbar { gap: 4px; }
+  .wf-toolbar .wf-help-button svg { margin: 0; }
+  .wf-help-button span { display: none; }
+}
+
+.wf-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 8px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+}
+
+.wf-conflict strong { color: var(--st-blocked); }
 
 .wf-add {
   position: relative;
@@ -47,7 +73,8 @@
   left: 0;
   z-index: 10;
   display: grid;
-  grid-template-columns: repeat(3, 160px);
+  width: min(528px, 100cqw - 24px);
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
   gap: 4px 12px;
   padding: 10px 12px;
   border-radius: var(--radius-m);
@@ -90,7 +117,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background-image: radial-gradient(rgb(255 255 255 / 0.05) 1px, transparent 1px);
+  background-image: radial-gradient(rgb(255 255 255 / 0.045) 1px, transparent 1px);
   background-size: 20px 20px;
 }
 
@@ -141,6 +168,7 @@
   stroke: var(--fg-muted);
 }
 
+.wf-edge[data-incoming] .wf-edge-line,
 .wf-edge.is-selected .wf-edge-line {
   stroke: var(--fg);
   stroke-width: 2;
@@ -328,6 +356,32 @@
   color: var(--fg-muted);
   font-size: 12px;
   font-weight: 600;
+}
+
+.wf-link-issue {
+  margin: 0 0 6px;
+  color: var(--st-needs);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wf-incoming select {
+  width: 100%;
+}
+
+.wf-incoming .wf-links li {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+@media (max-height: 620px) {
+  .wf-insp:has(.wf-incoming) section.wf-sec {
+    margin-top: 8px;
+  }
+  .wf-insp:has(.wf-incoming) .wf-port-row {
+    margin-bottom: 6px;
+  }
 }
 
 .wf-field {
@@ -632,18 +686,13 @@ button.wf-crumb:hover {
   cursor: default;
 }
 
-/* ファンクションは中に図を持つので、カードを重ねた見た目にする */
 .wf-node.wf-kind-function {
-  border-color: color-mix(in srgb, var(--wf-structure) 45%, transparent);
-  border-left-color: var(--wf-structure);
-  box-shadow:
-    var(--shadow-card),
-    4px 4px 0 -1px var(--bg-card),
-    4px 4px 0 0 var(--line-strong);
+  border-width: 1px;
+  border-color: var(--line-focus);
 }
 
 .wf-node.wf-kind-function.is-selected {
-  border-color: var(--line-focus);
+  border-color: var(--fg-muted);
 }
 
 .wf-node.wf-kind-function .wf-node-title {
@@ -670,19 +719,19 @@ button.wf-crumb:hover {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
-  padding: 1px 7px;
-  border: 1px solid var(--line-strong);
+  gap: 2px;
+  padding: 3px 6px;
+  border: 0;
   border-radius: var(--radius-xs);
-  background: var(--bg-raised);
-  color: var(--fg);
+  background: transparent;
+  color: var(--fg-muted);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
 
 .wf-enter:hover {
-  border-color: var(--fg-muted);
+  background: var(--bg-active);
   color: var(--fg-strong);
 }
 
@@ -745,19 +794,18 @@ button.wf-crumb:hover {
 .wf-node,
 .wf-edge-line {
   transition:
-    opacity 0.22s var(--ease),
-    border-color 0.22s var(--ease),
-    stroke 0.22s var(--ease);
+    opacity 160ms var(--ease),
+    border-color 160ms var(--ease),
+    stroke 160ms var(--ease);
 }
 
-/* 記録を選ぶ・乗せると、通った所だけを残して、ほかを引かせる */
-.has-trace .wf-node:not(.on-trace, .is-running) {
-  border-color: var(--line);
-  box-shadow: none;
+/* 通った場所と、最後に記録のある工程を区別する。 */
+.has-trace .wf-node.on-trace {
+  border-color: var(--fg-muted);
 }
 
 .has-trace .wf-edge:not(.on-trace) .wf-edge-line {
-  opacity: 0.25;
+  opacity: 0.5;
 }
 
 .has-trace .wf-edge.on-trace .wf-edge-line {
@@ -869,56 +917,45 @@ button.wf-crumb:hover {
   }
 }
 
-/* 動いているノード: 枠を光が回り続ける */
-@property --wf-beam {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
+.wf-node.is-running, .wf-node[data-state="running"] { --wf-state: var(--st-running); }
+.wf-node[data-state="done"] { --wf-state: var(--st-done); }
+.wf-node[data-state="error"] { --wf-state: var(--st-blocked); }
+.wf-node[data-state="stopped"] { --wf-state: var(--st-needs); }
+.wf-node[data-state="quiet"] { --wf-state: var(--fg-muted); }
+
+.wf-canvas .wf-node:is(.is-running, [data-state]) {
+  border-color: color-mix(in srgb, var(--wf-state) 62%, transparent);
 }
 
-.wf-node.is-running {
-  border-color: rgb(255 255 255 / 0.28);
+.has-trace .wf-node.on-trace[data-state] {
+  border-color: var(--wf-state);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wf-state) 12%, transparent);
 }
 
-.wf-node.is-running::before {
-  position: absolute;
-  inset: -2px;
-  border-radius: 9px;
-  padding: 2px;
-  background: conic-gradient(from var(--wf-beam), transparent 0 58%, rgb(255 255 255 / 0.3) 80%, #fff 97%, transparent);
-  content: "";
-  pointer-events: none;
-  mask:
-    linear-gradient(#000 0 0) content-box exclude,
-    linear-gradient(#000 0 0);
-  animation: wf-beam 2.6s linear infinite;
+.wf-node.is-running .wf-live, .wf-node .wf-log-link {
+  color: var(--wf-state);
 }
 
-.wf-node.is-running::after {
-  position: absolute;
-  z-index: -1;
-  inset: -1px;
-  border-radius: inherit;
-  box-shadow: 0 0 30px 1px rgb(255 255 255 / 0.14);
-  content: "";
-  pointer-events: none;
-  animation: wf-breathe 2.6s ease-in-out infinite;
+.wf-log-link {
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  padding: 2px 3px;
+  cursor: pointer;
+  line-height: 1.4;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 3px;
 }
 
-@keyframes wf-beam {
-  to {
-    --wf-beam: 360deg;
-  }
+.wf-log-link:hover {
+  background: var(--bg-active);
+  text-decoration-color: currentColor;
 }
 
-@keyframes wf-breathe {
-  50% {
-    opacity: 0.35;
-  }
-}
-
-.wf-node.is-running .wf-live {
-  color: var(--st-running);
+.wf-log-link .wf-dot {
+  background: currentColor;
 }
 
 .rl-item.is-running .rl-text {
@@ -965,9 +1002,8 @@ button.wf-crumb:hover {
     display: none;
   }
 
-  .wf-node.is-running::before,
-  .wf-node.is-running::after {
-    animation: none;
+  .wf-node, .wf-edge-line, .wf-clock {
+    transition: none;
   }
 }
 
@@ -1026,6 +1062,22 @@ button.wf-crumb:hover {
   margin-right: calc(36px * var(--inv));
 }
 
+/* 低い倍率で名前が2行になる場合、停止・実行中の表示は残して、通常の時刻を詳細に譲る。 */
+.wf-canvas[data-zoom="compact"] .wf-node[data-long-title]:not(.is-running):not(:has(.wf-log-link)) .wf-node-head {
+  display: none;
+}
+.wf-canvas[data-zoom="compact"] .wf-node[data-long-title] .wf-node-title {
+  font-size: calc(13px * var(--inv));
+  line-height: 1.3;
+}
+.wf-canvas[data-zoom="compact"] .wf-node[data-long-title]:has(.wf-enter) .wf-node-title {
+  margin-right: 0;
+}
+.wf-canvas[data-zoom="compact"] .wf-node[data-long-title] .wf-enter {
+  position: static;
+  transform: none;
+}
+
 .wf-close {
   float: right;
   margin: 10px 12px 0 4px;
@@ -1053,4 +1105,43 @@ button.wf-crumb:hover {
 .wf-area .wf-canvas[data-zoom="small"] .wf-node-title {
   font-size: calc(12px * var(--inv));
   text-align: center;
+}
+
+/* 全体の工程名を先に読み、その下に時刻か実行結果を置く。 */
+.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding-inline: 14px;
+}
+
+.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-node-title {
+  margin: 0;
+  order: -1;
+}
+
+.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-live {
+  margin-left: 0;
+}
+
+.wf-node-head:empty { display: none; }
+
+.wf-canvas[data-level=""][data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-node-title {
+  font-size: 16px;
+}
+
+.wf-canvas[data-level=""][data-zoom="normal"] .wf-kind-function .wf-node-title {
+  margin-right: 46px;
+}
+
+.wf-canvas[data-level=""][data-zoom="normal"] .wf-kind-function .wf-enter {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+}
+
+.wf-canvas[data-level=""][data-zoom="compact"] .wf-kind-function .wf-enter {
+  top: 34%;
 }

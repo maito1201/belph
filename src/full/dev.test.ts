@@ -79,6 +79,18 @@ describe("段階の位置", () => {
 });
 
 describe("仕事ごとの段階の並び", () => {
+  it("回答前の人の確認だけを保留に戻し、新たな判断依頼と失敗の根拠を残す", () => {
+    const task = dev({ id: 1, status: "running", phase: "build", lastAnsweredAt: "2026-12-19T00:01:00Z" });
+    const failed = check(1, "build", "tests", "ng");
+    const answered = check(1, "build", "pr", "human");
+    const { row } = only([task], view([failed, answered]));
+    expect(row.attention).toBe(false);
+    expect(row.cells[1].items.map(i => i.status)).toEqual(["ng", "pending"]);
+    const recent = only([task], view([failed, { ...answered, at: "2026-12-19T00:02:00Z" }])).row;
+    expect(recent.attention).toBe(true);
+    expect(recent.cells[1].items.map(i => i.status)).toEqual(["ng", "human"]);
+  });
+
   it("行は、その仕事が踏む段階だけを、その仕事の順で持つ（誤字修正・大きな機能・段階を踏まない調査）", () => {
     const typo = dev({ id: 1, status: "running", phase: "build" }, [BUILD, REVIEW]);
     const feature = dev({ id: 2, status: "running", phase: "qa" }, [PLAN, BUILD, REVIEW, QA]);
@@ -212,7 +224,7 @@ describe("PR のレビューの段階", () => {
     expect([row.task.id, row.gate?.id, row.review, row.at, row.closed]).toEqual([1, 9, "checking", 2, false]);
     expect(states(row.cells)).toEqual(["passed", "passed", "active"]);
     expect(row.cells[2].items.map((i) => i.status)).toEqual(["ok", "pending"]);
-    expect(row.pr).toEqual({ url: PR, label: "api#7", title: "feat: 通知", head: "abc1234", rounds: 1, summary: "呼び出し元を見た" });
+    expect(row.pr).toEqual({ url: PR, label: "api#7", title: "feat: 通知", head: "abc1234", rounds: 1, summary: "呼び出し元を見た", preMerge: [] });
   });
 
   it("マージ可ならレビューの段階は済み。マージ・クローズされたら行は完了", () => {

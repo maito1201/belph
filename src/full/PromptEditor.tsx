@@ -8,7 +8,7 @@ export type PromptKey = keyof AutoPrompts;
 export const PROMPTS: Record<PromptKey, { label: string; note: string }> = {
   autonomy: {
     label: "実行役の自走方針",
-    note: "バックグラウンド・Claude Desktop の実行役に共通で渡す方針（承認を求めずに進める範囲と、人に回す基準）。次に着手するタスクと、Desktop に続きを促す時から反映されます。",
+    note: "実行役に任せる範囲と、確認が必要な条件を指定します。",
   },
 };
 
@@ -59,7 +59,7 @@ export default function PromptEditor({ keys, saved, defaults, client }: PromptEd
 
   return (
     <div className="prompt-editor">
-      <p className="settings-note">空にして保存すると既定に戻ります。変更は次に AI を起こす時から反映されます。</p>
+      <p className="settings-note">次回の実行から適用されます。空欄で保存すると既定に戻ります。</p>
       {keys.length > 1 ? (
         <>
           <div className="phr-tabs" role="tablist" aria-label="プロンプト">

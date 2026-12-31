@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, Plus, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BelphClient, PstackCatalog } from "../api/client";
 import type { DevPhase, PhaseRule, Verifier } from "../api/types";
 import ChecklistItems, { fromDraft, toDraft, type Draft } from "./ChecklistItems";
@@ -36,6 +36,10 @@ const freshId = (used: Set<string>) => {
  */
 export default function PhaseRulesEditor({ rules, client, onClose, task, initial }: PhaseRulesEditorProps) {
   const name = task ? "この仕事の段階" : "段階の型";
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    if (task?.id != null) heading.current?.focus({ preventScroll: true });
+  }, [task?.id]);
   const [draft, setDraft] = useState<RuleDraft[]>(() => rules.map((r) => ({ ...r, acceptance: r.acceptance.map(toDraft) })));
   const [current, setCurrent] = useState<DevPhase>(initial ?? rules[0]?.phase ?? "");
   const save = useAction();
@@ -54,6 +58,17 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
     draft.findIndex((r) => r.phase === current),
   );
   const rule = draft[at];
+  const activeTab = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const tab = activeTab.current;
+    const list = tab?.parentElement;
+    if (task?.id == null || !tab || !list || list.scrollHeight <= list.clientHeight) return;
+    // 多段に折り返した場合も、チケット本体を動かさず選択中の段階を見せる。
+    const { top, bottom } = tab.getBoundingClientRect();
+    const box = list.getBoundingClientRect();
+    if (top < box.top) list.scrollTop += top - box.top;
+    else if (bottom > box.bottom) list.scrollTop += bottom - box.bottom;
+  }, [task?.id, at, rule?.phase, rule?.label]);
   const label = rule?.label || "この段階";
   // 段階の型のうち、レビューの型（消せない・確かめる役を変えられない）
   const locked = !task && rule?.phase === REVIEW_TYPE;
@@ -90,18 +105,17 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
     <section className="prc" aria-label={name}>
       <header className="prc-head">
         <div>
-          <h2>{name}</h2>
-          <p className="prc-note">
-            {task
-              ? "左から順に進み、各段階の受け入れ要件を満たすと次へ進みます。"
-              : "段階ごとの手順と受け入れ要件を決めます。変更はこれから段階を決める仕事に適用されます。"}
-          </p>
+          <h2 ref={heading} tabIndex={task ? -1 : undefined}>{name}</h2>
+          {!task && <p className="prc-note">段階ごとの手順と受け入れ要件を決めます。変更はこれから段階を決める仕事に適用されます。</p>}
+          {task && <p className="prc-note">{rule
+            ? "各段階の受け入れ要件を満たすと次へ進みます。"
+            : "段階なしで保存すると、受け入れ要件を確認せずに進みます。"}</p>}
         </div>
         <div className="prc-actions">
           <button type="button" className="btn btn-ghost btn-s" onClick={onClose}>
             閉じる
           </button>
-          <button type="button" className="btn btn-primary btn-s" onClick={() => void onSave()} disabled={save.pending}>
+          <button type="button" className={task && !rule ? "btn btn-s" : "btn btn-primary btn-s"} onClick={() => void onSave()} disabled={save.pending}>
             {task && !draft.length ? "段階なしで保存" : "保存"}
           </button>
         </div>
@@ -117,19 +131,21 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
           return (
             <button
               key={r.phase}
+              ref={r.phase === rule?.phase ? activeTab : undefined}
               type="button"
               role="tab"
               id={`phr-tab-${r.phase}`}
               aria-selected={r.phase === rule?.phase}
+              aria-description={task ? `受け入れ要件 ${enabled}件` : undefined}
               aria-controls="phr-panel"
               className="phr-tab"
               onClick={() => setCurrent(r.phase)}
             >
-              {task && <span className="num">{i + 1}</span>}
+              {task && <span className="num">{i + 1}.</span>}
               {r.label || r.phase}
-              <span className="phr-tab-count num" aria-label={`受け入れ要件 ${enabled}件`}>
+              {!task && <span className="phr-tab-count num" aria-label={`受け入れ要件 ${enabled}件`}>
                 {enabled}
-              </span>
+              </span>}
             </button>
           );
         })}
@@ -156,9 +172,9 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
           </select>
         )}
       </div>
-      {!rule && <p className="prc-note">{task ? "型から選ぶか、この仕事だけの段階を追加できます。" : "型がありません。「型を足す」で作ってください。"}</p>}
+      {!rule && !task && <p className="prc-note">型がありません。「型を足す」で作ってください。</p>}
       {rule && (
-      <div id="phr-panel" role="tabpanel" aria-labelledby={`phr-tab-${rule.phase}`} className="phr-panel">
+      <div key={rule.phase} id="phr-panel" role="tabpanel" aria-labelledby={`phr-tab-${rule.phase}`} className="phr-panel">
         <div className="phr-stage-bar">
           <label className="phr-field">
             <span>段階の名前</span>
@@ -174,8 +190,8 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
               title={locked ? lockedNote : undefined}
               onChange={(e) => update({ verifier: e.target.value as Verifier, pstackPlaybook: undefined })}
             >
-              <option value="worker">作業した実行役（項目ごとに根拠を出す）</option>
-              <option value="reviewer">別の会話のレビュアー（出ている PR を確かめる。1つの仕事に1つまで）</option>
+              <option value="worker">{task ? "作業した実行役" : "作業した実行役（項目ごとに根拠を出す）"}</option>
+              <option value="reviewer">{task ? "別の会話のレビュアー" : "別の会話のレビュアー（出ている PR を確かめる。1つの仕事に1つまで）"}</option>
             </select>
           </label>
           <span className="phr-stage-ops">
@@ -194,6 +210,7 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
             </button>
           </span>
         </div>
+        {task && rule.verifier === "reviewer" && <p className="prc-note">PR を確認します。レビューは1つの仕事に1つまでです。</p>}
         {locked && <p className="prc-note">{lockedNote}。名前・作業フロー・注意点・受け入れ要件は変えられます。</p>}
         {rule.verifier === "worker" && (!!books?.length || !!rule.pstackPlaybook) &&
           <label className="phr-field">
@@ -232,7 +249,6 @@ export default function PhaseRulesEditor({ rules, client, onClose, task, initial
         <h3 className="phr-sub">受け入れ要件</h3>
         {rule.acceptance.length === 0 && <p className="prc-note">なし（この段階は確かめずに次へ進みます）</p>}
         <ChecklistItems
-          key={rule.phase}
           draft={rule.acceptance}
           onChange={(acceptance) => update({ acceptance })}
           titlePlaceholder="この段階を終えたと言える条件"

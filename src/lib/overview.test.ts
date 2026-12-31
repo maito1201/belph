@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { demoSnapshot } from "../api/mockClient";
 import type { Approval, ClaudeSession, Snapshot, Task, TaskStatus } from "../api/types";
-import { computeOverview, startupProblems, taskWaitReason } from "./overview";
+import { computeOverview, needsDeliveryCheck, startupProblems, taskWaitReason } from "./overview";
 
 const NOW = new Date(2026, 9, 13, 10, 0); // ローカル時刻 2026-10-13 10:00
 
@@ -60,6 +60,26 @@ function session(taskId: number | null, status: string): ClaudeSession {
 }
 
 describe("computeOverview: 件数", () => {
+  it("ファイルの違いは本人の確認まで要対応。送信の確認や承認と重ねて数えない", () => {
+    const t: Task = { ...task("done"), executor:"background",
+      completedFeedback:{ id:42, comparison:"changed", fileName:"在庫.csv" } };
+    const s = snap({tasks:[t]});
+    expect(computeOverview(s, NOW)).toMatchObject({ needsYou:1, doneToday:0 });
+    t.missedInstructions = [8];
+    expect(computeOverview(s, NOW)).toMatchObject({ needsYou:1, doneToday:0 });
+    s.approvals = [{ ...approval(), taskId:t.id }];
+    expect(computeOverview(s, NOW)).toMatchObject({ needsYou:0, doneToday:0, pendingApprovals:1 });
+    s.approvals = [];
+    t.completedFeedback!.reviewed = true;
+    expect(computeOverview(s, NOW)).toMatchObject({ needsYou:1, doneToday:0 });
+    t.missedInstructions = [];
+    expect(computeOverview(s, NOW)).toMatchObject({ needsYou:0, doneToday:1 });
+    for (const comparison of ["unknown", "same"] as const) {
+      t.completedFeedback = { id:46, comparison, fileName:"在庫.csv" };
+      expect(computeOverview(s, NOW)).toMatchObject({ needsYou:0, doneToday:1 });
+    }
+  });
+
   it("状態ごとに数える", () => {
     const o = computeOverview(
       snap({
@@ -145,6 +165,41 @@ describe("computeOverview: 件数", () => {
     expect(computeOverview(s, NOW)).toMatchObject({
       pendingApprovals: 0, needsYou: 1, running: 1, todo: 1, blocked: 1, doneToday: 1,
     });
+  });
+
+  it("指示が複数あっても1件。完了や実行予約を含め全状態で承認、送信の確認、通常の状態の順に数える", () => {
+    const statuses: TaskStatus[] = ["needs_you", "running", "todo", "blocked", "done", "dropped"];
+    const jobs = statuses.map(status => ({
+      ...task(status), missedInstructions: [1, 2], uncertainInstructions: [3],
+      queued: true, executor: "background" as const,
+    }));
+    const first = jobs[0];
+    const s = snap({ tasks: jobs, settings: { autopilot: true }, engine: {
+      workerWaits: { [first.id]: "起動待ち · 作業場所が見つかりません" },
+      startupWaits: { [first.id]: { cause: "workspace", updatedAt: first.updatedAt } },
+    } });
+    expect(computeOverview(s, NOW)).toMatchObject({
+      needsYou: 6, pendingApprovals: 0, running: 0, todo: 0, blocked: 0, handling: 0,
+      startupWaiting: 0, doneToday: 0, headline: "要対応 6件", mood: "alert",
+    });
+    s.approvals = [{ ...approval(), taskId: first.id }];
+    expect(computeOverview(s, NOW)).toMatchObject({ pendingApprovals: 1, needsYou: 5 });
+    s.approvals = [];
+    s.tasks = jobs.map(t => ({ ...t, missedInstructions: [], uncertainInstructions: [] }));
+    expect(computeOverview(s, NOW)).toMatchObject({
+      startupWaiting: 1, needsYou: 1, running: 1, todo: 1, handling: 1, doneToday: 1,
+    });
+  });
+
+  it("返信待ち・未読・送信中だけなら送信の確認を求めない", () => {
+    const t: Task = {
+      ...task("running"), awaitingReplies: 1, missedInstructions: [],
+      unreadReplies: { firstId: 4, lastId: 4, count: 1, preview: "在庫を確認しました" },
+      instructionQueue: [{ id: 1, kind: "steering_instruction", revision: 0 }],
+    };
+    expect(needsDeliveryCheck(t)).toBe(false);
+    expect(needsDeliveryCheck({ ...t, missedInstructions: [2] })).toBe(true);
+    expect(needsDeliveryCheck({ ...t, uncertainInstructions: [3] })).toBe(true);
   });
 
   it("同じチケットの複数の依頼だけを1件とし、チケットが見つからない依頼はまとめない", () => {

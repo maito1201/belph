@@ -439,6 +439,8 @@ fn on_turn_end(core: &SharedCore, ok: bool, text: &str) {
         if clear {
             core.update_engine(|s| s.last_error = None);
         }
+    } else if crate::orchestrator::provider_throttled(text) {
+        add_activity(core, "アシスタントの利用制限で応答が止まりました。自動再送はしません。時間をおいて、作業状況を確認してから再度依頼してください。");
     } else {
         add_activity(core, &format!("アシスタントがエラーで停止しました: {}", clip(text.trim(), 200)));
     }
@@ -508,6 +510,18 @@ fn last_line(s: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttled_chat_explains_the_interruption_without_replaying_an_action() {
+        let (core, _) = crate::state::testing::core_with_sink();
+        add_chat(&core, ChatRole::User, "配送状況を調べて").unwrap();
+        on_turn_end(&core, false, "HTTP 429 Too Many Requests");
+        let chat = core.store.list_chat(10).unwrap();
+        assert_eq!(chat.len(), 2);
+        assert!(chat[1].text.contains("利用制限") && chat[1].text.contains("自動再送はしません"));
+        assert!(!core.secretary.is_busy());
+        assert!(!crate::orchestrator::provider_throttled("HTTP 429 insufficient_quota"));
+    }
 
     #[test]
     fn describe_belph_tools() {

@@ -103,7 +103,14 @@ body {
 :where(p, dd, li, .msg-text, .settings-note) {
   text-wrap: pretty;
 }
+/* 変換背景をブラウザーが塗る場合も、明るい和文が背景に溶けないようにする。 */
+@media screen and (forced-colors: none) {
+  :where(input, textarea, [contenteditable="true"]):focus {
+    text-shadow: -1px 0 var(--bg-app), 1px 0 var(--bg-app), 0 -1px var(--bg-app), 0 1px var(--bg-app);
+  }
+}
 :where(textarea, input)::placeholder {
+  text-shadow: none;
   color: var(--fg-faint);
   opacity: 1;
 }

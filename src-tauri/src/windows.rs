@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 pub const MAIN: &str = "main";
 pub const MINI: &str = "mini";
@@ -26,6 +26,7 @@ const MENU_QUIT: &str = "quit";
 
 /// mini ウィンドウとトレイを作り、main の閉じる操作を「隠す」にする
 pub fn setup(app: &tauri::App) -> Result<()> {
+    app.manage(TicketRequest::default());
     create_mini(app)?;
     create_tray(app)?;
 
@@ -44,6 +45,24 @@ pub fn setup(app: &tauri::App) -> Result<()> {
 
 /// "mini" | "full"。片方を出してもう片方を隠す
 pub fn set_mode(app: &AppHandle, mode: &str) -> Result<()> {
+    set_mode_for_ticket(app, mode, None)
+}
+
+// フル表示の初期化中でもクリックを失わない。本文は渡さず現在のボードから引く。
+#[derive(Default)]
+pub(crate) struct TicketRequest(std::sync::Mutex<Option<i64>>);
+
+impl TicketRequest {
+    fn select(&self, id: Option<i64>) {
+        *self.0.lock().unwrap() = id;
+    }
+
+    pub(crate) fn take(&self) -> Option<i64> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+pub(crate) fn set_mode_for_ticket(app: &AppHandle, mode: &str, id: Option<i64>) -> Result<()> {
     match mode {
         "mini" => {
             let mini = window(app, MINI)?;
@@ -58,10 +77,15 @@ pub fn set_mode(app: &AppHandle, mode: &str) -> Result<()> {
         }
         "full" => {
             let main = window(app, MAIN)?;
-            window(app, MINI)?.hide()?;
+            let request = app.state::<TicketRequest>();
+            request.select(id);
+            if id.is_some() {
+                main.emit("ticket-requested", ())?;
+            }
             main.show()?;
             main.unminimize()?;
             main.set_focus()?;
+            window(app, MINI)?.hide()?;
         }
         other => bail!("表示モードが不正です: {other}"),
     }
@@ -206,6 +230,19 @@ fn on_tray_menu(app: &AppHandle, event: MenuEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_request_tracks_the_last_click_and_is_consumed_once() {
+        let request = TicketRequest::default();
+        assert_eq!(request.take(), None);
+        request.select(Some(1));
+        request.select(Some(2));
+        assert_eq!(request.take(), Some(2));
+        assert_eq!(request.take(), None);
+        request.select(Some(3));
+        request.select(None);
+        assert_eq!(request.take(), None);
+    }
 
     #[test]
     fn bottom_right_leaves_margin_from_work_area_edges() {

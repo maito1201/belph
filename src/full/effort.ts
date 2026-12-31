@@ -1,8 +1,15 @@
 import type { Task, TaskEffort } from "../api/types";
 
-import { verificationConcern } from "./board";
+import { completionFile, verificationConcern } from "./board";
 
 export const WEEK = 7 * 24 * 60 * 60 * 1000;
+
+// 本人の対応を仕事単位で数える。一括予約も対象ごとに記録される。
+// 自動再開、再試行、決定済みの許可による再読み込みを足さない。
+const actionsByTask = [
+  "replies", "decisions", "manual", "unsent", "revokedReads",
+  "manualResumes", "resumeSchedules", "resumeCancellations",
+] as const;
 
 export function effortReport(tasks: Task[], records: TaskEffort[], now: number) {
   const index = new Map(records.map((r) => [r.taskId, r]));
@@ -13,14 +20,15 @@ export function effortReport(tasks: Task[], records: TaskEffort[], now: number) 
     const recent = created >= now - WEEK && created <= now;
     const done = task.status === "done";
     const open = !done && task.status !== "dropped";
-    const actions = counts.replies + counts.decisions + counts.manual + counts.unsent + counts.revokedReads;
+    const actions = actionsByTask.reduce((sum, key) => sum + counts[key], 0);
     const at = counts.resultAt ? Date.parse(counts.resultAt) : NaN;
     const duration = done && at >= created && at <= now ? at - created : null;
     const independent = duration !== null && !actions && !counts.handoffs;
     const failedChecks = task.observedChecks?.filter(c => c.failed).length ?? 0;
-    const recoveredIndependently = counts.checkRecoveries > 0 && independent && !verificationConcern(task);
+    const clear = !verificationConcern(task) && !completionFile(task)?.conflict;
+    const recoveredIndependently = counts.checkRecoveries > 0 && independent && clear;
     const selfReviewed = counts.operationIncidents > 0 && counts.operationReconciliations === counts.operationIncidents
-      && duration !== null && !counts.assistedSinceIssue && !verificationConcern(task);
+      && duration !== null && !counts.assistedSinceIssue && clear;
     return [{ task, counts, recent, done, open, actions, duration, independent, failedChecks, recoveredIndependently, selfReviewed }];
   });
   rows.sort((a, b) => b.actions - a.actions || b.counts.handoffs - a.counts.handoffs ||
@@ -30,6 +38,8 @@ export function effortReport(tasks: Task[], records: TaskEffort[], now: number) 
   const durations = completed.flatMap((r) => r.duration === null ? [] : [r.duration]).sort((a, b) => a - b);
   const n = durations.length;
   const median = n ? (durations[Math.floor((n - 1) / 2)] + durations[Math.floor(n / 2)]) / 2 : null;
+  const total = (count: (row: TaskEffort) => number) =>
+    recent.reduce((sum, row) => sum + count(row.counts), 0);
   return {
     recent, completed, median, timed: n,
     independent: recent.filter((r) => r.independent),
@@ -41,13 +51,19 @@ export function effortReport(tasks: Task[], records: TaskEffort[], now: number) 
     selfReviewed: recent.filter(r => r.selfReviewed),
     assistedReviews: recent.filter(r => r.counts.operationIncidents > 0 && r.counts.assistedSinceIssue),
     continued: recent.filter(r => r.counts.answerContinuations > 0),
-    answerContinuations: recent.reduce((sum, r) => sum + r.counts.answerContinuations, 0),
-    repeatedQuestions: recent.reduce((sum, r) => sum + r.counts.repeatedQuestions, 0),
+    answerContinuations: total(c => c.answerContinuations),
+    repeatedQuestions: total(c => c.repeatedQuestions),
     open: rows.filter((r) => r.open),
-    decisions: recent.reduce((sum, r) => sum + r.counts.decisions, 0),
-    repeatReads: recent.reduce((sum, r) => sum + r.counts.repeatReads, 0),
-    revokedReads: recent.reduce((sum, r) => sum + r.counts.revokedReads, 0),
-    repeats: recent.reduce((sum, r) => sum + r.counts.repeatedPaths, 0),
+    replies: total(c => c.replies),
+    decisions: total(c => c.decisions),
+    repeatReads: total(c => c.repeatReads),
+    revokedReads: total(c => c.revokedReads),
+    repeats: total(c => c.repeatedPaths),
+    manual: total(c => c.manual),
+    unsent: total(c => c.unsent),
+    manualResumes: total(c => c.manualResumes),
+    resumeSchedules: total(c => c.resumeSchedules),
+    resumeCancellations: total(c => c.resumeCancellations),
     actions: recent.reduce((sum, r) => sum + r.actions, 0),
   };
 }

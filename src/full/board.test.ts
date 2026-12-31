@@ -1,6 +1,36 @@
 import { describe, expect, it } from "vitest";
 import type { Approval, Task } from "../api/types";
-import { automaticStep, watchEvidence, buildBoard, formatAgo, formatDue, moveWithin, stepWithin, verificationConcern, verificationSummary } from "./board";
+import { currentFinding, replyPreview, resultParts, resultPreview, limitNotice, automaticStep, watchEvidence, buildBoard, formatAgo, formatDue, moveWithin, stepWithin, verificationConcern, verificationSummary } from "./board";
+
+it("未読の抜粋が完了報告と重なれば件数に任せる。独立した返答は隠さない", () => {
+  const result = "出荷済みは38件です。" + "予約分は除いています。".repeat(12);
+  const preview = Array.from(result).slice(0,101).join("");
+  expect(replyPreview(preview, result)).toBeNull();
+  expect(replyPreview(result, result)).toBeNull();
+  expect(replyPreview("予約分は4件です。", result)).toBe("予約分は4件です。");
+  expect(replyPreview(preview)).toBe("出荷済みは38件です。…");
+  const dense = "📚".repeat(110);
+  expect(replyPreview("📚".repeat(101), dense)).toBeNull();
+  expect(replyPreview("📚".repeat(101))).toBe("📚".repeat(101) + "…");
+});
+
+it("短い結果は残し、長い報告だけを文の切れ目で区切って詳細を示す", () => {
+  expect(resultPreview("照合済み。未入荷1件。")).toBe("照合済み。未入荷1件。");
+  expect(resultPreview("予約分のみ未入荷。"+ "照合した書籍".repeat(30))).toBe("予約分のみ未入荷。…");
+  expect(resultPreview("結果\n書籍\n雑誌\n予約")).toBe("結果…");
+  expect(resultPreview("📚".repeat(101))).toBe("📚".repeat(101));
+});
+
+it("長い一文の結論と根拠が、どの一覧でも引用内の疑問符や文字数で切れない", () => {
+  const lead = "「返品できますか？」の問い合わせを対象に、" + "書誌情報と棚卸しの記録を照合し、".repeat(6) + "誤配送を特定しました。";
+  expect(resultParts(lead + "\r\n発送は明日です。")).toEqual({ lead, body:"発送は明日です。" });
+  expect(resultPreview(lead + "発送は明日です。")).toBe(lead + "…");
+  expect(resultParts(lead)).toEqual({lead, body:""});
+  expect(resultParts("書籍の価格は1.25倍です。"+ "本文".repeat(90)).lead).toBe("書籍の価格は1.25倍です。");
+  const source = "📚".repeat(240);
+  expect(resultParts(source)).toEqual({lead:"", body:source});
+  expect(resultPreview(source)).toBe("報告 240文字");
+});
 
 const t = (p: Partial<Task> & Pick<Task, "id" | "status">): Task => ({
   title: `t${p.id}`,
@@ -26,6 +56,21 @@ const t = (p: Partial<Task> & Pick<Task, "id" | "status">): Task => ({
   rank: p.rank ?? p.id,
 });
 
+it("改善対象は今の仕事に必要なときだけ表示し、見送りの理由を次の質問と混同しない", () => {
+  const finding = {id:51, selected:true, candidate:"返金予定日を表示", evidence:"メール以外では確認できない"};
+  const worker = t({ id:13, status:"running", improvementFinding:finding });
+  expect(currentFinding(worker)).toEqual(finding);
+  const declined = { ...finding, selected:false };
+  const skipped = { ...worker, improvementFinding:declined,
+    brief:{ evidence:finding.evidence, reportedAt:worker.updatedAt, choices:[], nextStep:null } };
+  expect(currentFinding(skipped)).toEqual(declined);
+  expect(currentFinding({ ...skipped, brief:null })).toBeUndefined();
+  expect(currentFinding({ ...skipped, status:"needs_you" })).toBeUndefined();
+  expect(currentFinding({ ...worker, status:"done" })).toBeUndefined();
+  expect(currentFinding({ ...worker, missedInstructions:[1] })).toBeUndefined();
+  expect(currentFinding({ ...worker, unreadReplies:{firstId:1,lastId:1,count:1,preview:"返品済み"} })).toBeUndefined();
+});
+
 const approval = (id: string, status: Approval["status"], createdAt: string): Approval => ({
   id,
   taskId: null,
@@ -36,6 +81,18 @@ const approval = (id: string, status: Approval["status"], createdAt: string): Ap
   status,
   createdAt,
   decidedAt: null,
+});
+
+describe("過去の実行役の停止", () => {
+  it.each(["HTTP 429", "Too Many Requests", "rate limit", "rate_limit", "OpenCode のモデル提供元が現在利用を制限しています。時間をおいて再試行するか、設定で利用可能なモデルを選んでください。"])("一時停止を識別する %s", error => {
+    expect(limitNotice("エラーで止まりました: " + error)?.title).toBe("利用制限で一時停止");
+  });
+  it.each(["HTTP 429 insufficient_quota", "429 invalid_api_key", "件数 1429", "/orders/429", "ref-429", "billing: 429", "OpenCode の無料モデルの利用上限に達しました。OpenCode で利用可能なモデルを設定してください。"])("再開を勧めない %s", error => {
+    expect(limitNotice("エラーで止まりました: " + error)).toBeNull();
+  });
+  it("質問文の中にあるエラーは質問として扱う", () => {
+    expect(limitNotice("HTTP 429 の場合も通知しますか？")).toBeNull();
+  });
 });
 
 describe("判断前の検証", () => {
@@ -76,13 +133,22 @@ describe("判断前の検証", () => {
     ] };
     const record = { label: "pytest", checkId: "new", at: task.updatedAt, failed: false, recovered: false, exitCode: 0 };
     task.observedChecks = [record];
-    expect(verificationSummary(task)).toBe("未確認 1件 · 成功 1件");
+    expect(verificationSummary(task)).toBe("未確認 1件 · 実行役の報告のみ 1件");
     expect(verificationConcern(task)).toBe("報告後に記録が更新 · 在庫照合");
     task.observedChecks = [{ ...record, checkId: "old", carried: true }];
-    expect(verificationSummary(task)).toBe("未確認 1件 · 成功 1件");
+    expect(verificationSummary(task)).toBe("未確認 1件 · 実行役の報告のみ 1件");
     task.observedChecks = [{ ...record, checkId: "old" }];
     expect(verificationConcern(task)).toBeNull();
-    expect(verificationSummary(task)).toBe("成功 2件");
+    expect(verificationSummary(task)).toBe("実行役の報告のみ 1件 · コマンド正常終了 1件");
+    task.brief.verification!.push({ method: "入荷数", observation: "3冊", outcome: "passed", checkId: "old" });
+    expect(verificationSummary(task)).toBe("実行役の報告のみ 1件 · コマンド正常終了 1件");
+    const current = { ...record, checkId: "old" };
+    for (const records of [[{ ...current, exitCode: null }], [{ ...current, failed: true }],
+      [{ ...current, exitCode: 2 }], [current, current], [{ ...current, outdated: true }]]) {
+      task.observedChecks = records;
+      expect(verificationSummary(task)).toBe("未確認 2件 · 実行役の報告のみ 1件");
+      expect(verificationConcern(task)).not.toBeNull();
+    }
   });
 });
 

@@ -143,6 +143,17 @@ function history(): AutomationRun[] {
   ];
 }
 
+/** 同じログを開いている間に新しい実行が割り込む状況を、実時間に依存せず再現する。 */
+export function sampleRuns() {
+  const earlier = history();
+  const done = make(changed(ISSUE), 14, 2);
+  const worker = make(agent("worker", "#30 注文確認メールの文面を直す"), 8, null, {
+    source: "work", acts: [{ at: at(3), text: "Grep findOrders" }],
+  });
+  const incoming = make(agent("collector", ISSUE), 0, null, { source: "agent" });
+  return { earlier, done, worker, incoming };
+}
+
 /** デモの時計で記録を流し続ける。40秒でひと回りする */
 export function playDemoEngine(client: MockClient) {
   client.runs.push(...history());

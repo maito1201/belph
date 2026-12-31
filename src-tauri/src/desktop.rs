@@ -8,7 +8,7 @@
 //! 2.1.327 で確認: --desktop はプロンプトも --name も受け取らない。SendMessage は pid のソケット宛てで
 //! Desktop の会話に届き、承認待ちにならずに実行された。対話セッションの記録には post_turn_summary が無い
 
-use crate::models::{Executor, PhaseRule, Task, TaskPatch, TaskStatus};
+use crate::models::{Executor, MessageOrigin, PhaseRule, Task, TaskPatch, TaskStatus};
 use crate::orchestrator::{self, clip, WorkerReport};
 use crate::prompts;
 use crate::state::{Core, SharedCore};
@@ -177,6 +177,10 @@ impl DesktopTracker {
 /// claude を何度か動かすので裏で進め、すぐ返る。届いたことを transcript で確かめてから running にし、
 /// 失敗したら needs_you にして知らせる
 pub fn delegate_in_background(core: &SharedCore, task_id: i64, brief: Brief) -> Result<Task> {
+    delegate_message(core, task_id, brief, MessageOrigin::default())
+}
+
+pub(crate) fn delegate_message(core: &SharedCore, task_id: i64, brief: Brief, origin: MessageOrigin) -> Result<Task> {
     let task = orchestrator::get_task(core, task_id)?;
     if task.status.is_closed() {
         bail!("#{task_id} はすでに終わっています");
@@ -202,7 +206,7 @@ pub fn delegate_in_background(core: &SharedCore, task_id: i64, brief: Brief) -> 
     core.emit_tasks();
     let core = core.clone();
     tokio::spawn(async move {
-        let r = delegate_inner(&core, task_id, &brief).await;
+        let r = delegate_inner(&core, task_id, &brief, origin).await;
         core.desktop.end_send(task_id);
         if let Err(e) = r {
             report_failure(&core, task_id, &e);
@@ -240,7 +244,7 @@ fn can_send_to_desktop() -> Result<()> {
     bail!("Windows では、Claude Desktop の会話に Belph から指示を送る部分がまだ動きません。チケットの「Desktop で開く」は使えます")
 }
 
-async fn delegate_inner(core: &SharedCore, task_id: i64, brief: &Brief) -> Result<Task> {
+async fn delegate_inner(core: &SharedCore, task_id: i64, brief: &Brief, origin: MessageOrigin) -> Result<Task> {
     can_send_to_desktop()?;
     let task = orchestrator::get_task(core, task_id)?;
     if task.status.is_closed() {
@@ -286,6 +290,7 @@ async fn delegate_inner(core: &SharedCore, task_id: i64, brief: &Brief) -> Resul
         task_id,
         TaskPatch {
             executor: Some(Executor::Desktop),
+            message_origin: origin,
             pstack_active: matches!(brief, Brief::Start(_)).then_some(poteto_mode.is_some()),
             status: Some(TaskStatus::Running),
             status_line: Some(line.into()),

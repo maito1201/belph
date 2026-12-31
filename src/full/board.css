@@ -16,40 +16,65 @@
 .startup-waits summary span { margin-left: 12px; color: var(--fg-muted); }
 .startup-waits > div { max-height: 32vh; overflow: auto; padding: 0 12px 12px; }
 .startup-waits section { padding: 10px 0; border-top: 1px solid var(--line); }
-.startup-waits p { margin: 4px 0 8px; }
+.startup-waits .startup-reason { margin: 0 0 4px; font-weight: 600; color: var(--fg-strong); }
 .startup-waits section button { display: block; text-align: left; padding: 3px 0; }
 
 .board-updates {
-  position: sticky;
-  left: 0;
-  margin-bottom: 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-s);
-  background: var(--bg-raised);
+  margin: 0 auto 16px;
   font-size: 13px;
-  white-space: normal;
-}
-.board-updates > summary { display: flex; padding: 9px 12px; cursor: pointer; line-height: 1.6; }
-.board-updates > summary::before { flex: none; }
-.board-updates > summary strong { flex: none; white-space: nowrap; }
-.board-updates > summary span { display: inline-block; margin-left: 12px; }
-.board-updates > summary .update-preview {
-  min-width: 0;
-  vertical-align: bottom;
   overflow-wrap: anywhere;
-  text-wrap: pretty;
 }
+.board-updates[open] { max-width: 824px; }
+.update-shortcut {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 7px 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--fg-muted);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.update-shortcut strong { color: var(--fg-strong); flex: none; }
+.update-shortcut strong.delivery-count { color: var(--st-blocked); }
+.file-notice .update-shortcut { margin: 0; padding: 2px 0 4px; flex-wrap: wrap; min-width: 0; }
+.file-notice .update-shortcut strong { flex: 0 1 auto; }
+.file-notice strong[data-comparison="changed"], .board-updates span[data-comparison="changed"] { color: var(--st-needs); font-weight: 600; }
+.update-shortcut:hover { color: var(--fg-strong); }
+.has-ticket .update-shortcut { flex-wrap: wrap; gap: 4px; }
+.board-updates > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding-block: 8px;
+  cursor: pointer;
+  line-height: 1.6;
+}
+.board-updates > summary::before { flex: none; margin-right: 0; }
+.board-updates > summary:hover strong { color: var(--fg-strong); }
+.board-updates > summary b { color: var(--fg-strong); font-weight: 600; margin-right: auto; }
 .board-updates > summary span, .update-ticket span, .board-updates footer { color: var(--fg-muted); }
-.board-updates .delivery-count { color: var(--st-blocked); font-weight: 600; }
+.board-updates .delivery-count, .update-ticket .update-risk { color: var(--st-blocked); font-weight: 600; }
+.update-ticket .update-answer, .update-ticket .update-question { color: var(--fg-strong); font-size: 14px; }
+.update-ticket .update-question { font-weight: 600; }
 .update-filter {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
-  padding: 0 12px 9px; font-size: 12px; color: var(--fg-muted);
+  padding: 4px 0 12px; font-size: 12px; color: var(--fg-muted);
 }
 .update-filter select {
   margin-left: 8px; padding: 4px 6px; border: 1px solid var(--line);
   border-radius: var(--radius-s); color: var(--fg-strong); background: var(--bg-panel); font: inherit;
 }
-.update-list { max-height: 46vh; overflow-y: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .update-list { animation: show-updates 180ms ease-out; }
+  @keyframes show-updates { from { opacity: 0.3; translate: 0 -6px; } }
+}
 .update-row { border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .update-ticket {
   appearance: none;
@@ -62,14 +87,15 @@
   cursor: pointer;
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-columns: minmax(0, 1fr) fit-content(42%);
   gap: 4px 12px;
   text-align: left;
   padding: 9px 12px;
   white-space: normal;
 }
-.update-ticket span:first-of-type { text-align: right; }
-.update-ticket span:not(:first-of-type) { grid-column: 1 / -1; }
+.update-ticket strong { color: var(--fg-strong); font-size: 14px; font-weight: 600; }
+.update-ticket .update-state { text-align: right; }
+.update-ticket span:not(.update-state) { grid-column: 1 / -1; }
 .update-ticket:hover, .update-ticket[aria-current="true"] { background: var(--bg-hover); }
 .update-ticket:focus-visible { outline-offset: -2px; }
 .update-ticket[aria-current="true"] { box-shadow: inset 2px 0 var(--fg-muted); }
@@ -78,6 +104,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
+  justify-content: flex-end;
   padding: 9px 12px;
   font-size: 12px;
   border-top: 1px solid var(--line);
@@ -240,13 +267,36 @@
 }
 
 /* 要対応は一つの一覧。仕事名より判断の内容に広く幅を取る */
+.board-actions:empty { display: none; }
+.attention-notices { display: flex; gap: 6px 16px; flex-wrap: wrap; align-items: center; margin: 0 0 12px; }
+.attention-notices .link-btn { font-size: 13px; color: var(--fg-muted); }
+.attention-notices .link-btn:hover { color: var(--fg-strong); }
+.attention-notices button[aria-expanded] { display: flex; align-items: center; gap: 6px; text-decoration: none; }
+.attention-notices button[aria-expanded]::before {
+  content: ""; width: 6px; height: 6px; border: solid currentColor; border-width: 1px 1px 0 0;
+  rotate: 45deg;
+}
+.attention-notices button[aria-expanded=true]::before { rotate: 135deg; }
+@media (prefers-reduced-motion: no-preference) {
+  .attention-notices button[aria-expanded]::before { transition: rotate 150ms; }
+  .attention-notices button + button { animation: show-updates 160ms ease-out; }
+}
+.topbar .board-return { color: var(--st-needs); font-variant-numeric: tabular-nums; }
+.topbar .board-return svg { display: block; }
+.board-content [data-ticket]:focus-visible { outline-offset: -2px; }
+.has-ticket[data-view="board"] .board-wrap { background: var(--bg-sidebar); }
+.attention-list h2:focus-visible { outline-offset: -1px; border-radius: var(--radius-s); }
+@media (prefers-reduced-motion: no-preference) {
+  .board-return { animation: show-updates 180ms ease-out; }
+}
 .board:has(.board-content) { padding-top: 0; scroll-padding-top: 38px; }
 .board-content { padding-top: 12px; }
+.board-content [data-ticket] { scroll-margin-bottom: 6px; }
 .board:has(.board-content) .startup-waits { margin-top: 12px; }
 .board-empty { color: var(--fg-muted); font-size: 14px; }
 .attention-list { margin-bottom: 18px; }
 .attention-list .bcol { max-width: none; min-width: 0; }
-.attention-list .bcol-head { font-size: 14px; color: var(--fg-strong); margin-bottom: 6px; }
+.attention-list .bcol-head { width: fit-content; font-size: 14px; color: var(--fg-strong); margin-bottom: 6px; }
 .attention-list .bcol-count { color: var(--st-needs); }
 .attention-list .bcol-body {
   gap: 0;
@@ -257,11 +307,7 @@
   padding: 0;
   background: var(--bg-card);
 }
-/* 少数の依頼では行を途中で切らず、ボード全体だけをスクロールする。 */
-.attention-list .bcol-body:has(> :nth-child(4)) {
-  max-height: max(230px, 40vh);
-  overflow: auto;
-}
+/* 操作が必要な仕事を一つのスクロールで読めるようにする。 */
 .attention-list .bcol-body > * { flex: none; }
 .attention-list .bcol-body > * + * { border-top: 1px solid var(--line); }
 .attention-list .tcard {
@@ -320,7 +366,7 @@
     padding: 10px 12px;
   }
   .attention-list .tcard-meta { grid-area: 1 / 2; flex-flow: row wrap; justify-content: end; }
-  .attention-list .tcard-title { grid-area: 1 / 1; font-size: 12px; }
+  .attention-list .tcard-title { grid-area: 1 / 1; font-size: 13px; }
   .attention-list .tcard .tcard-focus,
   .attention-list .tcard:has(:is(.tcard-sub, .tcard-automatic)) .tcard-focus { grid-area: 2 / 1; }
   .attention-list :is(.tcard-sub, .tcard-automatic) { grid-area: 3 / 1; margin: 0; }
@@ -329,11 +375,116 @@
   .board-content .bcols > :is(.bcol-stack, .bcol:not(.bcol-collapsed)) { min-width: min(210px, 100%); max-width: none; }
 }
 @container (max-width: 490px) {
-  .board-updates > summary .update-preview small { display: none; }
+  .board-updates > summary { gap: 3px 8px; }
+  .board-updates[open] > summary b { flex-basis: calc(100% - 26px); }
+  .update-ticket { grid-template-columns: minmax(0, 1fr); padding: 10px 8px; }
+  .update-ticket .update-state { text-align: left; }
+  .update-ticket .update-answer, .update-ticket .update-question { font-size: 13px; }
   .attention-list .tcard { padding: 8px 10px; gap: 2px 8px; }
   .attention-list { margin-bottom: 12px; }
   .board-content .bcols { flex-direction: column; }
   .board-content .bcols > * { width: 100%; }
+}
+
+@media (max-height: 650px) {
+  .full-main.has-composer .chat-entry .chat-compose { padding-block: 6px 8px; }
+}
+
+/* 末尾の仕事も先頭行の境界に揃えられる余白を残す。 */
+.has-ticket[data-view="board"] .board { background: var(--bg-sidebar); padding: 0 10px; overflow-anchor: none; }
+.has-ticket .board-content { padding-bottom: clamp(72px, 16vh, 112px); }
+.has-ticket .board-content .bcol-head {
+  background: transparent;
+  padding-inline: 8px;
+  margin: 0 0 2px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.has-ticket .board-content .bcol-body { border: none; background: none; padding-bottom: 4px; gap: 2px; max-height: none; }
+.has-ticket .board-content .bcol-body > * { border-top: 0; }
+.has-ticket .board-content .attention-list { margin-bottom: 6px; }
+.has-ticket .board-content .tcard {
+  display: grid;
+  padding: 9px 10px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto;
+  align-items: start;
+  gap: 2px 8px;
+  /* 看板に戻るとき、カーソルの下の一枚も文字色の枠から始めない。 */
+  border: 0 solid var(--line);
+  border-radius: var(--radius-s);
+  background: transparent;
+}
+.has-ticket .board-content .tcard .tcard-title {
+  grid-area: 1 / 1;
+  color: var(--fg-muted);
+  text-wrap: pretty;
+  font-size: 13px;
+  font-weight: 450;
+}
+.has-ticket .board-content .tcard .tcard-meta { grid-area: 1 / 2; flex-direction: row; align-items: center; height: auto; line-height: 1.55; }
+.has-ticket .board-content .tcard :is(.tcard-ago,.tcard-answer,.tcard-focus,.tcard-sub,.tcard-automatic,.appr-label,.phase-meter) { display: none; }
+.has-ticket .board-content .tcard .tcard-foot { grid-area: 2 / 1 / 3 / 3; flex-direction: row; }
+.has-ticket .board-content .tcard .tcard-foot:not(:has(.pill, .tcard-dispatch)) { display: none; }
+.has-ticket .board-content .tcard:hover { background: var(--bg-hover); }
+.has-ticket .board-content .tcard[aria-current="true"]:not(:focus-visible) {
+  background: var(--bg-raised);
+  box-shadow: none;
+  outline: none;
+}
+.has-ticket .board-content .tcard[aria-current="true"] .tcard-title { color: var(--fg-strong); font-weight: 600; }
+.has-ticket .board-content .tcard[aria-current="true"] .tcard-id { color: var(--fg); }
+
+.board-content .more-closed { margin: 8px 0 0 8px; align-self: start; }
+/* 詳細の隣では、選択中の本文を繰り返さずに他の判断内容を残す。 */
+.has-ticket .board-content .attention-list .tcard:not([aria-current]):not(.approval-ticket) .tcard-focus {
+  grid-area: 2 / 1 / 3 / -1;
+  display: flex;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  line-height: 1.5;
+}
+.has-ticket .board-content .attention-list .tcard:not([aria-current]) .tcard-foot { grid-row: 3; }
+.has-ticket .board-content .attention-list .tcard:not([aria-current]) .tcard-focus-text { text-wrap: pretty; }
+.has-ticket .board-content .attention-list .tcard[data-delivery]:not([aria-current]) .tcard-focus { color: var(--st-blocked); }
+.has-ticket .board-content .tcard .tcard-lifecycle { display: none; }
+.tcard .approval-kind { display: none; }
+.has-ticket .board-content .approval-ticket:not([aria-current]) .approval-kind {
+  display: block; grid-area: 2 / 1 / 3 / -1;
+  color: var(--st-needs); font-size: 12px; line-height: 1.5;
+}
+.approval-kind bdi { display: block; color: var(--fg); font-weight: 500; overflow-wrap: anywhere; }
+.board-interruption {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+}
+.board-interruption .board-resume { margin-inline: 12px 16px; min-height: 34px; padding-inline: 14px; font-size: 13px; }
+.board-interruption .inline-error { grid-column: 1 / -1; margin: 0 16px 12px; }
+.attention-list .board-interruption .tcard {
+  grid-template-columns: 72px minmax(0,1fr) minmax(0,1.32fr);
+  min-block-size: 74px;
+}
+.attention-list .board-interruption .tcard-foot {
+  grid-area: auto / 2 / auto / -1;
+  flex-direction: row;
+  align-items: center;
+}
+@container (max-width: 820px) {
+  .attention-list .board-interruption .tcard {
+    grid-template-columns: minmax(0,1fr) auto;
+    gap: 4px 10px;
+  }
+  .board-interruption .tcard .tcard-meta { grid-area: 1 / 2; flex-direction: row; justify-content: end; }
+  .board-interruption .tcard .tcard-title { grid-area: 1 / 1; }
+  .attention-list .board-interruption .tcard .tcard-focus { grid-area: 2 / 1 / 3 / -1; }
+  .attention-list .board-interruption .tcard .tcard-sub { grid-area: 3 / 1 / 4 / -1; }
+  .attention-list .board-interruption .tcard .tcard-foot { grid-area: auto / 1 / auto / -1; }
+}
+@container (max-width: 520px) {
+  .board-interruption { grid-template-columns: minmax(0,1fr); }
+  .board-interruption .board-resume { margin: 0 12px 12px; justify-self: end; }
 }
 
 /* ---------- 並べ替え枠 ---------- */
@@ -383,13 +534,12 @@
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition:
-    background 0.12s var(--ease),
-    border-color 0.12s var(--ease);
 }
 
+/* 一覧と看板の切替時に全件を光らせず、触れたカードだけを強調する。 */
 .tcard:hover,
 .tcard:focus-visible {
+  transition: background-color 0.12s var(--ease), border-color 0.12s var(--ease);
   border-color: var(--line-strong);
   background: var(--plate-face), var(--bg-raised);
 }
@@ -534,6 +684,25 @@
   display: contents;
 }
 
+.tcard-dispatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.tcard-dispatch svg { width: 13px; height: 13px; flex: none; }
+.tcard-meta .tcard-dispatch { margin-left: 4px; }
+.has-ticket .board-content .tcard .tcard-meta:has(.tcard-dispatch) { display: contents; }
+.has-ticket .tcard-meta:has(.tcard-dispatch) .tcard-id { grid-area: 1 / 2; }
+.has-ticket .tcard-meta .tcard-dispatch { grid-area: 2 / 1 / 3 / -1; margin: 0; }
+.has-ticket .board-content .tcard .tcard-meta:has(.tcard-dispatch) ~ .tcard-desc .tcard-foot { grid-row: 3; }
+.tcard-sent:not([data-reported]) { color: var(--fg); }
+.tcard-sent:not([data-reported]) svg { color: var(--st-info); }
+
 .tcard-foot {
   align-items: center;
   flex-wrap: wrap;
@@ -584,6 +753,9 @@
   box-shadow: var(--shadow-card);
 }
 
+.approval-standalone { padding: 12px 16px; }
+.approval-standalone .appr { padding: 0; border: 0; background: transparent; box-shadow: none; }
+.approval-standalone .appr-waiting { padding-top: 8px; margin-top: 10px; }
 .appr-head {
   display: flex;
   align-items: center;
@@ -607,12 +779,10 @@
 .appr-about {
   margin-left: auto;
   min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-faint);
+  line-height: 1.5;
+  color: var(--fg-muted);
 }
 
 .appr-summary {
@@ -636,9 +806,56 @@
   color: var(--fg);
   overflow-wrap: anywhere;
 }
-.appr-read bdi { font-family: var(--font-mono); }
-.appr-read label { cursor: pointer; }
-.appr-read small { color: var(--fg-muted); }
+.appr-operation, .appr-waiting button {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.appr-operation { flex-wrap: wrap; justify-content: space-between; }
+.appr-relation { color: var(--st-needs); font-size: 12px; }
+.appr-location, .appr-prior, .appr-purpose, .appr-raw {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.appr-raw, .appr-location bdi, .appr-waiting bdi { font-family: var(--font-mono); color: var(--fg); }
+.appr-location bdi + bdi { display: block; }
+.appr-purpose { color: var(--fg); font-size: 14px; }
+.appr-plan { text-wrap: pretty; }
+.appr-plan span { font-size: 12px; margin-right: 8px; color: var(--fg-muted); }
+.appr-summary span { color: var(--fg-muted); }
+.appr-summary strong { font-weight: 700; }
+.appr-waiting { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 12px; }
+.appr-waiting h3 { font-size: 12px; color: var(--fg-muted); margin: 0 0 4px; font-weight: 500; }
+.appr-waiting button {
+  background: transparent;
+  color: var(--fg-muted);
+  text-align: left;
+  flex-wrap: wrap;
+  width: 100%;
+  padding: 7px 4px;
+  border: none;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+.appr-waiting bdi { flex: 1 1 160px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.appr-waiting button:hover { background: var(--bg-input); }
+@media (prefers-reduced-motion: no-preference) {
+  .appr[data-switch] .appr-summary { animation: approval-change 320ms ease-out; }
+}
+@keyframes approval-change {
+  from { box-shadow: inset 3px 0 var(--st-needs); border-color: var(--st-needs); }
+}
+.appr-read small { font-size: 12px; line-height: 1.5; color: var(--fg-muted); }
+.appr-reject .appr-detail { margin: 0; line-height: 1.6; }
+.appr-compare { font-size: 13px; color: var(--fg); }
+.appr-read label, .appr-compare { cursor: pointer; display: flex; align-items: flex-start; gap: 6px; line-height: 1.65; }
+.appr-read input, .appr-compare input { margin: 3px 0 0; }
 
 .appr-detail {
   font-size: 12px;
@@ -683,9 +900,14 @@
   gap: 6px;
 }
 
-.appr-reject input {
-  height: 28px;
-  padding: 0 8px;
+.appr-reason {
+  resize: vertical;
+  field-sizing: content;
+  min-height: 34px;
+  max-height: 130px;
+  font: inherit;
+  line-height: 1.55;
+  padding: 7px 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-s);
   background: var(--bg-input);
@@ -693,11 +915,11 @@
   color: var(--fg);
 }
 
-.appr-reject input::placeholder {
-  color: var(--fg-ghost);
+.appr-reason::placeholder {
+  color: var(--fg-muted);
 }
 
-.appr-reject input:focus {
+.appr-reason:focus {
   outline: none;
   border-color: var(--line-focus);
 }
@@ -715,3 +937,58 @@
   font-variant-numeric: tabular-nums;
 }
 .tcard-automatic svg { flex: none; }
+
+/* 共通の停止理由・更新時刻・予約操作は一度だけ置く。 */
+.resume-together { padding: 12px 16px; }
+.resume-timing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  margin-bottom: 6px;
+}
+.resume-timing :is(svg,time) { color: var(--fg-muted); }
+.resume-timing time { font-size: 13px; font-weight: 500; }
+.resume-row, .resume-row label, .resume-row button { display: flex; align-items: center; }
+.resume-row { border-radius: var(--radius-s); }
+.resume-row:hover, .resume-row:has([aria-current]) { background: var(--bg-hover); }
+.resume-row label { min-height: 34px; padding: 0 10px 0 0; cursor: pointer; }
+.resume-row input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; margin: 0; }
+.resume-row button {
+  min-width: 0;
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 14px;
+  text-align: left;
+  padding: 6px 4px;
+  cursor: pointer;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.resume-row button .num { color: var(--fg-muted); flex: none; font-size: 12px; }
+.resume-row button svg { color: var(--fg-muted); flex: none; margin-left: auto; }
+.resume-submit { display: flex; justify-content: flex-end; margin-top: 4px; }
+.has-ticket .resume-together { padding: 6px 0; }
+.has-ticket .resume-timing { margin: 0 8px 4px; font-size: 13px; color: var(--fg-muted); }
+.has-ticket .resume-together :is(.resume-submit, label, svg, time) { display: none; }
+.has-ticket .resume-row button { align-items: baseline; padding: 7px 8px; gap: 6px; font-size: 13px; }
+.has-ticket .resume-row button[aria-current] { box-shadow: inset 3px 0 var(--st-needs); color: var(--fg-strong); }
+
+.appr-operation[data-subject] {
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+.appr-operation[data-subject] .appr-purpose { margin-top: 4px; }
+.appr .appr-operation[data-subject] > strong { color: var(--fg-strong); font-size: 18px; font-weight: 650; }
+.appr-subject, .appr-change { white-space: pre-wrap; }
+.appr-subject { font-size: 15px; color: var(--fg-strong); }
+.appr-change { color: var(--fg-muted); font-size: 13px; text-wrap: pretty; }
+@media (prefers-reduced-motion: no-preference) {
+  .appr[data-switch] .appr-operation[data-subject] { animation: approval-change 320ms ease-out; }
+}

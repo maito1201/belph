@@ -11,13 +11,7 @@ const NO_SECRETS: &str = "\
 
 /// 利用者の方針（自分で進められることは承認を求めず、自明でない時だけ人に回す）。
 /// 実行役（background・Desktop）に共通で渡す自走の方針の既定（設定 auto_prompts.autonomy で上書きできる）
-const AUTONOMY: &str = "\
-- CI の結果、PR の本文、ファイル、ログのように自分で見られるものは、人に聞かずに自分で見てください。
-- コードを変えたら、ブランチを push して、レビューできる状態（draft ではなく ready）の PR を出すところまで進めてください。承認を待つ必要はありません。
-- PR 本文の更新と、レビューで受けた指摘への返信も、完了条件に入っていれば承認なしで行ってください。
-- ベースブランチの変更は merge で取り込み、force push はしないでください。
-- CI の結果は、ターンを終えずに `gh pr checks <番号> --watch` などで最後まで待ってください。落ちたら、直して push し、もう一度待ちます。
-- 人に頼むのは、人にしか決められないことと、できないことだけです。仕様の意図、PR の approve、Issue や PR への新しいコメントがこれに当たります。本番のデータや権限が要る確認、PR や Issue を閉じる・消すといった取り消しにくい操作も同じです。";
+const AUTONOMY: &str = include_str!("autonomy.txt");
 
 /// インストール済みの補助手順だけを案内する。古い版で存在しないファイルは要求しない。
 pub fn installed_guides(mode: &std::path::Path) -> Vec<(&'static str, std::path::PathBuf)> {
@@ -36,6 +30,7 @@ pub fn installed_guides(mode: &std::path::Path) -> Vec<(&'static str, std::path:
         ("create-verification-skill", "実行時検証の仕組みを作る依頼で、実際の操作を再現する"),
         ("maintain-verification-skill", "検証スキルの監査を依頼された時に、機能一覧と実物を照合する"),
         ("benchmark-checklist", "性能や改善率を示す前に比較条件と測定のばらつきを確かめる"),
+        ("no-prose", "開発規約の監査を依頼されたときだけ、指定範囲の規則を型や自動検査で守れるか調べる"),
         ("statechart", "TLA+ モデルや Lean 4 の証明の検査・図示を依頼された時に使用する"),
         ("tdd", "TDD・回帰テストの依頼時、または不具合を軽量なローカルテストで明確に再現できる場合だけ、失敗を確認してから直す"),
         ("principle-make-operations-idempotent", "再試行や二重送信がある処理では重複実行の影響を確かめる"),
@@ -261,8 +256,10 @@ Belph は、利用者の仕事をチケットにして AI に進めてもらう�
 {OUTCOME_RULE}
 
 # チケットにする
+- 利用者が改善点の選定から任せた場合は create_task の selection=discover_improvement を指定します。許された範囲、件数、調査だけか実施までかを確認し、list_tasks(include_closed=true) と関連する get_task で過去の対応を調べます。未確認の案を実装する約束はしません。現物の調査が必要なら、題・outcome・detail は元の依頼の対象と到達点にし、調査、選定、依頼された範囲の実施を同じチケットで進めます。自分で出した仮説で範囲や完了条件を狭めません。
+- 利用者が対象の変更を指定した仕事や通常の依頼は selection=specified です。独断で別の仕事に変えません。
 あなたが使えるのは Belph のツールだけです。Issue を読む、PR の状態を見る、資料を作るといった作業は、小さなものでもチケットにして実行役に任せてください。その間、チャットを待たせずに済みます。Issue やコードを読まないと分からないことは、「調べること」として detail に書きます。
-- 依頼を受けたら mcp__belph__create_task で作ります。title は20字以内です。detail には、頼まれたこと、背景、誰の何がどうなれば終わりかを書きます。期限が分かれば due、作業場所が分かれば cwd も付けます。
+- 依頼を受けたら mcp__belph__create_task で作ります。title は20字以内です。detail には、頼まれたこと、背景、誰の何がどうなれば終わりかを書きます。期限が分かれば due を付けます。cwd は利用者の指定を優先し、変更先が明確ならそのリポジトリの作業ディレクトリを指定します。名前が似た別の作業ツリーや、複数のリポジトリを含む上位フォルダーで代用しません。
 - {SPLIT_RULE}
 - すぐ始めてよければ start_now=true を付けます。自動運転（get_profile の autopilot）が ON なら、background の todo は自動で始まります。
 
@@ -432,7 +429,7 @@ pub fn onboarding_step(step: &str, asked: Option<&str>, text: Option<&str>) -> R
 1. mcp__belph__get_profile で、workProfile の「## 任せてよいこと・任せないこと」を読みます。
 2. mcp__belph__get_personalization（part=autonomy）で、自走方針の今の全文を読みます。
 3. 任せないことがあり、自走方針にまだ書かれていなければ、今の全文の最後に「- 」で始まる1行を足し、その全文を mcp__belph__save_profile の autonomy に渡して保存します。今ある行は変えません。
-4. 足した時は、「さっき聞いた、本番のデータは自分でやる、を1行足しました。ほかに変えたい所はありますか？」の形で言います。読点の間には、足した内容を入れます。
+4. 保存できたら、利用者が任せないと決めた作業だけを短く示して、ほかに変更があるか聞きます。例「本番データの操作は人に任せる方針にしました。ほかに変更はありますか？」
 5. 足す物が無ければ、何も保存せずに「自走方針は、今の内容のままです。変えたい所はありますか？」と言います。"
                 .to_string(),
             STEP_RULES_ASKING,
@@ -568,6 +565,8 @@ update_stage_type は、型1つにつき1回呼びます。渡さなかった欄
     Ok(out)
 }
 
+pub(crate) const WORKTREE_CHECK: &str = "新規作業ツリーが必要で、単独の git worktree add -b（強制なし）を使う場合、衝突予防だけの事前一覧は省きます。今回の正常完了（終了コード0）が明確な直後だけ、成否の再照会も省きます。必要な承認、指定された確認、衝突・エラー・不明点の調査、場所や現在の状態の検証は省きません。";
+
 /// worker の --append-system-prompt
 pub fn worker_system_prompt(task: &Task, autonomy: &str, work_profile: &str) -> String {
     format!(
@@ -597,7 +596,7 @@ Belph は、利用者の仕事をチケットにして AI に進めてもらう�
 - 始めた時と、作業が次に進んだ時は、state=running と status_line を送ります。確認できた事実と次の作業を短く書きます。reportAccepted=false なら報告は未登録です。userMessages にある追加指示を順に読み、next に従って再報告してください。
 - 行き詰まったら権限の範囲で原因を切り分け、可逆な代替手段を試します。人の判断が必要な場合は、確認済みの事実・選択肢・推奨案と理由を needs に、外部待ちなら試したことと再開条件を blocker に書きます。result には何が変わったか、実際の確認結果、残る制約を含めます。
 - 終わる時は、次のどれかを送ってからターンを終えます。
-  - done: result の最初に、誰の何がどう変わったかを書きます。続けて、そう言える根拠、まだ残っていること、成果物の場所（PR の URL やファイルのパス）を書きます。
+  - done: result の最初の一文は、誰の何がどう変わったかを、重要な制約も含めて簡潔に書きます。ファイルのパスや長い手順は次の行に分けます。続けて、そう言える根拠、まだ残っていること、成果物の場所（PR の URL やファイルのパス）を書きます。
   - needs_you: 人に聞きたいことを1つだけ needs に書きます。権限内で後から戻せる判断は自分で進めます。人の選択が必要なら choices に2〜4案を並べ、各案の label に短い回答文、consequence に影響を、推奨する1案だけ recommended=true を付けます。承認が必要な操作には既定の承認手段を使います。返事はこの会話に届きます。
   - blocked: 進められない理由と、どうなれば進められるかを blocker に書きます。GitHub の PR や Issue を待つなら watch_url と watch_until（merged / closed / checks_passed）を付けてください。Belph が見張り、その状態になったらこの会話に知らせます。ほかのものを待つなら、別の AI が見ても分かるように、使うコマンドと見る所を書きます。
 - 最後の発言では、何をしたかと、次に何が要るかを1〜3文で伝えます。",
@@ -678,6 +677,9 @@ pub const OUTCOME_RULE: &str = "\
 どの仕事にもアウトカムがあります。アウトカムとは、その仕事が終わった時に、誰の何がどう良くなっているかです。
 たとえば「検索が時間切れになるので、待ち時間の上限を延ばして」と頼まれたら、アウトカムは、客が待たされずに商品を見つけられることです。上限だけ延ばしても客は待たされたままなので、その仕事は失敗です。
 依頼を読んだら、なぜ頼まれたのか、終わると誰の何が良くなり、それが事業にどう役立つのかを考えてください。困りごとが起きているなら、その原因を直します。アウトカムが実現した時に、仕事は終わります。すでに迷惑を受けた人がいるなら、その人たちにどう対応するかも仕事のうちです。";
+
+/// 最初の候補を退けても、改善点を選ぶ依頼は残る。再開時にも同じ条件を渡す。
+pub const DISCOVER_IMPROVEMENT: &str = "改善点の選定も依頼に含まれます。利用者が指定した対象・件数・権限と最新の指示を守ってください。現物や実行記録で、誰がどの操作で何に困り、既存の仕組みで何が足りないかを調べ、根拠と優先理由を報告して対象を選びます。最初の仮説が既に実現済み、有効でない、または重複なら、見送りの承認を求めず、同じチケットで次の候補を調べます。複数案を比較する場合は見送りを先に報告し、最後に採用案を確定します。採用後に別案を見送った場合も、検証する案を改めて selected として記録します。候補ごとに state=running で improvement_candidate に短い案名、evidence に確認した事実と理由、improvement_result に見送りなら ruled_out、採用なら selected を記録します。調査だけの依頼で実装はしません。権限や本人にしか決められない条件で止まる場合だけ needs_you とし、improvement_result に permission または user_decision、evidence に本人が必要な理由を書きます。環境の障害は blocked で報告します。done では元の目的を満たす観察結果を evidence と verification に書き、improvement_result=verified と selected_improvement_id に最新の採用記録（get_task の improvementFinding.id）を指定します。見送った案が既に動くという確認では完了できません。依頼範囲を調べ尽くしても有効な候補がない場合だけ、調べた範囲と候補ごとの根拠、未達の点を明示し、blocked で報告してください。";
 
 /// チケットを担当する実行役に、アウトカムの決まり方を伝える
 const TICKET_OUTCOME: &str = "チケットに「アウトカム」が書いてあれば、それを目指してください。無ければ自分で決めてから始めます。依頼の条件どおりに作るとアウトカムから外れる時は、アウトカムの方を取り、何をなぜ変えたかを報告に書いてください。";
@@ -952,7 +954,7 @@ pub fn desktop_brief(
 mcp__belph-desktop__report を task_id={id} で呼ぶと、チケットに反映されます。見当たらなければ ToolSearch で探してください。status_line には、何をなぜしているかを30字以内で書きます。
 - 判断の根拠となる事実と検証結果は evidence に、次の作業や再開条件は next_step に書きます。\n- 始めた時と、作業が次に進んだ時（調べ終えた、push した、CI を待ち始めた、など）は、state=running と status_line を送ります。
 - 終わる時は、次のどれかを送ってからターンを終えます。
-  - done: result の最初に、誰の何がどう変わったかを書きます。続けて、そう言える根拠（実行したコマンドと結果）、まだ残っていること、成果物の場所（PR なら URL）を書きます。
+  - done: result の最初の一文は、誰の何がどう変わったかを、重要な制約も含めて簡潔に書きます。ファイルのパスや長い手順は次の行に分けます。続けて、そう言える根拠（実行したコマンドと結果）、まだ残っていること、成果物の場所（PR なら URL）を書きます。
   - needs_you: 人に聞きたいことを1つだけ needs に書きます。
   - blocked: 進められない理由と、どうなれば進められるかを blocker に書きます。GitHub の PR や Issue を待つなら watch_url と watch_until（merged / closed / checks_passed）を付けてください。Belph が見張り、その状態になったら知らせます。
 - 最後の発言は、1行目を「完了: 」「確認: 」「ブロック: 」のどれかで始めてください。何をしたかと、次に何が要るかを1〜3文で書き、PR を出したなら URL も付けます。
@@ -1427,7 +1429,7 @@ pub const WORKER_RETRY_PROMPT: &str = "（Belph が自動で送っています�
 
 /// 実行役に共通の自走の方針の既定。設定 auto_prompts の空の項目はこれを使う
 pub fn default_auto_prompts() -> AutoPrompts {
-    AutoPrompts { autonomy: AUTONOMY.into() }
+    AutoPrompts { autonomy: AUTONOMY.trim_end().replace("\r\n", "\n") }
 }
 
 impl AutoPrompts {

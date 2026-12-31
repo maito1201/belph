@@ -1,14 +1,16 @@
 import { Check, CircleAlert, CircleDashed, CircleHelp, ExternalLink, GitMerge, GitPullRequestArrow, Inbox, ListChecks, ScanSearch, Wrench, X, type LucideIcon } from "lucide-react";
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState } from "react";
 import type { BelphClient } from "../api/client";
 import type { ChecksView, Snapshot } from "../api/types";
-import { buildPipeline, REVIEW_TYPE, type DevRow, type ItemStatus, type StageCell, type StageItem } from "./dev";
+import { buildPipeline, MANUAL_OK, REVIEW_TYPE, type DevRow, type ItemStatus, type StageCell, type StageItem } from "./dev";
 import PhaseRulesEditor from "./PhaseRulesEditor";
 import { reviewLabel, reviewPriority, type ReviewDisplay } from "./reviewPriority";
 import "./pr.css";
 import { useAction } from "./useAction";
 
 export interface PrViewProps {
+  selectedId?: number;
+  consultId?: number | null;
   snapshot: Snapshot;
   client: BelphClient;
   /** 受け入れ要件の結果（読み込み中は null） */
@@ -28,7 +30,8 @@ const STAGE_ICON: Record<ReviewDisplay, LucideIcon> = {
   waiting: Inbox,
   shipped: GitMerge,
 };
-const STAGES = Object.keys(STAGE_ICON);
+type PrStage = ReviewDisplay | "beforeMerge" | "unconfirmed";
+const STAGES: PrStage[] = ["approval", "needsYou", "beforeMerge", "mergeable", "unconfirmed", "handling", "fixing", "checking", "waiting", "shipped"];
 
 const MARK: Record<ItemStatus, { icon: LucideIcon; label: string }> = {
   ok: { icon: Check, label: "満たす" },
@@ -42,28 +45,41 @@ const DETAIL_ORDER: ItemStatus[] = ["human", "ng", "ok", "pending"];
 
 /** PR のレビューの段階（行が踏む段階のうち、別のレビュアーが確かめるもの） */
 const reviewCell = (r: DevRow): StageCell | null => r.cells.find((c) => c.verifier === "reviewer") ?? null;
+const reviewOrder = (a: StageItem, b: StageItem) => DETAIL_ORDER.indexOf(a.status) - DETAIL_ORDER.indexOf(b.status);
 
 /**
  * PR ビュー: 左に PR 1本＝1行（様子と項目ごとの結果）、右に選んだ PR の内訳。
  * PR の後も続く仕事の段階は出さない（開発ビューで見る）。レビューや修正を回すのはオートメーションの図で、ここからはレビューの型
  * （仕事に結べない PR を確かめる受け入れ要件）を編集できる。仕事が出した PR は、その仕事が持つレビューの段階で確かめる
  */
-export default function PrView({ snapshot, client, checks, onOpenTask, onConsult }: PrViewProps) {
+export default function PrView({ snapshot, client, checks, onOpenTask, onConsult, selectedId, consultId }: PrViewProps) {
   const library = snapshot.settings.phaseRules;
   const rows = buildPipeline(snapshot.tasks, library, checks).prs
-    .map((row) => ({ ...row, priority: reviewPriority(snapshot, row)! }))
-    .sort((a, b) => STAGES.indexOf(a.priority.state) - STAGES.indexOf(b.priority.state));
+    .map((row) => {
+      const priority = reviewPriority(snapshot, row)!;
+      let stage: PrStage = priority.state;
+      if (stage === "mergeable") {
+        if (row.pr?.unconfirmed) stage = "unconfirmed";
+        else if (row.pr?.preMerge.length) stage = "beforeMerge";
+      }
+      return { ...row, priority, stage };
+    })
+    .sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage));
   const link = useAction();
   const [picked, setPicked] = useState<{ id: number; item: string | null } | null>(null);
   const [editing, setEditing] = useState(false);
   const reviewType = library.find((r) => r.phase === REVIEW_TYPE);
 
   // 選んでいなければ一番上（人が動く行）を出す
-  const selected = rows.find((r) => r.gate!.id === picked?.id) ?? rows[0] ?? null;
+  const switching = selectedId != null;
+  const selected = switching
+    ? rows.find(r => selectedId === r.task.id || selectedId === r.gate!.id || selectedId === r.fix?.id)
+    : rows.find(r => r.gate!.id === (picked?.id ?? consultId)) ?? rows[0] ?? null;
+  const consulting = consultId != null && consultId === selected?.gate!.id;
 
   return (
-    <div className="prv">
-      <div className="prv-toolbar">
+    <div className={`prv${switching ? " is-switching" : consulting ? " is-consulting" : ""}`}>
+      <div className="prv-toolbar" hidden={switching}>
         <button type="button" className="link-btn" aria-expanded={editing} onClick={() => setEditing((v) => !v)}>
           <ListChecks aria-hidden="true" />
           レビューの型（{reviewType?.acceptance.filter((a) => a.enabled).length ?? 0}）
@@ -87,31 +103,33 @@ export default function PrView({ snapshot, client, checks, onOpenTask, onConsult
               const pr = r.pr!;
               const review = r.priority.state;
               const cell = reviewCell(r);
-              const beforeMerge = review === "mergeable" && cell && !cell.stale && cell.human > 0;
-              const StageIcon = beforeMerge ? CircleHelp : STAGE_ICON[review];
-              const marks = cell?.stale ? [] : cell?.items.filter((i) => i.status === "ng" || i.status === "human").slice(0, 3) ?? [];
+              const beforeMerge = r.stage === "beforeMerge";
+              const StageIcon = beforeMerge ? CircleHelp : r.stage === "unconfirmed" ? CircleDashed : STAGE_ICON[review];
+              const marks = switching || cell?.stale || review === "shipped" || r.stage === "unconfirmed" || gate.result === MANUAL_OK ? [] : cell?.items.filter((i) => i.status === "ng" || i.status === "human").sort(reviewOrder).slice(0, 3) ?? [];
               const isSelected = gate.id === selected?.gate!.id;
               return (
-                <li
-                  key={gate.id}
-                  className={`prv-row${isSelected ? " is-selected" : ""}`}
-                  // 2段目の右に置く印の幅。PR タイトルはこの分だけ手前で省略する
-                  style={marks.length ? ({ "--marks-w": `${marks.length * 21 + 8}px` } as CSSProperties) : undefined}
-                >
+                <li key={gate.id} className={`prv-row${isSelected ? " is-selected" : ""}`}>
                   <button
                     type="button"
                     className="prv-row-main"
-                    aria-pressed={isSelected}
-                    aria-label={`${pr.label} のレビュー結果を見る`}
-                    onClick={() => setPicked({ id: gate.id, item: null })}
+                    aria-pressed={switching ? undefined : isSelected}
+                    aria-current={switching ? isSelected : undefined}
+                    aria-disabled={switching && isSelected}
+                    data-ticket={gate.id}
+                    aria-label={switching ? undefined : `${pr.label} のレビュー結果を見る`}
+                    onClick={() => {
+                      if (switching && isSelected) return;
+                      setPicked({ id: gate.id, item: null });
+                      if (switching) onOpenTask(r.priority.taskId);
+                    }}
                   >
                     <span className="prv-row-line">
-                      <span className={`prv-stage-pill prv-tone-${beforeMerge ? "needsYou" : review}`}>
+                      <span className={`prv-stage-pill prv-tone-${beforeMerge ? "needsYou" : r.stage}`}>
                         <StageIcon width={12} height={12} aria-hidden="true" />
-                        {beforeMerge ? "マージ前に確認" : reviewLabel[review]}
+                        {beforeMerge ? "マージ前に確認" : r.stage === "unconfirmed" ? "レビュー完了" : reviewLabel[review]}
                       </span>
                       <span className="prv-row-label mono">{pr.label}</span>
-                      {pr.rounds > 0 && <span className="pill num">修正 {pr.rounds}回</span>}
+                      {review === "fixing" && pr.rounds > 0 && <span className="num">修正 {pr.rounds}回</span>}
                     </span>
                     {pr.title && <span className="prv-row-title">{pr.title}</span>}
                   </button>
@@ -139,13 +157,17 @@ export default function PrView({ snapshot, client, checks, onOpenTask, onConsult
             })}
           </ul>
 
-          {selected && (
+          {!switching && selected && (
             <PrDetail
               key={selected.gate!.id}
+              consulting={consulting}
               row={selected}
               focus={picked?.id === selected.gate!.id ? picked.item : null}
               onOpenTask={onOpenTask}
-              onConsult={onConsult}
+              onConsult={(id) => {
+                setPicked({ id, item: null });
+                onConsult(id);
+              }}
               onOpenPr={(url) => void link.run(() => client.openUrl(url))}
             />
           )}
@@ -156,7 +178,8 @@ export default function PrView({ snapshot, client, checks, onOpenTask, onConsult
 }
 
 interface PrDetailProps {
-  row: DevRow & { priority: NonNullable<ReturnType<typeof reviewPriority>> };
+  consulting: boolean;
+  row: DevRow & { priority: NonNullable<ReturnType<typeof reviewPriority>>; stage: PrStage };
   /** 行の印から選んだ項目。その項目まで送る */
   focus: string | null;
   onOpenTask(id: number): void;
@@ -164,26 +187,51 @@ interface PrDetailProps {
   onConsult(id: number): void;
 }
 
-/** 選んだ PR のレビュー結果: 要確認・要修正・満たす・未確認の順に、確認内容・根拠・修正内容を全部出す */
-function PrDetail({ row, focus, onOpenTask, onOpenPr, onConsult }: PrDetailProps) {
+/** 既定の差し戻し通知にはレビューと同じ指摘が埋め込まれる。個別の依頼・質問はそのまま残す。 */
+function isRepeatedRequest(reason: string | null) {
+  return /^\d+回直しても(レビュー|確認)が通りません。(残った ❌: [\s\S]*。)?指摘を見て(進め方を決めてください|、どうするかを決めてください)$/.test(reason ?? "");
+}
+
+function PrDetail({ row, focus, onOpenTask, onOpenPr, onConsult, consulting }: PrDetailProps) {
   const gate = row.gate!;
   const pr = row.pr!;
   const cell = reviewCell(row);
   useEffect(() => {
-    if (focus) document.getElementById(`check-${gate.id}-${focus}`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (focus) document.getElementById(`check-${gate.id}-${focus}`)?.scrollIntoView?.({ block: "nearest" });
   }, [focus, gate.id]);
 
-  const items = [...(cell?.items ?? [])].sort((a, b) => DETAIL_ORDER.indexOf(a.status) - DETAIL_ORDER.indexOf(b.status));
-  const count = (s: ItemStatus) => items.filter((i) => i.status === s).length;
-  const checked = items.some((i) => i.status !== "pending");
   const { priority } = row;
+  const primaryUrl = row.stage === "beforeMerge" && pr.url;
+  const manual = priority.state === "mergeable" && gate.result === MANUAL_OK;
+  const ended = priority.state === "shipped" || manual;
+  const unconfirmed = !ended && row.stage === "unconfirmed" && !cell?.stale;
   const actionId = priority.human ? priority.taskId : null;
   const consult = actionId === gate.id && priority.state !== "approval";
+  const items = [...(cell?.items ?? [])].sort(reviewOrder);
+  const findings = items.filter(i => i.status === "human" || i.status === "ng");
+  const passed = items.filter(i => i.status === "ok");
+  const pending = items.filter(i => i.status === "pending");
+  const checked = findings.length + passed.length > 0;
+  const repeated = consult && !cell?.stale && findings.some(i => i.status === "ng") && isRepeatedRequest(priority.reason);
+  const summary = pr.summary !== priority.reason ? pr.summary : null;
+  const renderItem = (i: StageItem) => <PrItem key={i.id} id={`check-${gate.id}-${i.id}`} item={i} focused={focus === i.id} />;
   const results = (
     <ul className="prv-items">
-      {items.map((i) => (
-        <PrItem key={i.id} id={`check-${gate.id}-${i.id}`} item={i} focused={focus === i.id} />
-      ))}
+      {findings.map(renderItem)}
+      {passed.length > 0 && (
+        <li className="prv-item prv-item-ok">
+          <details className="prv-passed">
+            <summary>
+              <strong className="prv-item-title">
+                <span className="prv-item-icon prv-mark-ok" role="img" aria-label="満たす"><Check aria-hidden="true" size={14} /></span>
+                条件を満たした {passed.length} 項目
+              </strong>
+            </summary>
+            <ul className="prv-items">{passed.map(renderItem)}</ul>
+          </details>
+        </li>
+      )}
+      {pending.map(renderItem)}
     </ul>
   );
 
@@ -191,64 +239,62 @@ function PrDetail({ row, focus, onOpenTask, onOpenPr, onConsult }: PrDetailProps
     <section className="prv-detail" aria-label={`${pr.label} のレビュー結果`}>
       <header className="prv-detail-head">
         <div className="prv-detail-title">
-          <strong className="mono">{pr.label}</strong>
-          <span className="prv-detail-links">
-            {pr.url && (
-              <button type="button" className="link-btn" onClick={() => onOpenPr(pr.url!)}>
-                PR
-                <ExternalLink aria-hidden="true" />
-              </button>
-            )}
-            {row.task.id !== gate.id && (
-              <button type="button" className="link-btn" onClick={() => onOpenTask(row.task.id)}>
-                仕事 #{row.task.id}
-              </button>
-            )}
-            {(gate.id !== actionId || consult) && (
-              <button type="button" className="link-btn" onClick={() => onOpenTask(gate.id)}>
-                レビュー #{gate.id}
-              </button>
-            )}
-            {row.fix && row.fix.id !== actionId && (
-              <button type="button" className="link-btn" onClick={() => onOpenTask(row.fix!.id)}>
-                修正 #{row.fix.id}
-              </button>
-            )}
-          </span>
-        </div>
-        {pr.title && <p className="prv-detail-pr-title">{pr.title}</p>}
-        {priority.human ? (
-          <div className="prv-request">
-            <strong>{priority.reason}</strong>
-            <button type="button" className="btn btn-primary btn-s" onClick={() => consult ? onConsult(gate.id) : onOpenTask(priority.taskId)}>
+          <strong className="prv-detail-pr-title">{pr.title || pr.label}</strong>
+          {primaryUrl && (
+            <button type="button" className="btn btn-primary btn-s" onClick={() => onOpenPr(primaryUrl)}>
+              PR を開く<ExternalLink aria-hidden="true" />
+            </button>
+          )}
+          {priority.human && !(consult && consulting) && (
+            <button type="button" className="btn btn-primary btn-s" data-ticket={priority.taskId !== gate.id ? priority.taskId : undefined}
+              onClick={() => consult ? onConsult(gate.id) : onOpenTask(priority.taskId)}>
               {priority.state === "approval" ? "承認内容を確認" : consult ? "対応方針を相談" : "修正の相談を開く"}
             </button>
-          </div>
-        ) : priority.reason && <p className="prv-summary">{priority.reason}</p>}
-        {checked && !cell?.stale && (
-          <p className="prv-detail-counts">
-            {DETAIL_ORDER.filter(count).map((s) => (
-              <span key={s} className={`prv-count num prv-count-${s}`}>
-                <span className="dot" aria-hidden="true" />
-                {MARK[s].label} {count(s)}
-              </span>
-            ))}
-            {pr.head && <code className="prv-sha">head {pr.head}</code>}
-          </p>
+          )}
+        </div>
+        {priority.reason && !repeated && (priority.human ?
+          <div className="prv-request"><strong>{priority.reason}</strong></div> :
+          <p className="prv-summary">{priority.reason}</p>
         )}
-        {cell?.stale && <p className="prv-stale">前の push の結果です。今の head は確かめ直しています。</p>}
-        {!cell?.stale && pr.summary && pr.summary !== priority.reason && <p className="prv-summary">{pr.summary}</p>}
+        {ended ? <p className="prv-summary">{manual ? "人がマージ可と判定しました" : "この PR はマージまたはクローズされました"}</p> :
+          cell?.stale && <p className="prv-stale">前の push の結果です。今の head は確かめ直しています。</p>}
       </header>
-      {!checked && !priority.reason && <p className="prv-empty">
-        {priority.state === "shipped" ? "この PR はマージまたはクローズされました" : `レビュー結果はまだありません（${reviewLabel[priority.state]}）`}
-      </p>}
-      {cell?.stale ? (
+      {unconfirmed ? <p className="prv-empty">今回の変更に対するレビュー項目は未確認です。</p> :
+        ended || cell?.stale ? (checked || summary) && (
         <details className="prv-previous">
-          <summary>前の push の結果を見る</summary>
-          {pr.summary && <p className="prv-summary">{pr.summary}</p>}
+          <summary>{ended ? "終了前のレビュー結果を見る" : "前の push の結果を見る"}</summary>
+          {summary && <p className="prv-summary">{summary}</p>}
           {results}
         </details>
-      ) : checked && results}
+      ) : checked ? results : !priority.reason && (
+        <p className="prv-empty">
+          {summary || `レビュー結果はまだありません（${reviewLabel[priority.state]}）`}
+        </p>
+      )}
+      {!ended && !unconfirmed && !cell?.stale && checked && (summary || repeated) && (
+        <details className="prv-record">
+          <summary>レビュー記録{pr.rounds > 0 && priority.state !== "fixing" ? ` · 修正 ${pr.rounds}回` : ""}</summary>
+          {summary && <p className="prv-summary">{summary}</p>}
+          {repeated && <p className="prv-summary">{priority.reason}</p>}
+        </details>
+      )}
+      <footer className="prv-detail-links">
+        {pr.url && !primaryUrl && (
+          <button type="button" className="link-btn" onClick={() => onOpenPr(pr.url!)}>
+            {pr.label}<ExternalLink aria-hidden="true" />
+          </button>
+        )}
+        {row.task.id !== gate.id && (
+          <button type="button" className="link-btn" data-ticket={row.task.id} onClick={() => onOpenTask(row.task.id)}>仕事 #{row.task.id}</button>
+        )}
+        {(gate.id !== actionId || consult) && (
+          <button type="button" className="link-btn" onClick={() => onOpenTask(gate.id)}>レビュー #{gate.id}</button>
+        )}
+        {row.fix && row.fix.id !== actionId && (
+          <button type="button" className="link-btn" data-ticket={row.fix.id} onClick={() => onOpenTask(row.fix!.id)}>修正 #{row.fix.id}</button>
+        )}
+        {!unconfirmed && !cell?.stale && pr.head && <code className="prv-sha">head {pr.head}</code>}
+      </footer>
     </section>
   );
 }
@@ -256,55 +302,41 @@ function PrDetail({ row, focus, onOpenTask, onOpenPr, onConsult }: PrDetailProps
 function PrItem({ id, item, focused }: { id: string; item: StageItem; focused: boolean }) {
   const Icon = MARK[item.status].icon;
   const c = item.check;
+  const human = item.status === "human";
+  const unresolved = human || item.status === "ng";
+  const label = human ? "人が確認すること" : MARK[item.status].label;
+  const primary = (human && c?.fix) || c?.evidence || item.title;
+  const secondary = human ? c?.evidence : c?.fix;
   const title = (
     <strong className="prv-item-title">
       <span className={`prv-item-icon prv-mark-${item.status}`} role="img" aria-label={MARK[item.status].label}>
-        <Icon width={12} height={12} strokeWidth={2.5} aria-hidden="true" />
+        <Icon width={14} height={14} strokeWidth={2.5} aria-hidden="true" />
       </span>
-      {item.title}
+      {unresolved ? label : item.status === "pending" ? `未確認 · ${item.title}` : item.title}
     </strong>
-  );
-  const evidence = (c || item.how) && (
-    <dl>
-      {c && item.status === "ng" && (
-        <>
-          <dt>修正内容</dt>
-          <dd className="prv-fix">{c.fix}</dd>
-        </>
-      )}
-      {c && item.status === "human" && c.fix && (
-        <>
-          <dt>人が確認すること</dt>
-          <dd className="prv-fix">{c.fix}</dd>
-        </>
-      )}
-      {c ? (
-        <>
-          <dt>結果・根拠</dt>
-          <dd>{c.evidence}</dd>
-          <dt>確認内容</dt>
-          <dd className="prv-how">{c.checked}</dd>
-        </>
-      ) : (
-        item.how && (
-          <>
-            <dt>確かめ方</dt>
-            <dd className="prv-how">{item.how}</dd>
-          </>
-        )
-      )}
-    </dl>
   );
   return (
     <li id={id} className={`prv-item prv-item-${item.status}${focused ? " is-focused" : ""}`}>
-      {evidence && (item.status === "ok" || item.status === "pending") ? (
-        <details>
-          <summary>{title}</summary>
-          {evidence}
-        </details>
-      ) : (
-        <>{title}{evidence}</>
-      )}
+      {unresolved ? (
+        <>
+          {title}
+          <p className="prv-fix">{primary}</p>
+          {secondary && secondary !== primary && (
+            <p className="prv-evidence"><span>{human ? "根拠" : "修正案"}</span>{secondary}</p>
+          )}
+          {(c?.checked || primary !== item.title) && (
+            <details className="prv-method">
+              <summary>確認内容</summary>
+              {primary !== item.title && <p>{item.title}</p>}
+              {c?.checked && <p>{c.checked}</p>}
+            </details>
+          )}
+        </>
+      ) : item.status === "ok" ? (
+        <>{title}<p className="prv-evidence">{c?.evidence}</p>{c?.checked && <p className="prv-how">{c.checked}</p>}</>
+      ) : item.how ? (
+        <details><summary>{title}</summary><p className="prv-how">{item.how}</p></details>
+      ) : title}
     </li>
   );
 }

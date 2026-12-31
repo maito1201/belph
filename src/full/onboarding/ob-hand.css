@@ -1,4 +1,37 @@
-/* 変更の対話で開く、手で直せる設定の画面。部品はふだんの画面の物をそのまま使い、ここではステージへの置き方だけを書く */
+/* 変更の対話で選んだ設定だけを表示する。 */
+.ob-hand-nav {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  padding: 0 max(16px, (100% - 776px) / 2);
+  border-bottom: 1px solid var(--line);
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+.ob-hand-nav > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 9px;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.ob-hand-nav button { cursor: pointer; }
+.ob-hand-nav button:hover { color: var(--fg-strong); }
+.ob-hand-nav .ob-hand-back { margin-right: auto; }
+.ob-hand-nav [aria-current] {
+  box-shadow: inset 0 -2px var(--fg-strong);
+  color: var(--fg-strong);
+  font-weight: 600;
+}
 
 .ob-hand {
   position: absolute;
@@ -6,32 +39,92 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  animation: ob-in 280ms var(--ease) backwards;
 }
 
-/* 文書（業務の説明・自走方針）は、帯と同じ中央の列に置く。入力欄がステージの高さに収まるまで伸びる */
+@media (prefers-reduced-motion: no-preference) {
+  .ob-hand {
+    animation: ob-hand-open 145ms var(--ease);
+  }
+}
+
+@keyframes ob-hand-open {
+  from { transform: translateY(4px); }
+}
+
+/* 入力中も対象と保存先を見失わないよう本文だけスクロールする。 */
 .ob-hand-doc {
-  overflow: hidden auto;
-  padding: 20px 0;
+  overflow: auto;
+  padding: clamp(20px, 5vh, 44px) 0;
 }
 
 .ob-hand-doc > .settings-section {
-  flex: none;
+  flex: 1;
+  min-height: min-content;
+  gap: 10px;
   width: min(760px, calc(100% - 48px));
   margin: 0 auto;
 }
-
-/* 文書の全体が読める高さ。ステージより長い分は、ステージを送って読む */
+.ob-hand-doc .settings-section h3 {
+  font-size: 20px;
+  line-height: 1.5;
+  text-wrap: balance;
+  color: var(--fg-strong);
+}
+.ob-hand-scope,
+.ob-hand-doc .settings-note {
+  margin: 0;
+  max-width: none;
+  font-size: 13px;
+  color: var(--fg-muted);
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.ob-hand-doc .prompt-editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 10px;
+}
+/* 方針の用途は見出しに含めたので、共通エディターからは適用時点と既定値の説明だけを出す。 */
+.ob-hand-policy .prompt-editor .settings-note + .settings-note {
+  display: none;
+}
+.ob-hand-policy .prompt-editor .settings-note:first-child {
+  order: 1;
+}
 .ob-hand-doc .settings-prompt {
-  flex: none;
-  field-sizing: content;
+  flex: 1 1 120px;
+  field-sizing: fixed;
+  overflow: auto;
   width: 100%;
-  min-height: 220px;
+  min-height: 120px;
+  padding: 14px 16px;
+  margin-top: 6px;
+  font-size: 14px;
+  line-height: 1.8;
+  resize: none;
+}
+
+.ob-hand-doc .settings-actions {
+  order: 2;
+  flex: none;
+}
+
+.ob-hand-doc .settings-actions .btn-primary {
+  min-height: 32px;
+  padding-inline: 18px;
+  font-size: 13px;
 }
 
 .ob-hand-stages {
   overflow: hidden auto;
   padding: 16px 24px;
+}
+
+/* 段階の型の編集でも、編集を終える操作は上の「戻る」にそろえる。 */
+.ob-hand-stages .prc-head .prc-actions > .btn-ghost {
+  display: none;
 }
 
 .ob-hand-flow > .automation {

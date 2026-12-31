@@ -1,8 +1,364 @@
-//! 実際の Codex app-server からローカルの Belph MCP を直接呼ぶ。モデルへの送信はしない。
+//! スタブの通知と、明示的に指定された隔離 Codex からローカル MCP への接続を調べる。モデルへの送信はしない。
 use super::*;
 use crate::mcp::McpScope;
 use crate::models::{NewTask, TaskPatch, TaskStatus};
 use std::path::Path;
+
+const WORKTREE_ADD: &str = "git worktree add -b book-orders ../orders";
+
+// 1本の接続に別の会話・直前のターン・現在のターンが混ざる状況を標準入出力で再現する。
+#[test]
+fn mixed_turn_peer() {
+    let Ok(case) = std::env::var("BELPH_TEST_MIXED_TURN") else {
+        return;
+    };
+    let read = || {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let req = read();
+    assert_eq!(req["method"], "turn/start");
+    assert_eq!(req["params"]["threadId"], "orders");
+    println!();
+    let start = || {
+        println!(
+            "{}",
+            json!({"id":req["id"],"result":{"turn":{"id":"active","status":"inProgress"}}})
+        )
+    };
+    let event =
+        |method: &str, params: Value| println!("{}", json!({"method":method,"params":params}));
+    let completed = |thread: &str, id: &str, status: &str| {
+        event(
+            "turn/completed",
+            json!({
+                "threadId":thread,"turn":{"id":id,"status":status,"error":{"message":"別の集計です"}}
+            }),
+        )
+    };
+    if !case.starts_with("early") {
+        start();
+    }
+    for (thread, turn) in [("stock", "active"), ("orders", "old")] {
+        event(
+            "item/agentMessage/delta",
+            json!({"threadId":thread,"turnId":turn,"itemId":"text","delta":"在庫"}),
+        );
+        event(
+            "item/completed",
+            json!({"threadId":thread,"turnId":turn,
+            "item":{"id":"text","type":"agentMessage","text":"在庫です"}}),
+        );
+        event(
+            "turn/plan/updated",
+            json!({"threadId":thread,"turnId":turn,
+            "plan":[{"step":"在庫","status":"inProgress"}]}),
+        );
+        event(
+            "item/completed",
+            json!({"threadId":thread,"turnId":turn,
+            "item":{"id":"changes","type":"fileChange","status":"completed","changes":[{"path":"stock.txt"}]}}),
+        );
+    }
+    match case.as_str() {
+        "foreign" => completed("stock", "active", "failed"),
+        "old" | "early" => completed("orders", "old", "failed"),
+        "incomplete" => {
+            event(
+                "turn/completed",
+                json!({"turn":{"id":"active","status":"failed"}}),
+            );
+            event(
+                "turn/completed",
+                json!({"threadId":"orders","turn":{"status":"failed"}}),
+            );
+        }
+        _ => (),
+    }
+    event(
+        "turn/plan/updated",
+        json!({"threadId":"orders","turnId":"active",
+        "plan":[{"step":"注文","status":"inProgress"}]}),
+    );
+    if case == "worktree-approval" {
+        assert_eq!(
+            req["params"]["input"][0]["text"],
+            crate::prompts::WORKTREE_CHECK
+        );
+        // JSON 通知だけを送る。正常終了後にも同じコマンドを申請する相手を想定する。
+        for (number, id, decision, status, code) in [
+            (61, "first", "accept", "completed", Some(0)),
+            (62, "again", "decline", "declined", None),
+        ] {
+            let mut item = json!({"id":id,"type":"commandExecution","command":WORKTREE_ADD,
+                "cwd":"/shop","status":"inProgress"});
+            event(
+                "item/started",
+                json!({"threadId":"orders","turnId":"active","item":item}),
+            );
+            println!(
+                "{}",
+                json!({"id":number,"method":"item/commandExecution/requestApproval",
+                "params":{"threadId":"orders","turnId":"active","itemId":id,
+                    "command":WORKTREE_ADD,"cwd":"/shop"}})
+            );
+            let answer = read();
+            assert_eq!(answer["id"], number);
+            assert_eq!(answer["result"], json!({"decision":decision}));
+            item["status"] = json!(status);
+            item["exitCode"] = json!(code);
+            event(
+                "item/completed",
+                json!({"threadId":"orders","turnId":"active","item":item}),
+            );
+        }
+        for (turn, status, code) in [
+            ("old", "completed", Some(0)),
+            ("active", "completed", None),
+            ("active", "failed", Some(1)),
+        ] {
+            event(
+                "item/completed",
+                json!({"threadId":"orders","turnId":turn,
+                "item":{"id":status,"type":"commandExecution","command":WORKTREE_ADD,
+                    "cwd":"/shop","status":status,"exitCode":code}}),
+            );
+        }
+    } else if case.ends_with("approval") {
+        for id in ["book", "order"] {
+            event(
+                "item/started",
+                json!({"threadId":"orders","turnId":"active","item":{
+                "type":"mcpToolCall","id":id,"server":"belph","tool":"get_task","arguments":{}}}),
+            );
+        }
+        event(
+            "item/started",
+            json!({"threadId":"orders","turnId":"active","item":{
+            "type":"fileChange","id":"changes","changes":[{"path":"orders.txt"}]}}),
+        );
+        event(
+            "item/started",
+            json!({"threadId":"orders","turnId":"old","item":{
+            "type":"fileChange","id":"changes","changes":[{"path":"stock.txt"}]}}),
+        );
+        println!(
+            "{}",
+            json!({"id":43,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"orders","turnId":"active","itemId":"changes"}})
+        );
+        let answer = read();
+        assert_eq!(answer["id"], 43);
+        assert_eq!(answer["result"]["decision"], "accept");
+        if case == "early-approval" {
+            // 承認応答を返すまで開始応答がなくても表示・操作で行き詰まらない。
+            start();
+        }
+        for (thread, turn, id) in [
+            ("orders", "old", "book"),
+            ("stock", "active", "order"),
+            ("orders", "active", "order"),
+            ("orders", "active", "book"),
+        ] {
+            event(
+                "item/completed",
+                json!({"threadId":thread,"turnId":turn,"item":{
+                "type":"mcpToolCall","id":id,"status":"completed"}}),
+            );
+        }
+        event(
+            "item/completed",
+            json!({"threadId":"orders","turnId":"active","item":{
+            "type":"fileChange","id":"changes","status":"completed","changes":[{"path":"orders.txt"}]}}),
+        );
+    }
+    event(
+        "item/agentMessage/delta",
+        json!({"threadId":"orders","turnId":"active","itemId":"text","delta":"注文"}),
+    );
+    event(
+        "item/completed",
+        json!({"threadId":"orders","turnId":"active",
+        "item":{"id":"text","type":"agentMessage","text":"注文です"}}),
+    );
+    completed("orders", "active", "completed");
+    if case == "early" {
+        completed("stock", "active", "failed");
+        start();
+    }
+}
+
+async fn mixed_turn(case: &str) -> Result<Vec<StreamEvent>> {
+    let home = tempfile::tempdir()?;
+    let core = crate::state::testing::core_with_fake_claude(home.path(), "");
+    let task = core
+        .store
+        .create_task(NewTask {
+            title: "注文".into(),
+            ..Default::default()
+        })?
+        .id;
+    core.store.update_task(
+        task,
+        TaskPatch {
+            status: Some(TaskStatus::Running),
+            session_id: Some("codex:orders".into()),
+            ..Default::default()
+        },
+    )?;
+    let worker = case.ends_with("approval");
+    let spec = RunSpec {
+        kind: if worker {
+            RunKind::Worker(task)
+        } else {
+            RunKind::Secretary
+        },
+        cwd: home.path().into(),
+        scope: McpScope::Task(task),
+        session: SessionMode::Ephemeral,
+        name: None,
+        prompt: None,
+        append_system_prompt: None,
+        model: None,
+        stream_input: false,
+        include_partial: true,
+        can_ask: worker,
+    };
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "agent_rpc::codex_test::mixed_turn_peer",
+        "--nocapture",
+    ])
+    .env("BELPH_TEST_MIXED_TURN", case);
+    let control = RunControl::new();
+    let run = core.runs.try_register_task(task, control.clone()).unwrap();
+    let (mut rpc, mut events) =
+        start_rpc(&core, cmd, AgentProvider::Codex, &spec, control.clone())?;
+    let decision = async {
+        if case == "worktree-approval" {
+            for allow in [true, false] {
+                loop {
+                    if let Some(a) = core.store.pending_approvals()?.first() {
+                        assert_eq!(a.task_id, Some(task));
+                        assert_eq!(a.input["command"], WORKTREE_ADD);
+                        core.approvals.decide(&core, &a.id, allow, None)?;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        } else if worker {
+            loop {
+                if let Some(a) = core.store.pending_approvals()?.first() {
+                    assert_eq!(a.input["file_path"], "orders.txt");
+                    core.approvals.decide(&core, &a.id, true, None)?;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let text = if case == "worktree-approval" {
+        crate::prompts::WORKTREE_CHECK
+    } else {
+        "注文"
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(rpc.prompt("orders", text, None), decision)
+    })
+    .await??;
+    control.shutdown();
+    core.runs.unregister_task(task, run);
+    let mut output = vec![];
+    while let Ok(RunMsg::Event(e)) = events.try_recv() {
+        output.push(e);
+    }
+    Ok(output)
+}
+
+#[tokio::test]
+async fn codex_worktree_prompt_preserves_single_use_approval_and_exact_exit_status() -> Result<()> {
+    let output = mixed_turn("worktree-approval").await?;
+    let commands: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::CommandEnd {
+                command,
+                exit_code,
+                failed,
+                ..
+            } if command == WORKTREE_ADD => Some((*exit_code, *failed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands, [(Some(0), false), (None, false), (Some(1), true)]);
+    assert!(output.iter().any(|event| matches!(event,
+        StreamEvent::ToolFinished {id, outcome: crate::stream::ToolOutcome::Cancelled} if id == "again"
+    )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_ignores_other_thread_completion_and_output() -> Result<()> {
+    let output = mixed_turn("foreign").await?;
+    assert!(
+        matches!(output.last(), Some(StreamEvent::Result {ok:true,text,..}) if text=="注文です"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_ignores_other_turn_in_same_thread_even_before_start_response() -> Result<()> {
+    for case in ["old", "early", "incomplete"] {
+        let output = mixed_turn(case).await?;
+        assert!(
+            matches!(output.as_slice(),[StreamEvent::MessageStart,
+            StreamEvent::WorkerPlan(steps),StreamEvent::TextDelta{text:delta},
+            StreamEvent::AssistantText{text},StreamEvent::Result{ok:true,text:answer,..}
+        ] if steps[0].text=="注文" && delta=="注文" && text=="注文です" && answer==text),
+            "{case} {output:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_approval_and_parallel_mcp_events_belong_to_the_active_turn() -> Result<()> {
+    for case in ["approval", "early-approval"] {
+        let events = mixed_turn(case).await?;
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolFinished { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["book", "order", "changes"]);
+        assert_eq!(ends, ["order", "book", "changes"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::FilesChanged))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(events.last(),Some(StreamEvent::Result{ok:true,text,..}) if text=="注文です")
+        );
+    }
+    Ok(())
+}
 
 fn isolated_codex(home: &Path, url: &str) -> Command {
     let exe = std::path::PathBuf::from(std::env::var_os("BELPH_TEST_CODEX").unwrap());

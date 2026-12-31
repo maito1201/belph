@@ -9,6 +9,7 @@ mod desktop;
 mod e2e;
 mod env;
 mod events;
+mod file_comparison;
 mod gate;
 mod history;
 mod mcp;
@@ -23,9 +24,12 @@ mod assistant;
 mod sessions;
 mod state;
 mod startup_agent;
+mod selection;
 mod store;
 mod stream;
 mod taskdiff;
+mod ticket_git;
+mod ticket_workspace;
 mod windows;
 #[cfg(windows)]
 mod winproc;
@@ -83,9 +87,14 @@ pub fn run() {
             commands::finish_onboarding,
             commands::decide_approval,
             commands::revoke_read,
+            commands::schedule_resume_once,
+            commands::schedule_resumes_once,
+            commands::cancel_resume_once,
             commands::get_task_effort,
             commands::get_task_events,
             commands::get_task_diff,
+            commands::get_task_workspace,
+            commands::start_ticket,
             commands::get_pr_check,
             commands::get_checks,
             commands::get_automation_runs,
@@ -94,6 +103,7 @@ pub fn run() {
             commands::stop_task,
             commands::message_task,
             commands::acknowledge_delivery_issue,
+            commands::acknowledge_file_difference,
             commands::acknowledge_changes,
             commands::read_replies,
             commands::edit_instruction,
@@ -102,6 +112,7 @@ pub fn run() {
             commands::open_in_desktop,
             commands::update_settings,
             commands::set_mode,
+            commands::take_ticket_request,
             commands::resize_mini,
             commands::save_workflow,
             commands::reset_workflow,

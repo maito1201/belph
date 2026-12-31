@@ -120,6 +120,12 @@
   outline: 0;
 }
 
+.ob-stg [data-ans]:empty::before {
+  content: attr(aria-placeholder);
+  color: var(--fg-muted);
+  pointer-events: none;
+}
+
 .ob-stg .ob-line[data-ans] {
   min-height: 1.5em;
 }
@@ -151,6 +157,26 @@
   left: 8px;
   top: 12px;
   bottom: 12px;
+}
+
+/* 質問とその記入欄を同時に見せる。過去の発言は帯の上へスクロールできる。 */
+.ob-main:has(.ob-stg) > .ob-chat[data-turn="ask"] .chat-log {
+  min-height: 0;
+}
+
+@media (max-height: 660px) {
+  .ob-main:has(.ob-chat[data-turn="ask"]) .ob-stack {
+    .prc { padding-block: 10px; gap: 6px; }
+    .phr-tabs { padding-block: 6px; margin-block: -6px; }
+    .ob-rule { margin-bottom: 0; }
+    .ob-stgcol { gap: 6px; }
+    .phr-field .ob-area { min-height: 44px; }
+    .prc-item { gap: 4px; padding-block: 5px; }
+    .prc-item > .ob-mark.is-ask { top: 5px; bottom: 5px; }
+  }
+  .ob-main:has(.ob-stg) > .ob-chat[data-turn="ask"] .ob-actions {
+    padding-block: 4px 10px;
+  }
 }
 
 /* 書き足す文。1字ずつ薄く現れて、左から右へ進む */

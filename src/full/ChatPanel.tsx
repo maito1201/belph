@@ -9,6 +9,7 @@ import "./chat.css";
 const MAX_INPUT_HEIGHT = 6 * 21 + 8;
 
 export interface ChatPanelProps {
+  composerOnly?: boolean;
   messages: ChatMessage[];
   /** アシスタントが書いている途中の文章 */
   streaming: string;
@@ -33,13 +34,14 @@ export default function ChatPanel(props: ChatPanelProps) {
   const { messages, streaming, busy, draft, sending, consultation, onDraftChange, onSubmit, inputRef, error } = props;
   const logRef = useRef<HTMLDivElement>(null);
   const destination = useId();
+  const writing = !props.composerOnly && !!consultation;
 
   // 新着・書きかけが増えたら一番下へ（200件で頭打ちになっても気づけるよう、件数ではなく最後の id を見る）
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
   useEffect(() => {
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [lastId, streaming, busy]);
+  }, [lastId, streaming, busy, props.composerOnly, writing]);
 
   // 入力に合わせて高さを変える（最大6行）
   useLayoutEffect(() => {
@@ -47,11 +49,28 @@ export default function ChatPanel(props: ChatPanelProps) {
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, MAX_INPUT_HEIGHT)}px`;
-  }, [draft, inputRef, consultation?.id]);
+  }, [draft, inputRef, consultation?.id, props.composerOnly]);
 
+  const target = consultation && (
+    <div className="composer-target">
+      <span id={destination}>
+        <span className="num">#{consultation.id}</span> {consultation.title || "チケットの相談"}
+      </span>
+      <button type="button" className="icon-btn" aria-label="一般の相談に戻る" title="一般の相談に戻る" onClick={consultation.close}>
+        <X size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
 
   return (
-    <section className="chat" aria-label="アシスタントとのチャット">
+    <section className={props.composerOnly ? "chat chat-entry" : writing ? "chat chat-consult" : "chat"} aria-label="アシスタントとのチャット">
+      {writing && (
+        <header className="consult-head">
+          <h2>アシスタントに相談</h2>
+          {target}
+        </header>
+      )}
+      {!props.composerOnly && !writing && <>
       <header className="chat-head">
         <h2>アシスタント</h2>
         {busy ? (
@@ -90,6 +109,7 @@ export default function ChatPanel(props: ChatPanelProps) {
         )}
       </div>
 
+      </>}
       <div className="chat-compose">
         {error && (
           <p className="inline-error" role="alert">
@@ -120,16 +140,7 @@ export default function ChatPanel(props: ChatPanelProps) {
             aria-describedby={consultation && destination}
           />
           <div className="composer-foot">
-            {consultation ? (
-              <span className="composer-target">
-                <span id={destination} title={consultation.title}>
-                  <span className="num">#{consultation.id}</span> {consultation.title || "チケットの相談"}
-                </span>
-                <button type="button" className="icon-btn" aria-label="一般の相談に戻る" title="一般の相談に戻る" onClick={consultation.close}>
-                  <X size={14} aria-hidden="true" />
-                </button>
-              </span>
-            ) : (
+            {props.composerOnly && consultation ? target : (
               <span className="composer-hint">
                 <kbd>Enter</kbd> 送信 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 改行
               </span>

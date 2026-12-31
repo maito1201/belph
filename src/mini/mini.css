@@ -32,7 +32,6 @@
   box-shadow: var(--shadow-pop);
   font-size: 13px;
   line-height: 1.5;
-  cursor: pointer;
   transform-origin: 100% 100%;
 }
 
@@ -66,7 +65,9 @@
   font-weight: 400;
 }
 
-.mini-text {
+.mini-text,
+.mini-ticket,
+.mini-approval__target {
   min-width: 0;
   text-wrap: balance;
   word-break: auto-phrase;
@@ -98,6 +99,115 @@
   color: var(--fg-muted);
 }
 
+.mini-bubble:has(.mini-open-ticket) {
+  max-width: 276px;
+  padding: 0;
+}
+
+.mini-open-ticket {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 8px 10px 12px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease);
+}
+
+.mini-chevron {
+  flex: none;
+  color: var(--fg-muted);
+}
+
+.mini-open-ticket:hover,
+.mini-open-ticket:focus-visible {
+  background: var(--bg-raised);
+}
+
+.mini-open-ticket > span {
+  min-width: 0;
+}
+
+.mini-delivery,
+.mini-difference,
+.mini-quiet,
+.mini-resume,
+.mini-retry-at,
+.mini-ticket,
+.mini-resume-note,
+.mini-delivery-count {
+  display: block;
+}
+
+.mini-delivery-count {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+
+.mini-difference bdi {
+  display: block;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.mini-difference .mini-ticket { font-size: 12px; color: var(--fg-muted); }
+
+.mini-delivery .mini-line,
+.mini-difference .mini-line,
+.mini-quiet .mini-line,
+.mini-resume .mini-line,
+.mini-retry-at .mini-line {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.mini-quiet .mini-line {
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  align-items: center;
+}
+
+.mini-quiet time {
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.mini-quiet-count {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+  white-space: nowrap;
+}
+
+.mini-ticket,
+.mini-resume-note {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.mini-resume-note {
+  font-size: 12px;
+  color: var(--fg-muted);
+  text-wrap: balance;
+}
+
+.mini-timing {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
 .mini-more {
   margin-left: 8px;
   font-size: 12px;
@@ -125,6 +235,13 @@
 }
 
 /* 承認カード */
+.mini-bubble--approval {
+  width: 276px;
+  cursor: default;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .mini-approval__head {
   display: flex;
   align-items: center;
@@ -146,9 +263,45 @@
   color: var(--fg);
 }
 
-.mini-approval__summary {
-  margin: 8px 0 4px;
-  padding: 6px 8px;
+.mini-approval__input {
+  margin-top: 6px;
+  /* コマンド16行と操作名が収まる高さ。末尾でも行の途中から表示しない。 */
+  max-height: 320px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.mini-approval__input > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+
+.mini-approval__operation {
+  font-size: 14px;
+  color: var(--fg-strong);
+}
+
+.mini-approval__subject {
+  color: var(--fg-strong);
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.mini-approval__input .mini-approval__change {
+  color: var(--fg);
+}
+
+.mini-approval__change,
+.mini-approval__subject ~ .mini-approval__why {
+  text-wrap: balance;
+  word-break: auto-phrase;
+}
+
+.mini-approval__input pre {
+  margin: 0;
+  padding: 5px 7px;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
@@ -156,24 +309,61 @@
   background: var(--bg-input);
   border: 1px solid var(--line);
   border-radius: var(--radius-s);
-  display: block;
-  max-height: 9em;
-  overflow: auto;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  text-wrap: pretty;
+  tab-size: 2;
+}
+
+.mini-approval__summary:has(.mini-approval__filename) {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+}
+
+.mini-approval__line {
+  display: inline-block;
+  vertical-align: top;
+  width: 100%;
+  min-height: 1.5em;
+  padding-left: 1.5em;
+  text-indent: -1.5em;
+  /* 整形のために -c などの短い引数が記号の直後で分割されるのを避ける。 */
+  text-wrap: wrap;
+}
+
+.mini-approval__filename {
+  font-size: 13px;
+  color: var(--fg-strong);
+}
+
+.mini-approval__directory {
+  color: var(--fg-muted);
+}
+
+.mini-approval__input p,
+.mini-approval__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
   white-space: pre-wrap;
 }
 
-.mini-approval__target {
-  margin: 0;
-  font-size: 12px;
-  color: var(--fg-faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.mini-approval__input .mini-approval__target { margin-top: 3px; }
+
+.mini-approval__hint {
+  margin-top: 4px;
 }
 
-.mini-approval__detail {
-  margin-top: 4px;
+.mini-approval__plan { text-wrap: pretty; word-break: auto-phrase; }
+.mini-approval__plan span { color: var(--fg-muted); margin-right: 6px; }
+.mini-approval__input .mini-approval__why {
+  color: var(--fg);
+}
+
+.mini-approval__input :is(.mini-approval__relation, .mini-approval__scope) {
+  color: var(--fg);
+  font-weight: 600;
 }
 
 .mini-approval__detail summary {
@@ -188,27 +378,71 @@
 }
 
 .mini-approval__detail pre {
-  margin: 4px 0 0;
-  max-height: 120px;
-  max-width: 276px;
-  overflow: auto;
-  padding: 6px 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--fg-muted);
-  white-space: pre-wrap;
-  word-break: break-all;
-  background: var(--bg-input);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-s);
+  margin-top: 4px;
 }
+
+/* Git は説明と原文を同じ行高にし、枠線と内外の余白を合わせて上下各1行にする。
+   折り返し数が変わっても、先頭と末尾のどちらから読んでも行の途中で切れない。 */
+.mini-approval__input--git {
+  line-height: 20px;
+  max-height: 16lh;
+}
+/* 依頼の原文を閉じている間は仕事名の横に置き、開いた本文は幅いっぱいで読む。 */
+.mini-approval__input--git > div {
+  row-gap: 0;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-auto-flow: dense;
+}
+.mini-approval__input--git > div > * { grid-column: 1 / -1; }
+.mini-approval__input--git .mini-approval__detail:not([open]) { grid-column: 2; }
+.mini-approval__input--git .mini-approval__detail:not([open]) + .mini-approval__target { grid-column: 1; }
+.mini-approval__input--git .mini-approval__detail summary {
+  display: flex;
+  margin-inline: auto 4px; /* キーボードフォーカスの外枠を表示領域に収める。 */
+}
+.mini-approval__input--git .mini-approval__target { margin-top: 0; }
+.mini-approval__input--git pre {
+  line-height: inherit;
+  margin-block: 10px;
+  padding-block: 9px;
+}
+.mini-approval__input--git .mini-approval__line { min-height: 1lh; }
+
+.mini-approval__read {
+  padding-top: 7px;
+  margin-top: 3px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.mini-approval__read label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.mini-approval__read input { margin: 0; }
+.mini-approval__input .mini-approval__read p { margin-top: 4px; text-wrap: balance; word-break: auto-phrase; }
+.mini-approval__input .mini-approval__scope { color: var(--fg); text-wrap: balance; }
+.mini-approval:has(.mini-approval__read) .mini-approval__actions .btn { padding-inline: 6px; min-height: 28px; }
+@media (prefers-reduced-motion: no-preference) {
+  .mini-approval__read p { animation: show-read-scope 140ms ease-out; }
+  @keyframes show-read-scope { from { translate: 0 -3px; } }
+}
+
+.mini-approval__compare {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  text-wrap: balance;
+  word-break: auto-phrase;
+  cursor: pointer;
+}
+.mini-approval__compare input { margin: 3px 0 0; flex: none; }
 
 .mini-approval__reason {
   user-select: text;
   -webkit-user-select: text;
-  flex: 1;
+  flex: 0 0 100%;
   min-width: 0;
-  padding: 3px 6px;
+  padding: 5px 7px;
+  resize: none;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-s);
   background: var(--bg-input);
@@ -218,6 +452,7 @@
 
 .mini-approval__actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 4px;
   margin-top: 8px;
@@ -277,6 +512,7 @@
     animation: none;
   }
   .mini-grip,
+  .mini-open-ticket,
   .mini-mark {
     transition: none;
   }

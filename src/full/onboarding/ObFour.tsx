@@ -34,20 +34,27 @@ function interval({ workflow }: Personalization, catalog: Catalog): string {
   return `${value(timer, every)}${unit.kind.options.find(([v]) => v === chosen)?.[1] ?? ""}ごと`;
 }
 
-/** 4つの今の内容を、1行ずつにまとめる。
- * 自走方針は行を数えるので、空（既定を使う）の時は、呼ぶ側で既定の文に置き換えてから渡す */
+/** 自走方針の冒頭をそのまま示す。長い文を途中で切ると条件や否定を落とすので、用途を示す。 */
+function policySummary(text: string) {
+  const lines = linesIn(text);
+  const first = lines[0]?.replace(/^(?:[-*]|#+)\s+/, "");
+  if (!first) return "既定の内容";
+  if (first.length > 60) return "実行役に任せる作業と、事前に確認する条件";
+  return lines.length === 1 ? first : `${first}  ほか${lines.length - 1}項目`;
+}
+
+/** 4つの今の内容を、1行ずつにまとめる。 */
 export function fourSummary(p: Personalization, catalog: Catalog): [string, string, string, string] {
   const profile = linesIn(p.settings.workProfile);
   const body = profile.filter((l) => !l.startsWith("#"));
   const at = profile.indexOf("## 役割");
   const role = at < 0 ? undefined : profile[at + 1];
-  const policy = linesIn(p.settings.autoPrompts.autonomy).length;
   const stopped = p.workflow.nodes.filter((n) => !n.enabled).length;
   const rules = p.settings.phaseRules;
   const items = rules.reduce((n, r) => n + r.acceptance.filter((a) => a.enabled).length, 0);
   return [
     (role && !role.startsWith("#") ? role : body[0]) ?? "未記入",
-    policy ? `${policy}項目` : "既定の内容",
+    policySummary(p.settings.autoPrompts.autonomy),
     [interval(p, catalog), stopped ? `止めたステップ ${stopped}つ` : "全部のステップが有効"].filter(Boolean).join(" · "),
     `${rules.length}つの段階 · 受け入れ要件 ${items}項目`,
   ];

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import defaultAutonomy from "../../../src-tauri/src/autonomy.txt?raw";
 import ObDoc from "./ObDoc";
 import type { Change, ObDocProps } from "./types";
 
@@ -25,7 +26,7 @@ function doc(over: Partial<ObDocProps> = {}) {
   return { props, onAnswer: props.onAnswer, show: (next: Partial<ObDocProps>) => view.rerender(<ObDoc {...props} {...next} />) };
 }
 /** 見出しの節 */
-const sec = (heading: string) => screen.getByText(heading).closest(".ob-sec") as HTMLElement;
+const sec = (heading: string) => screen.getByText(heading.replace(/^## /, "")).closest(".ob-sec") as HTMLElement;
 /** 聞いている場所に1行書く */
 function write(field: HTMLElement, line: string) {
   const row = document.createElement("div");
@@ -38,8 +39,11 @@ describe("業務の説明の文書", () => {
   it("未記入なら、5つの節に例文を出し、保存済みとは言わない", () => {
     doc();
     const region = screen.getByRole("region", { name: "業務の説明" });
-    expect(within(region).getByRole("heading", { name: "業務の説明（work_profile）" })).toBeInTheDocument();
-    expect(within(region).getAllByText("例文")).toHaveLength(5);
+    expect(within(region).getByRole("heading", { name: "業務の説明" })).toBeInTheDocument();
+    expect(within(region).getByText("記入例")).toBeInTheDocument();
+    expect(region.querySelectorAll(".ob-line.is-ghost")).toHaveLength(5);
+    expect(within(region).queryByText("例文")).toBeNull();
+    expect(within(region).queryByRole("button")).toBeNull();
     expect(sec("## 役割")).toHaveTextContent("Web サービスを開発するエンジニア");
     expect(sec("## 作業ディレクトリ")).toHaveTextContent("/Users/me/project/app");
     expect(sec("## 役割").querySelector(".ob-line")).toHaveClass("is-ghost");
@@ -95,7 +99,7 @@ describe("業務の説明の文書", () => {
 
     expect(sec("## ルーチン").querySelector(".ob-mark")).toBeNull();
     expect(sec("## ルーチン")).toHaveClass("ob-dim");
-    expect(screen.getByRole("heading", { name: "業務の説明（work_profile）" })).toHaveClass("ob-dim");
+    expect(screen.getByRole("heading", { name: "業務の説明" })).toHaveClass("ob-dim");
   });
 
   it("前の手番で書いた節は、次の節を書く時に書き直さない", () => {
@@ -161,7 +165,7 @@ describe("業務の説明の文書", () => {
     const { onAnswer, show } = doc({ askSection: "## 役割" });
     const field = screen.getByRole("textbox", { name: "役割に書く" });
     write(field, "注文 API の開発");
-    fireEvent.blur(field, { relatedTarget: screen.getByRole("button", { name: "業務の説明を保存" }) });
+    fireEvent.blur(field, { relatedTarget: document.createElement("button") });
     expect(onAnswer).not.toHaveBeenCalled();
 
     show({ text: ROLE, askSection: undefined });
@@ -189,10 +193,25 @@ describe("業務の説明の文書", () => {
 });
 
 describe("自走方針の文書", () => {
+  it("既定の要点から実行役に渡す全文を確認できる。保存済みの方針には要点を出さない", () => {
+    const { show } = doc({ kind: "policy", defaults: { autonomy: defaultAutonomy } });
+    expect(screen.getByText("人が判断する").nextElementSibling).toHaveTextContent("PR の承認");
+    expect(screen.getByText("実行役に任せる").nextElementSibling).toHaveTextContent("PR の作成");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "方針の全文" }));
+    expect([...screen.getByRole("textbox").querySelectorAll(".ob-line")].map((line) => line.textContent)).toEqual(defaultAutonomy.trim().split(/\r?\n/));
+    fireEvent.click(screen.getByRole("button", { name: "要点に戻る" }));
+    show({ text: "PR を作る前に必ず相談する。" });
+    expect(screen.queryByText("実行役に任せる")).toBeNull();
+    expect(screen.getByRole("textbox")).toHaveTextContent("PR を作る前に必ず相談する。");
+  });
+
   it("保存された方針が空なら既定の文を行ごとに出し、聞いていない間は書けない", () => {
     doc({ kind: "policy" });
     const region = screen.getByRole("region", { name: "実行役の自走方針" });
-    expect(within(region).getByText(/^バックグラウンド・Claude Desktop の実行役に共通で渡す方針/)).toBeInTheDocument();
+    expect(within(region).getByRole("heading", { name: "既定の自走方針" })).toBeInTheDocument();
+    expect(region).toHaveTextContent("操作ごとの承認設定は変わりません");
+    expect(within(region).queryByRole("button")).toBeNull();
     const box = within(region).getByRole("textbox", { name: "実行役の自走方針のプロンプト" });
     expect([...box.querySelectorAll(".ob-line")].map((l) => l.textContent)).toEqual(DEFAULTS.autonomy.split("\n"));
     expect(box).toHaveAttribute("aria-readonly", "true");

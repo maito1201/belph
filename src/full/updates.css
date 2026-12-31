@@ -1,0 +1,94 @@
+/* 通常の看板と同じスクロール領域。絞り込み後に残った列だけで幅を分ける。 */
+.has-composer .board-content .board-updates[open] {
+  max-width: none;
+  margin-inline: 0;
+}
+.has-composer .board-updates[open] .update-list {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: clamp(8px, 1vw, 16px);
+  align-items: start;
+}
+.has-composer .update-column {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+/* 再開予約は、キーボードで辿る順では最後。横位置は通常の看板の実行中と揃える。 */
+.has-composer .update-column:has([data-state="blocked"], [data-state="done"], [data-state="dropped"]) { order: 1; }
+.has-composer .update-lane {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.update-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.5;
+  margin: 0;
+  min-height: 36px;
+  padding-inline: 3px;
+  border-bottom: 1px solid var(--line);
+}
+.update-heading svg { flex: none; }
+.update-heading .num {
+  font-size: 13px;
+  color: var(--fg-muted);
+  font-weight: 500;
+}
+.update-lane[data-state="needs_you"] .update-heading {
+  border-bottom-color: color-mix(in srgb, var(--st-needs) 58%, var(--line));
+  color: var(--fg-strong);
+}
+.update-lane[data-state="needs_you"] .update-heading .num { color: var(--st-needs); }
+.has-composer .update-lane .update-row {
+  overflow-wrap: anywhere;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.has-composer .update-lane .update-ticket { border-radius: inherit; }
+.has-composer .update-lane .update-row:has(.update-ticket:is(:hover,:focus-visible)) {
+  background: var(--bg-raised);
+  border-color: var(--line-strong);
+}
+.has-composer .update-lane .update-ticket:hover { background: transparent; }
+.has-composer .update-lane[data-state="needs_you"] .update-ticket strong {
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.has-composer .update-ticket .update-state[data-heading] { display: none; }
+.has-composer .update-lane .update-ticket .update-state { font-size: 12px; }
+.has-composer .board-updates[open] footer {
+  margin-top: 8px;
+  border: 0;
+  padding: 4px 0;
+}
+.has-composer .update-lane .update-ticket {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 10px;
+}
+.has-composer .update-lane .update-ticket .update-state { text-align: left; }
+@container (min-width: 390px) {
+  .has-composer .update-lane .update-ticket { grid-template-columns: minmax(0, 1fr) fit-content(42%); }
+  .has-composer .update-lane .update-ticket .update-state { text-align: right; }
+  .has-composer .update-lane .resume-timing span { flex-basis: auto; margin-right: auto; }
+}
+@media (max-height: 650px) {
+  .has-composer .board-updates[open] > summary { padding-block: 4px; }
+  .has-composer .board-updates[open] .update-filter { padding-block: 4px 8px; }
+  .has-composer .update-lane { gap: 6px; }
+  .has-composer .update-heading { min-height: 28px; }
+  .has-composer .update-lane .update-ticket { padding-block: 7px; gap: 2px 8px; }
+  .has-composer .update-lane .resume-together { padding: 8px 12px; }
+}
+/* 詳細を開いたときは仕事を切り替えるための一列に戻し、各行に状態を表示。 */
+.has-ticket .update-heading { display: none; }

@@ -1,5 +1,43 @@
 import assert from "node:assert/strict";
 
+// 画面が出た瞬間と撮影直前を両方見る。撮影時に演出を完了させても、
+// 新しく操作できる項目を親のフェードや前画面が隠していた事実は残す。
+export function watchOpening(selector) {
+  const issues = new Set();
+  function inspectEntry() {
+    const nodes = document.querySelectorAll(selector);
+    if (!nodes.length) return;
+    observer.disconnect();
+    // View Transition の画像が上に残っている間、DOM 上のボタン自体は不透明になり得る。
+    for (const animation of document.getAnimations()) {
+      const layer = animation.effect?.pseudoElement;
+      if (layer?.startsWith("::view-transition-")) issues.add("画面の切り替え中に操作が有効 " + layer);
+    }
+    for (const node of nodes) {
+      const label = node.id || node.querySelector("h3")?.textContent || selector;
+      let opacity = 1;
+      for (let el = node; el; el = el.parentElement) {
+        opacity *= Number(getComputedStyle(el).opacity);
+        for (const animation of el.getAnimations()) {
+          const effect = animation.effect;
+          if (effect.getTiming().delay > 0 || effect.getKeyframes().some(f => Number(f.opacity) < 0.99)) {
+            issues.add("初期表示を待たせる演出 " + label);
+          }
+        }
+      }
+      if (opacity < 0.99 || !node.checkVisibility({visibilityProperty:true, opacityProperty:true})) {
+        issues.add("初期表示で不透明度不足 " + label);
+      }
+    }
+  }
+  const observer = new MutationObserver(inspectEntry);
+  observer.observe(document.body, {childList:true, subtree:true});
+  window.openingIssues = () => {
+    inspectEntry();
+    return [...issues];
+  };
+}
+
 // Playwright の page.evaluate で描画済みの文字を測る。幅の比較だけでは行数制限・重なりを検出できない。
 export function inspect() {
   const issues = new Set();
@@ -7,6 +45,8 @@ export function inspect() {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const visible = new Map();
   const range = document.createRange();
+  const graphemes = new Intl.Segmenter("ja", { granularity: "grapheme" });
+  const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/u;
   const rects = [];
   const id = el => el.tagName.toLowerCase() + (el.classList.length ? "." + el.classList[0] : "");
   const important = "h1,h2,h3,h4,button,summary,legend,.drawer-focus-text,.tcard-title,.tcard-focus-text,.prv-row-title,.prv-detail-pr-title,.prv-request strong,.wf-node-title,.dev-row-title,.dev-row-line,.mini-title,.mini-text,.ob-line";
@@ -17,6 +57,38 @@ export function inspect() {
     const box = { css, r, clipsX: /hidden|clip/.test(css.overflowX), clipsY: /hidden|clip/.test(css.overflowY) };
     visible.set(el,box);
     return box;
+  }
+  // 横書きが幅不足で1文字ずつ縦に積まれても、枠には収まる。行数や全体の
+  // 平均文字数では、文の途中だけ狭まる場合や複数語の自然な折り返しを区別できない。
+  function stackedJapanese(text, css) {
+    const explicitBreaks = /^(pre|pre-line|pre-wrap|break-spaces)$/.test(css.whiteSpace);
+    let top = null, single = false, run = 0;
+    function endLine() {
+      run = single ? run + 1 : 0;
+      return run >= 4;
+    }
+    for (const { segment, index } of graphemes.segment(text.data)) {
+      if (explicitBreaks && /[\r\n]/.test(segment)) {
+        if (endLine()) return true;
+        top = null;
+        single = false;
+        run = 0;
+        continue;
+      }
+      if (!segment.trim()) continue;
+      range.setStart(text, index);
+      range.setEnd(text, index + segment.length);
+      const box = range.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      if (top === null || Math.abs(box.top - top) > 1) {
+        if (endLine()) return true;
+        top = box.top;
+        single = japanese.test(segment);
+      } else {
+        single = false;
+      }
+    }
+    return endLine();
   }
   const colors = new Map();
   const brush = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
@@ -70,6 +142,8 @@ export function inspect() {
     const lines = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
     if (!lines.length) continue;
     if (/[\uFFFD\u25A1]/u.test(value)) report("代替文字");
+    if (lines.length >= 4 && value.length >= 4 && css.writingMode === "horizontal-tb" &&
+        japanese.test(value) && stackedJapanese(text, css)) report("日本語が1文字ずつ4行以上");
     const primary = el.closest(important);
     const scale = ancestors.reduce((z, p) => {
       const transform = info(p).css.transform;
@@ -101,6 +175,21 @@ export function inspect() {
         const outsideY = line.top < r.top-3 || line.bottom > r.bottom+3;
         if (outsideX && clipsX && !scrollX) report("横欠け@" + id(p));
         if (outsideY && clipsY && !scrollY) report("縦欠け@" + id(p));
+        // 列自身のスクロールと看板全体の両方で、実際に描かれる境界を検査する。
+        const development = p.matches("[data-view=dev] .board");
+        if ((development || p.matches("[data-view=board] .board, .has-composer .board-content .bcol-body")) && r.height > 0) {
+          const view = development ? "開発一覧" : "仕事一覧";
+          const inset = c.clipPath.match(/^inset\(([^)]+)\)$/)?.[1].split(" ").map(parseFloat);
+          const y1 = r.top + (inset?.[0] ?? 0);
+          const y2 = r.bottom - (inset?.[2] ?? inset?.[0] ?? 0);
+          if (bottom > top && line.top < y1 - 1 && line.bottom > y1 + 1) report(view + "の先頭行が欠けている");
+          if (bottom > top && line.top < y2 - 1 && line.bottom > y2 + 1) report(view + "の末尾行が欠けている");
+          if (inset) {
+            if (y1 - r.top > 40 || r.bottom - y2 > 40 || y1 >= y2) report(view + "の表示範囲が狭すぎる");
+            top = Math.max(top,y1);
+            bottom = Math.min(bottom,y2);
+          }
+        }
         if (c.overflowX === "auto" || c.overflowX === "scroll") scrollX = true;
         if (c.overflowY === "auto" || c.overflowY === "scroll") scrollY = true;
         if (c.overflowX !== "visible") {
@@ -183,6 +272,12 @@ export async function verifyInspector(context) {
   <select style="width:32px"><option>表示が切れている選択肢</option></select>
   <input style="height:4px" placeholder="低い入力欄">
   <div style="background:#111;color:#222">暗い文字</div>
+  <div class="has-ticket" data-view="board"><div class="board" style="overflow:auto;height:38px">
+    <div style="transform:translateY(-9px)">先頭行が欠けた仕事</div></div></div>
+  <div data-view="dev"><div class="board" style="overflow:auto;height:12px">
+    <div style="font:16px/22px sans-serif">開発の未達理由</div></div></div>
+  <div data-view="board"><div class="board" style="overflow:auto;height:12px">
+    <div style="font:16px/22px sans-serif">末尾行が欠けた仕事</div></div></div>
   <div>\uFFFD</div>
   <div style="width:24px;overflow:hidden;white-space:nowrap">読めない文字</div>
   <div style="height:16px;overflow:hidden">検査<br>二行目</div>
@@ -192,8 +287,66 @@ export async function verifyInspector(context) {
     src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='64' height='32'/%3E%3C/svg%3E">
   <div style="position:absolute;top:250px">重なる文字列</div><div style="position:absolute;top:250px">読めない文字</div>`);
   const found = await page.evaluate(inspect);
-  for (const issue of ["横欠け","縦欠け","重なり","末尾一文字","極小文字","低コントラスト","画像重なり","代替文字","入力欄横欠け","入力欄縦欠け"]) {
+  for (const issue of ["開発一覧の末尾行が欠けている","仕事一覧の先頭行が欠けている","仕事一覧の末尾行が欠けている","横欠け","縦欠け","重なり","末尾一文字","極小文字","低コントラスト","画像重なり","代替文字","入力欄横欠け","入力欄縦欠け"]) {
     assert.ok(found.some(entry => entry.startsWith(issue)), "検査器が不具合を見逃しました " + issue + " " + found.join());
+  }
+  // 外側の画面に収まっていても、個別の列で文字が切れたら失敗する。
+  await page.setContent(`<div class="has-composer"><div class="board-content">
+    <div class="bcol-body" style="overflow:auto;height:41px;clip-path:inset(11px 0 9px);font:16px/22px sans-serif">
+      <div>列の上端</div><div>列の下端</div>
+    </div></div></div>`);
+  const lane = await page.evaluate(inspect);
+  for (const [edge,word] of [["先頭","上端"],["末尾","下端"]]) {
+    assert.ok(lane.some(entry => entry.startsWith("仕事一覧の" + edge + "行が欠けている") && entry.includes(word)),
+      "列の中で欠けた文字を見逃した " + word);
+  }
+  await page.setContent(`<style>
+    body { display:flex; align-items:start; gap:32px; font:16px/22px sans-serif; }
+    div { width:1em; word-break:break-all; }
+    .partial { padding-left:5em; text-indent:-5em; }
+    .words { width:2.2em; }
+    .manual, .mixed { white-space:pre-wrap; }
+    .vertical { writing-mode:vertical-rl; height:8em; width:auto; }
+  </style>
+  <div class="stack">未保存の変更があります</div>
+  <div class="partial">予約注文の変更を確認する</div>
+  <div class="mixed">確認\n注文の変更</div>
+  <div class="spaces">注 文 集 計</div>
+  <div class="words">注文 集計 確認 完了</div>
+  <div class="manual">注\n文\n集計\n確\n認</div>
+  <div>注<br>文<br>集<br>計</div>
+  <div class="vertical">注文を集計する</div>
+  <div>未保存</div>`);
+  assert.deepEqual(await page.evaluate(inspect), [
+    "日本語が1文字ずつ4行以上 div.stack「未保存の変更があります」",
+    "日本語が1文字ずつ4行以上 div.partial「予約注文の変更を確認する」",
+    "日本語が1文字ずつ4行以上 div.mixed「確認\n注文の変更」",
+    "日本語が1文字ずつ4行以上 div.spaces「注 文 集 計」",
+  ]);
+  await page.evaluate(watchOpening, ".choice");
+  await page.evaluate(() => {
+    document.body.innerHTML = `<style>@keyframes reveal {from {opacity:0} to {opacity:1}}</style>
+      <div style="opacity:.3"><div><button id="dim" class="choice">設定</button></div></div>
+      <div style="opacity:.994"><div style="opacity:.994"><button id="nested" class="choice">実行役</button></div></div>
+      <div style="animation:reveal .2s .1s"><button id="late" class="choice">段階</button></div>
+      <div><button id="clear" class="choice">方針</button></div>`;
+  });
+  const opening = await page.evaluate(() => {
+    for (const animation of document.getAnimations()) animation.finish();
+    for (const el of document.querySelectorAll("div")) el.style.opacity = "1";
+    return window.openingIssues();
+  });
+  assert.deepEqual(opening, ["初期表示で不透明度不足 dim", "初期表示で不透明度不足 nested", "初期表示を待たせる演出 late"]);
+  if (await page.evaluate(() => !!document.startViewTransition)) {
+    await page.addStyleTag({content:"::view-transition-new(root) {animation:reveal 1s 1s both}"});
+    const covered = await page.evaluate(async () => {
+      const transition = document.startViewTransition(() => {});
+      await transition.ready;
+      const errors = window.openingIssues();
+      transition.skipTransition();
+      return errors;
+    });
+    assert.ok(covered.some(issue => issue.endsWith("::view-transition-new(root)")), "前画面との重なりを見逃しました");
   }
   await page.close();
 }

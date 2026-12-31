@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import {
   ArrowRightLeft,
   Check,
   CircleCheck,
+  Clock3,
   CircleDot,
   Dot,
   ExternalLink,
@@ -25,31 +26,41 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { BelphClient } from "../api/client";
-import ApprovalCard from "./ApprovalCard";
+import { ApprovalQueue } from "./ApprovalCard";
 import type { Approval, PhaseRule, Task, TaskDiff, TaskEvent } from "../api/types";
+import { ApprovalHistory, revealHistory, visibleOperations } from "./ApprovalHistory";
 import { StatusIcon } from "../components/icons";
-import { buildBoard, runningFocus, planRequest, verificationConcern, blockerReason, errorText, EXECUTOR_BADGE, formatDue, formatTime, sourceInfo, STATUS_LABEL } from "./board";
-import { SOURCE_FIX, SOURCE_GATE, stageInfo, type DevRow, type StageCell } from "./dev";
-import TaskBrief, { CheckDetails, eventLabel, guidance, hasCheckDetails, hasUnreadRange, MessageText, PhaseCheck, WorkerPlan } from "./TaskBrief";
+import { scheduledResume, type ResumeWindow } from "../lib/rateLimit";
+import { QuoteAction, useSelectedText } from "./QuoteAction";
+import { needsFileReview } from "../lib/overview";
+import { completionFile, resultParts, providerPause, retrySchedule, buildBoard, runningFocus, planRequest, verificationConcern, blockerReason, errorText, EXECUTOR_BADGE, formatDue, formatTime, sourceInfo, STATUS_LABEL } from "./board";
+import { SOURCE_FIX, SOURCE_GATE, stageInfo, type DevRow, type PrInfo, type StageCell } from "./dev";
+import TaskBrief, { FileOutcome, CheckDetails, DeliveryIssues, eventLabel, guidance, hasCheckDetails, hasUnreadRange, MessageText, PhaseCheck } from "./TaskBrief";
 import PhaseRulesEditor from "./PhaseRulesEditor";
 import StageChecks, { CELL_LABEL, cellTone } from "./StageChecks";
+import { useFinishedDraft, useReviewDraft } from "./ReplyDrafts";
+import { useReadAccess } from "./useReadAccess";
 import { useAction } from "./useAction";
 import { DIFF_STATUS_LABEL } from "./diff";
 import DiffReview from "./DiffReview";
 import { useTaskDiff } from "./useTaskDiff";
+import { useTaskWorkspace, WorkspaceLocation } from "./TaskWorkspace";
 import "./drawer.css";
 import "./diff.css";
 
 export interface TaskDrawerProps {
+  resumeWindow?: ResumeWindow;
+  lateReset?: number;
   pstack: boolean;
   autopilot: boolean;
   waitReason?: string;
+  waitingForWorkspace?: boolean;
   handled: boolean;
   task: Task;
   client: BelphClient;
   onClose(): void;
-  /** 「アシスタントに相談」: チャット入力欄に #id を入れる */
-  onConsult(id: number): void;
+  onConsult(id: number, text?: string): void;
+  consultDraft?: { text: string; sending?: boolean };
   /** このタスクで判断を待っている操作 */
   approvals?: Approval[];
   /** 段階の型（設定）。この仕事の段階を編集する時に、型から足すのに使う */
@@ -104,8 +115,7 @@ function toolDuration(ev: TaskEvent) {
 
 function ActivityTimeline({ events }: { events: TaskEvent[] }) {
   const [issuesOnly, setIssuesOnly] = useState(false);
-  const paired = new Set(events.map(e => e.toolStartId).filter(id => id != null));
-  const rows = events.filter(e => e.kind !== "tool" || !paired.has(e.id)).reverse();
+  const rows = visibleOperations(events);
   const issues = rows.filter(e => e.kind === "tool_failed" || e.kind === "tool_cancelled");
   const filtered = issuesOnly && issues.length > 0;
   return <>
@@ -120,17 +130,50 @@ function ActivityTimeline({ events }: { events: TaskEvent[] }) {
         return (
           <li key={ev.id} className={`ev ev-${ev.kind}`}>
             <Icon className="ev-icon" width={14} height={14} aria-hidden="true" />
-            <span className="ev-text">{eventLabel(ev.kind)}{stripEmoji(ev.text)}
+            {ev.kind === "approval" && ev.approval && ev.approval.taskId === ev.taskId && ev.approvalDecision != null
+              ? <ApprovalHistory approval={ev.approval} decision={ev.approvalDecision} text={ev.text} />
+              : <span className="ev-text">{eventLabel(ev.kind)}{stripEmoji(ev.text)}
               {duration && ev.toolStartedAt && <small className="ev-duration num">
                 {formatTime(ev.toolStartedAt)} 開始 · {duration}
               </small>}
-            </span>
+            </span>}
             <time className="ev-time num" dateTime={ev.at}>{formatTime(ev.at)}</time>
           </li>
         );
       })}
     </ol>
   </>;
+}
+
+function PreMergeReview({ pr, report, open, busy, onQuote }: {
+  pr: PrInfo; report: string; open: () => void; busy: boolean; onQuote?: (text: string) => void;
+}) {
+  const root = useRef<HTMLElement>(null);
+  const picked = useSelectedText(root, !!onQuote);
+  return <section ref={root} className="drawer-focus pre-merge result-report" aria-label={pr.unconfirmed ? "レビュー完了" : "マージ前の確認"}>
+    <div className="pre-merge-head">
+      <strong>{pr.unconfirmed ? "レビュー完了" : "マージ前に確認"}</strong>
+      {!pr.unconfirmed && pr.head && <code>head {pr.head}</code>}
+      {!pr.unconfirmed && <button type="button" className="btn btn-s btn-primary" disabled={busy} onClick={open}>
+        PR を開く <ExternalLink aria-hidden="true" />
+      </button>}
+    </div>
+    {pr.unconfirmed && <p className="drawer-focus-text">今回の変更に対するレビュー項目は未確認です。</p>}
+    {pr.preMerge.map(item => {
+      const request = item.fix || item.evidence || item.title;
+      return <div key={item.id}>
+        <MessageText text={request} className="drawer-focus-text" />
+        {item.evidence && item.evidence !== request && <dl className="brief-facts">
+          <dt>根拠</dt><dd><MessageText text={item.evidence} /></dd>
+        </dl>}
+      </div>;
+    })}
+    <details className="brief-long result-body">
+      <summary>レビュー報告の原文</summary>
+      <p data-quote-source="result">{report}</p>
+    </details>
+    {picked && onQuote && <QuoteAction picked={picked} label="引用して相談" onPick={onQuote} />}
+  </section>;
 }
 
 /** 状態ごとに一番見るべき情報（カードと同じ対応） */
@@ -143,12 +186,28 @@ function focusOf(task: Task): { label: string; text: string; mono?: boolean } | 
     case "running":
       return runningFocus(task);
     case "done":
-      return task.result || task.statusLine ? { label: task.result ? "結果" : "最後の報告", text: task.result || task.statusLine } : null;
+      return task.result || task.statusLine ? { label: task.completedFeedback ? "実行役の完了報告" : task.result ? "結果" : "最後の報告", text: task.result || task.statusLine } : null;
     case "dropped":
       return task.result || task.statusLine ? { label: "取りやめ", text: task.result || task.statusLine } : null;
     default:
       return null;
   }
+}
+
+/** 一覧で読んだ結論を同じ位置に保ち、根拠の一部を選択すれば同じ仕事の相談に移せる。 */
+function ResultText({ text, onQuote }: { text: string; onQuote?: (text: string) => void }) {
+  const { lead, body } = resultParts(text);
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const picked = useSelectedText(root, !!onQuote);
+  return <div className="result-report" ref={root}>
+    {lead && <p className="drawer-focus-text" data-quote-source="result" data-dense={lead.length > 64 || undefined}>{lead}</p>}
+    {body && <details className="brief-long result-body" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary onClick={e => { e.preventDefault(); setOpen(value => !value); }}>{open ? (lead ? "続きを閉じる" : "報告を閉じる") : lead ? "報告の続きを読む" : `報告を読む（${Array.from(body).length}文字）`}</summary>
+      <p data-quote-source="result">{body}</p>
+    </details>}
+    {picked && onQuote && <QuoteAction picked={picked} label="引用して相談" onPick={onQuote} />}
+  </div>;
 }
 
 function WatchHistory({ events }: { events: TaskEvent[] }) {
@@ -191,7 +250,7 @@ function StatusHistory({ task }: { task: Task }) {
   );
 }
 
-function DiffSummary({ diff, onOpen }: { diff: TaskDiff; onOpen(): void }) {
+function DiffSummary({ diff, onOpen, notes }: { diff: TaskDiff; notes?: string; onOpen(): void }) {
   const single = diff.files.length === 1 ? diff.files[0] : null;
   return (
     <section aria-label={diff.sharedWorktree ? "共有フォルダーの変更" : "変更したコード"}>
@@ -199,6 +258,7 @@ function DiffSummary({ diff, onOpen }: { diff: TaskDiff; onOpen(): void }) {
       <button type="button" className="drawer-diff-summary" onClick={onOpen}>
         <FileDiff size={15} aria-hidden="true" />
         <span>{diff.sharedWorktree ? "フォルダーの変更を確認" : "差分を確認"}</span>
+        {notes && <span className="drawer-comment-count">{notes}</span>}
         <span className="drawer-diff-name">{single ? single.path : `${diff.files.length} ファイル`}</span>
         {diff.additions > 0 && <span className="diff-add num">+{diff.additions}</span>}
         {diff.deletions > 0 && <span className="diff-del num">−{diff.deletions}</span>}
@@ -234,13 +294,17 @@ function ManualReview({ label, head, stage, fixId, busy, onCancel, onConfirm }: 
 
 export default function TaskDrawer({
   task,
+  resumeWindow,
+  lateReset,
   pstack,
   autopilot,
   waitReason,
+  waitingForWorkspace,
   handled,
   client,
   onClose,
   onConsult,
+  consultDraft,
   approvals: requests = [],
   library,
   row,
@@ -253,18 +317,33 @@ export default function TaskDrawer({
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const action = useAction();
   const body = useRef<HTMLDivElement>(null);
+  const planReturn = useRef<{ button: HTMLButtonElement; scrollTop: number } | null>(null);
+  const openPlan = (event: MouseEvent<HTMLButtonElement>) => {
+    planReturn.current = { button: event.currentTarget, scrollTop: body.current?.scrollTop ?? 0 };
+    setPlanning(true);
+  };
   const tools = useRef<HTMLDetailsElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const { expanded, close: closeAccess, button: accessButton, list: accessList } = useReadAccess(task, client, headingRef);
   // 一覧で確認した依頼と、詳細で最初に判断する操作を一致させる。
   const { approvals } = buildBoard([task], requests.filter(a => a.taskId === task.id));
-  const firstApprovalId = approvals[0]?.id;
+  const [openedApproval] = useState(approvals[0]?.id);
+  const awaitingApproval = approvals.length > 0;
   const [confirming, setConfirming] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const onOpenDiff = () => setReviewOpen(true);
-  const changes = useTaskDiff(client, task.id, JSON.stringify([task.activeRun, task.updatedAt, task.status]));
+  const review = useReviewDraft(task.id);
+  const { drafts, submitted, positions } = review.state;
+  const notes = drafts.length ? `下書き ${drafts.length}件` : submitted.length ? `コメント ${submitted.length}件` : undefined;
+  const onOpenDiff = () => {
+    if (!positions) review.change({ positions: new Map() });
+    setReviewOpen(true);
+  };
+  const approvalRevision = JSON.stringify(approvals.map(a => a.id));
+  const changes = useTaskDiff(client, task.id, JSON.stringify([task.activeRun, task.sessionId, task.updatedAt, task.status, approvalRevision]));
   const { diff, error: loadError, loading: diffLoading, refresh: refreshDiff } = changes;
+  const workspace = useTaskWorkspace(client, task, diff?.repoRoot ?? null, action.run, waitingForWorkspace);
 
-  const messageRevision = JSON.stringify([task.instructionQueue, task.pendingProgress, task.awaitingReplies,
+  const messageRevision = JSON.stringify([task.instructionQueue, task.sentFeedbackId, task.previousFeedbackId, task.completedFeedback, task.pendingProgress, task.awaitingReplies,
     task.unreadReplies, task.missedInstructions, task.uncertainInstructions]);
   const readRevision = task.readGrants?.map((g) => `${g.id}:${g.uses}`).join(",");
   // タスクが更新されたら履歴も取り直す（取り直す間は前の履歴を出しておく）
@@ -277,17 +356,32 @@ export default function TaskDrawer({
     return () => {
       alive = false;
     };
-  }, [client, task.id, task.updatedAt, task.queued, task.watchSample?.at, messageRevision, readRevision, revision]);
+  }, [client, task.id, task.updatedAt, task.resumeOnceAt, task.queued, task.watchSample?.at, messageRevision, readRevision, approvalRevision, revision]);
 
+  const question = !handled && !awaitingApproval && task.status === "needs_you" && !providerPause(task)
+    ? task.needs || task.statusLine : null;
   useLayoutEffect(() => {
-    // 別の承認の却下理由を入力中なら、その入力位置を保つ。
-    if (body.current?.contains(document.activeElement) && document.activeElement?.matches("input, textarea")) return;
+    if (body.current?.hidden) return;
+    // 同じ仕事の新しい質問は、履歴を読んでいるときも先頭から。入力中は選択・変換を保つ。
+    const typing = body.current?.contains(document.activeElement) && document.activeElement?.matches("input, textarea");
+    if (typing && !question) return;
     if (body.current) body.current.scrollTop = 0;
-    headingRef.current?.focus({ preventScroll: true });
-  }, [task.id, firstApprovalId]);
+    if (!typing && !document.activeElement?.closest(".read-grants, .read-toggle, dialog[open]")) headingRef.current?.focus({ preventScroll: true });
+  }, [task.id, awaitingApproval, task.resumeOnceAt, question]);
 
   useLayoutEffect(() => {
-    if (planning) body.current?.querySelector(".prc")?.scrollIntoView?.({ block: "start" });
+    if (planning || !planReturn.current || !body.current) return;
+    const { button, scrollTop } = planReturn.current;
+    planReturn.current = null;
+    // 着手条件を満たすと、元の「段階を決める」が消えることがある。
+    if (!button.isConnected) {
+      headingRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    const details = button.closest("details");
+    if (details) details.open = true;
+    body.current.scrollTop = scrollTop;
+    button.focus({ preventScroll: true });
   }, [planning]);
 
   useEffect(() => {
@@ -299,26 +393,41 @@ export default function TaskDrawer({
         tools.current.querySelector("summary")?.focus();
         return;
       }
-      if (confirming) setConfirming(null);
+      if (!planning && expanded) closeAccess();
+      else if (planning) setPlanning(false);
+      else if (confirming) setConfirming(null);
       else onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, confirming]);
+  }, [onClose, confirming, planning, expanded, closeAccess]);
 
   const history = loaded?.taskId === task.id ? loaded : null;
   const messageError = history && (history.error
     ? "アクティビティの取得に失敗しました: " + history.error
     : !hasUnreadRange(task, history.events) ? "返答が更新されました。未読の本文が揃っていません。"
+    : task.missedInstructions?.some(id => !history.events.some(e => e.id === id && e.kind === "missed_instruction"))
+      || task.uncertainInstructions?.some(id => !history.events.some(e => e.id === id && e.kind === "uncertain_instruction"))
+      ? "送信を確認する指示の本文を取得できません。"
     : task.instructionQueue?.some(q => !history.events.some(e => q.id === e.id && q.kind === e.kind && (q.revision ?? 0) === (e.revision ?? 0)))
       ? "最新の指示を取得できていません。" : null);
   const src = sourceInfo(task.source);
   const SrcIcon = src.icon;
   const exe = EXECUTOR_BADGE[task.executor];
   const ExeIcon = exe.icon;
-  const awaitingApproval = approvals.length > 0;
   const closed = task.status === "done" || task.status === "dropped";
-  const canOpenDesktop = task.sessionId && !task.sessionId.includes(":") && task.activeRun == null && !awaitingApproval;
+  const finished = useFinishedDraft(task.id);
+  const unsent = closed ? finished.text : undefined;
+  const [discarding, setDiscarding] = useState(false);
+  useLayoutEffect(() => {
+    // 入力欄が消えた直後、見出しにフォーカスが戻ってから下書きが届く場合もある。
+    if (!unsent || !body.current || body.current.hidden) return;
+    if (document.activeElement !== document.body && document.activeElement !== headingRef.current) return;
+    body.current.scrollTop = 0;
+    headingRef.current?.focus({ preventScroll:true });
+  }, [unsent]);
+  const once = !awaitingApproval && scheduledResume(task);
+  const canOpenDesktop = (closed || (!workspace.bound && !workspace.loading)) && !once && task.sessionId && !task.sessionId.includes(":") && task.activeRun == null && !awaitingApproval;
   const desktopAction = closed || (task.executor === "desktop" && task.status === "needs_you")
     ? "Claude Desktop で開く" : "Claude Desktop に引き継ぐ";
   const reviewGate = !awaitingApproval && !handled && task.source === SOURCE_GATE;
@@ -332,13 +441,15 @@ export default function TaskDrawer({
   if (confirming && confirming !== reviewKey) setConfirming(null);
   const reviewDecision = reviewGate && (task.status === "needs_you" || !!confirming);
   const canStop = task.status === "running" || task.queued || task.watch;
-  const displayStatus = awaitingApproval ? "needs_you" : handled ? "running" : task.status;
+  const reviewFile = needsFileReview(task);
+  const displayStatus = awaitingApproval || reviewFile ? "needs_you" : handled ? "running" : task.status;
   const { button, next } = guidance({ task, approval: awaitingApproval, autopilot, waitReason });
   const canReply = !!button;
-  const canFinish = !closed && !awaitingApproval && task.source !== SOURCE_GATE;
+  const focusReply = canReply ? () => jump("reply") : undefined;
+  const canFinish = !once && !closed && !awaitingApproval && task.source !== SOURCE_GATE;
   const manualFinish = canFinish && task.executor === "human";
   const ownTodo = manualFinish && task.status === "todo";
-  const deadline = task.due && formatDue(task.due);
+  const deadline = !closed && task.due && formatDue(task.due);
   const waiting = !awaitingApproval && (handled || task.status === "blocked" || task.status === "todo"
     || (task.status === "needs_you" && !!waitReason));
   const guidanceAbove = waiting && !!next;
@@ -359,11 +470,23 @@ export default function TaskDrawer({
     : task.executor === "human" ? "あなたの作業"
     : task.watch && !task.queued ? "監視状況"
     : task.status === "todo" ? "着手条件" : "再開条件";
+  const delivery = <DeliveryIssues task={task} events={history?.events ?? []} pstack={!!pstack}
+    busy={action.pending} focusReply={focusReply}
+    acknowledge={(eventId) => action.run(() => client.acknowledgeDeliveryIssue(task.id, eventId))} />;
   const request = planRequest(task);
   const selectPlan = request?.manual && !awaitingApproval && !handled && !reviewNote;
-  const reason = request ? { label: request.manual ? "着手条件" : "計画役からの質問", text: request.text } : focusOf(task);
+  const retry = !awaitingApproval && retrySchedule(task, autopilot, undefined, waitReason);
+  const reason = retry ? { label: "停止理由", text: retry.reason } : request ? { label: request.manual ? "着手条件" : "計画役からの質問", text: request.text } : focusOf(task);
   const todoWork = task.detail.trim() || (!task.queued && task.statusLine.trim());
+  const pause = !handled && !awaitingApproval && providerPause(task);
+  const lastEvent = history?.events[history.events.length - 1];
+  const reservationIssue = lastEvent && ["resume_failed", "resume_expired"].includes(lastEvent.kind) ? lastEvent : null;
+  const restoreWorkspace = workspace.missing && !awaitingApproval && !closed &&
+    (task.status === "blocked" || task.status === "todo" || !!pause);
   const focus = awaitingApproval ? null
+    : restoreWorkspace ? { label:"再開条件", text:"専用の作業場所を確認できません" }
+    : once && lateReset != null ? { label:"対応内容", text:"利用枠の更新前に予約が切れます" }
+    : pause ? { label:"対応内容", text:pause.title }
     : handled && next ? { label: owner, text: next }
     : ownTodo ? { label: "自分の担当", text: todoWork || "" }
     : task.status === "todo" ? { label: todoWork ? "作業内容" : owner, text: todoWork || next || task.title }
@@ -373,27 +496,52 @@ export default function TaskDrawer({
     ? task.activity
     : task.statusLine && task.statusLine !== focus?.text && task.status !== "done" ? task.statusLine : null;
   const sourceUrl = task.sourceUrl && /^https?:\/\//.test(task.sourceUrl) ? task.sourceUrl : null;
+  const beforeMerge = reviewGate && row?.gate?.id === task.id && (row.pr?.preMerge.length || row.pr?.unconfirmed) ? row.pr : null;
+  const file = !awaitingApproval && completionFile(task);
+  const conflict = file && file.conflict;
+  const canAskAgain = reviewFile && task.completedFeedback?.unresolvedRead && !unsent;
+  const outcome = file && <FileOutcome task={task} events={history?.events ?? []} busy={action.pending}
+    onRecheck={canAskAgain ? () => onConsult(task.id, consultDraft?.text ? undefined :
+      "ファイルを変更せず、現在の内容でこの報告を再確認してください。結果が異なる場合は、違いと根拠を教えてください。") : undefined}
+    drafting={!!consultDraft?.text} sending={consultDraft?.sending}
+    onReview={() => void action.run(() => client.acknowledgeFileDifference(task.id, file.id))} />;
+  // 読んでいた指示の照合結果が今届いたときに限り、その行へ視線を戻す。
+  const lastSent = useRef<{task: number; id?: number} | null>(null);
+  const comparedId = file ? file.id : null;
+  useLayoutEffect(() => {
+    const last = lastSent.current;
+    lastSent.current = task.status === "running"
+      ? { task:task.id, id:task.sentFeedbackId ?? task.previousFeedbackId } : null;
+    if (comparedId == null || last?.task !== task.id || last.id !== comparedId ||
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    body.current?.querySelector<HTMLElement>(".file-result strong")?.animate?.(
+      [{ backgroundColor:"color-mix(in srgb, currentColor 16%, transparent)" }, { backgroundColor:"transparent" }],
+      { id:"file-compared", duration:560, easing:"ease-out" });
+  }, [task.id, task.status, task.sentFeedbackId, task.previousFeedbackId, comparedId]);
+  const quoteResult = unsent || consultDraft?.sending ? undefined : (part: string) =>
+    onConsult(task.id, "完了報告からの引用\n" + part.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n");
 
   return (
     <>
     <aside className={`drawer drawer-${displayStatus}`} role="dialog" aria-label={`#${task.id} ${task.title} の詳細`}>
       <header className="drawer-head">
-        <span className="drawer-status">
-          <StatusIcon status={displayStatus} />
-          <span>{awaitingApproval ? "承認待ち" : handled ? "Belph が対応中" : STATUS_LABEL[task.status]}</span>
+        <span key={displayStatus} className="drawer-status">
+          {once ? <Clock3 size={14} aria-hidden="true" /> : <StatusIcon status={displayStatus} />}
+          <span>{awaitingApproval ? "承認待ち" : reviewFile ? "要確認" : lateReset != null ? "要対応" : pause ? "再開待ち" : retry ? retry.label : handled ? "Belph が対応中" : STATUS_LABEL[task.status]}</span>
           <span className="drawer-id mono">#{task.id}</span>
         </span>
         <h2 className="drawer-title" data-jump="summary" tabIndex={-1} ref={headingRef}>
           {task.title}
         </h2>
-        {(!reviewDecision || canOpenDesktop || canStop) && <details ref={tools} className="drawer-tools" onBlur={e => {
+        {!planning && accessButton}
+        {((!reviewDecision && !unsent && !canAskAgain) || canOpenDesktop || canStop) && <details ref={tools} className="drawer-tools" onBlur={e => {
           if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false;
         }}>
           <summary aria-label="チケットの操作" title="チケットの操作">•••</summary>
           <div className="drawer-actions" onClick={e => {
             if ((e.target as Element).closest("button") && tools.current) tools.current.open = false;
           }}>
-            {!reviewDecision && <button type="button" className="btn" onClick={() => onConsult(task.id)} aria-label="アシスタントに相談">
+            {!reviewDecision && !unsent && !canAskAgain && <button type="button" className="btn" onClick={() => onConsult(task.id)} aria-label="アシスタントに相談">
               <MessageSquare />
               アシスタントに相談
             </button>}
@@ -444,37 +592,92 @@ export default function TaskDrawer({
         </button>
       </header>
 
-      <div className="drawer-body" ref={body}>
-        {focus && (
+      {!planning && accessList}
+      <div className="drawer-body" ref={body} hidden={planning}>
+        {!awaitingApproval && delivery}
+        {conflict && outcome}
+        {beforeMerge && task.result && sourceUrl ? (
+          <PreMergeReview key={task.result} pr={beforeMerge} report={task.result} busy={action.pending} onQuote={quoteResult}
+            open={() => void action.run(() => client.openUrl(sourceUrl))} />
+        ) : focus && (
           <div className="drawer-focus">
             {(!handled || task.queued) && focus.label !== "対応内容" && <div className="drawer-focus-label">
               {focus.label}
               {ownTodo && deadline && <span className={deadline.urgent ? "drawer-due-urgent" : undefined}> · {deadline.text}</span>}
             </div>}
-            {focus.text && <MessageText key={focus.text} className={focus.mono ? "drawer-focus-text mono" : "drawer-focus-text"} text={focus.text} />}
+            {task.status === "done" && task.result && focus.text === task.result
+              ? <ResultText key={task.result} text={task.result} onQuote={quoteResult} />
+              : focus.text && <MessageText key={focus.text} className={focus.mono ? "drawer-focus-text mono" : "drawer-focus-text"} text={focus.text} />}
           </div>
         )}
-        {handled && reason && reason.text !== focus?.text && (
+        {!conflict && outcome}
+        {pause && (!restoreWorkspace || reservationIssue) && (reservationIssue ? <div role="status" className="pause-reason"><MessageText text={reservationIssue.text} /></div>
+          : <p className="pause-reason">{task.interruptedOnce ? pause.reason
+            : task.canScheduleResume && resumeWindow === "unknown"
+            ? "利用枠の更新時刻が不明なため、予約できません。"
+            : task.canScheduleResume && typeof resumeWindow === "number"
+            ? "利用枠の更新後に、この仕事だけ1回再開できます。"
+            : task.canScheduleResume
+            ? autopilot ? "再試行の予約はありません。" : "自動実行はオフのまま、この仕事だけ再開できます。"
+            : !autopilot ? "自動実行がオフのため、再試行の予約はありません。" : pause.reason}</p>)}
+        {once && <div className="resume-reservation" key={once}>
+          <span>{lateReset != null ? "予約期限 " + formatTime(new Date(Date.parse(once) + 3600000).toISOString())
+            + " · 利用枠の更新予定 " + formatTime(new Date(lateReset * 1000).toISOString())
+            : (waitReason ? formatTime(once) + " の再開予約" : "利用制限で停止中") + " · " + formatTime(new Date(Date.parse(once) + 3600000).toISOString()) + " で予約終了"}
+            {lateReset == null && !autopilot && !waitReason && " · 自動実行オフでも予約は有効"}</span>
+          {lateReset != null && <button type="button" className="btn btn-s btn-primary" disabled={action.pending}
+            onClick={() => void action.run(() => client.scheduleResumeOnce(task.id, task.updatedAt, lateReset, once))}>
+            {formatTime(new Date(lateReset * 1000).toISOString())} 以降に変更
+          </button>}
+          <button type="button" className={lateReset != null ? "link-btn" : "btn btn-s"} disabled={action.pending}
+            onClick={() => void action.run(() => client.cancelResumeOnce(task.id, once))}>予約を取り消す</button>
+        </div>}
+        {!once && retry && handled && waitReason && waitReason !== next && waitReason !== "自動再試行待ち" &&
+          <p className="retry-condition">{waitReason}</p>}
+        {!once && handled && reason && reason.text !== focus?.text && (
           <p className="drawer-line">{task.status === "blocked" ? "停止理由" : "検討中の質問"} · {reason.text}</p>
         )}
-        {selectPlan && (planning
-          ? <PhaseRulesEditor key={task.id} rules={stages} client={client} task={{ id: task.id, library }} onClose={() => setPlanning(false)} />
-          : <button type="button" className="btn btn-primary" onClick={() => setPlanning(true)}>段階を決める</button>)}
+        {selectPlan && <button type="button" className="btn btn-primary" onClick={openPlan}>段階を決める</button>}
         {!awaitingApproval && line && !focus && <p className="drawer-line">{line}</p>}
-        {guidanceAbove && next !== focus?.text && <div className="drawer-wait"><strong>{owner}</strong><span>{next}</span></div>}
+        {guidanceAbove && !workspace.missing && lateReset == null && next !== focus?.text && <div className="drawer-wait"><strong>{owner}</strong><span>{next}</span></div>}
         {attention && checkPanel}
-        {approvals.map((approval, index) => (
-          <ApprovalCard inDrawer key={approval.id} approval={approval} task={task} client={client}
-            context={index === 0 && <PhaseCheck task={task} row={row} approval />} />
-        ))}
-        <WorkerPlan key={`WorkerPlan-${task.id}`} task={task} events={history?.events ?? []} busy={action.pending} focusReply={canReply ? () => jump("reply") : undefined} />
+        {unsent && <section className="finished-draft" aria-label="実行役への下書き">
+          <span>実行役への下書き · 未送信</span>
+          <MessageText text={unsent} />
+          <div>
+            {discarding ? <>
+              <button type="button" className="btn btn-s" onClick={() => setDiscarding(false)}>残す</button>
+              <button type="button" className="btn btn-danger btn-s" onClick={() => {
+                finished.clear();
+                setDiscarding(false);
+                headingRef.current?.focus();
+              }}>下書きを破棄</button>
+            </> : <>
+              <button type="button" className="btn btn-s btn-primary" disabled={consultDraft?.sending}
+                onClick={() => { onConsult(task.id, unsent); finished.clear(); }}>
+                {consultDraft?.text ? "相談欄の末尾に追加" : "アシスタントの相談欄に移す"}
+              </button>
+              <button type="button" className="link-btn" onClick={() => setDiscarding(true)}>破棄…</button>
+            </>}
+          </div>
+        </section>}
+        {awaitingApproval && <ApprovalQueue guard={openedApproval !== approvals[0].id} approvals={approvals} task={task} client={client}
+          context={<>
+            <PhaseCheck task={task} row={row} approval />
+            {code && !code.sharedWorktree && <DiffSummary diff={code} notes={notes} onOpen={onOpenDiff} />}
+          </>} />}
         {messageError && <p className="inline-error" role="alert">{messageError}{" "}
           <button type="button" className="link-btn" onClick={() => refresh(n => n + 1)}>再読み込み</button>
         </p>}
-        <TaskBrief key={`TaskBrief-${task.id}`} task={task} changes={changes} handled={handled} guidanceAbove={guidanceAbove} pstackClient={pstack ? client : undefined} autopilot={autopilot} waitReason={waitReason} row={row} events={history?.events ?? []}
-          approval={awaitingApproval} busy={action.pending}
+        {awaitingApproval && delivery}
+        {(workspace.first || restoreWorkspace || waitingForWorkspace) &&
+          <WorkspaceLocation view={workspace} waiting={waitingForWorkspace} />}
+        <TaskBrief key={`TaskBrief-${task.id}`} workspace={workspace} task={task} handled={handled} guidanceAbove={guidanceAbove} pstackClient={pstack ? client : undefined} autopilot={autopilot} waitReason={waitReason} row={row} events={history?.events ?? []}
+          scheduleResume={pause && !workspace.missing && task.canScheduleResume && !messageError && resumeWindow !== "unknown"
+            ? { at:resumeWindow, reserve:() => void action.run(() => client.scheduleResumeOnce(task.id, task.updatedAt, resumeWindow)) }
+            : undefined}
+          approval={awaitingApproval} busy={action.pending} focusReply={focusReply}
           openWatch={(url) => void action.run(() => client.openUrl(url))}
-          acknowledge={(eventId) => void action.run(() => client.acknowledgeDeliveryIssue(task.id, eventId))}
           readReplies={(through) => void action.run(() => client.readReplies(task.id, through))}
           revise={async (eventId, revision, kind, text) => {
             const ok = await action.run(() => client.editInstruction(task.id, eventId, revision, kind, text));
@@ -485,9 +688,11 @@ export default function TaskDrawer({
             await action.run(() => client.withdrawInstruction(task.id, eventId, revision));
             refresh((n) => n + 1);
           }}
-          send={async (message, step, guide) => {
-            const ok = await action.run(() => client.messageTask(task.id, message, task, task.status === "needs_you" ? task.brief?.reportedAt ?? task.needs : step ?? null, guide));
+          send={async (message, step, guide, origin) => {
+            if (workspace.startError) workspace.clearError();
+            const ok = await action.run(() => client.messageTask(task.id, message, { ...task, ...origin }, task.status === "needs_you" ? task.brief?.reportedAt ?? task.needs : step ?? null, guide));
             if (ok) refresh((n) => n + 1);
+            else if (task.status !== "running") workspace.refresh();
             return ok;
           }} />
 
@@ -510,17 +715,6 @@ export default function TaskDrawer({
             </button>
           ))}
         </div>}
-        {!!task.readGrants?.length && <section className="read-grants" aria-label="再読み込みの許可">
-          <strong>今回の実行中に再読み込みを許可 · {task.readGrants.length}件</strong>
-          {task.readGrants.map((grant) => <div key={grant.id}>
-            <bdi dir="ltr">{grant.path}</bdi>
-            <span>自動許可 {grant.uses}回</span>
-            <button type="button" className="link-btn" disabled={action.pending}
-              aria-label={`${grant.path} の再読み込み許可を解除`}
-              onClick={() => void action.run(() => client.revokeRead(task.id, grant.id))}>許可を解除</button>
-          </div>)}
-          <small>解除すると次の要求から再び確認します。進行中の操作は続きます。</small>
-        </section>}
         {manualFinish && <button type="button" className="btn btn-primary drawer-finish" disabled={action.pending}
           onClick={() => void action.run(() => client.completeTask(task.id))}>完了にする</button>}
         {action.error && (
@@ -530,9 +724,13 @@ export default function TaskDrawer({
         )}
 
         {!attention && checkPanel}
-        {code && !code.sharedWorktree && (
-          <DiffSummary diff={code} onOpen={onOpenDiff} />
+        {!workspace.first && !restoreWorkspace && !waitingForWorkspace && <WorkspaceLocation view={workspace} />}
+        {!awaitingApproval && code && !code.sharedWorktree && (
+          <DiffSummary diff={code} notes={notes} onOpen={onOpenDiff} />
         )}
+        {!code && !diffLoading && notes && <button type="button" className="drawer-diff-summary" onClick={onOpenDiff}>
+          <MessageSquare size={15} aria-hidden="true" />{drafts.length ? "行コメントの下書き" : "以前の行コメント"} {drafts.length || submitted.length}件
+        </button>}
         <StatusHistory key={`StatusHistory-${task.id}`} task={task} />
         <WatchHistory key={`WatchHistory-${task.id}`} events={history?.events ?? []} />
 
@@ -542,7 +740,7 @@ export default function TaskDrawer({
             変更の取得に失敗しました: {diffError}{" "}
             <button type="button" className="link-btn" onClick={refreshDiff} disabled={diffLoading}>変更を読み直す</button>
           </p>}
-          {code?.sharedWorktree && <DiffSummary diff={code} onOpen={onOpenDiff} />}
+          {code?.sharedWorktree && <DiffSummary diff={code} notes={notes} onOpen={onOpenDiff} />}
           {changed && !code && <section className="drawer-section">
             <h3>{changed.sharedWorktree ? "共有フォルダーのファイル変更" : "ファイルの変更"}</h3>
             {changed.files.map(file => <p className="drawer-line" key={file.path}>
@@ -550,7 +748,7 @@ export default function TaskDrawer({
               {file.binary && "（バイナリ）"}
             </p>)}
           </section>}
-          {line && focus && line !== focus.text && <p className="drawer-line">{line}</p>}
+          {!pause && !retry && line && focus && line !== focus.text && <p className="drawer-line">{line}</p>}
           <dl className="drawer-props">
             {task.phase && (
               <>
@@ -596,7 +794,7 @@ export default function TaskDrawer({
             <dd>
               <SrcIcon width={14} height={14} aria-hidden="true" />
               {src.label}
-              {sourceUrl && !reviewDecision && (
+              {sourceUrl && !reviewDecision && !beforeMerge?.preMerge.length && (
                 <button
                   type="button"
                   className="link-btn drawer-src-link"
@@ -613,7 +811,7 @@ export default function TaskDrawer({
                 <dd className="num">{deadline.text}</dd>
               </>
             )}
-            {task.cwd && (
+            {task.cwd && !workspace.bound && (
               <>
                 <dt>作業ディレクトリ</dt>
                 <dd className="mono">{task.cwd}</dd>
@@ -635,20 +833,20 @@ export default function TaskDrawer({
             <section className="drawer-section">
               <h3 className="drawer-plan-head">
                 段階と受け入れ要件
-                {!reviewNote && !planning && (
-                  <button type="button" className="btn btn-ghost btn-s" onClick={() => setPlanning(true)}>
+                {!reviewNote && (
+                  <button type="button" className="btn btn-ghost btn-s" onClick={openPlan}>
                     <ListChecks aria-hidden="true" />
                     {stages.length > 0 ? "段階を編集" : "段階を決める"}
                   </button>
                 )}
               </h3>
-              {planning && <PhaseRulesEditor key={task.id} rules={stages} client={client} task={{ id: task.id, library }} onClose={() => setPlanning(false)} />}
-              {!planning && !row && (
+              {!row && (
                 <p className="drawer-plan-note">
                   {task.plan === null ? "この仕事が踏む段階は、まだ決まっていません。決まるまで実行役は着手しません。" : "段階を踏まない仕事です（受け入れ要件を確かめずに進みます）。"}
                 </p>
               )}
-              {!planning && row && <StageChecks row={row} onOpenUrl={(url) => void action.run(() => client.openUrl(url))} />}
+              {row && <StageChecks row={row} onOpenUrl={row.pr?.url === sourceUrl ? undefined :
+                (url) => void action.run(() => client.openUrl(url))} />}
             </section>
           )}
 
@@ -660,15 +858,26 @@ export default function TaskDrawer({
           )}
 
         </details>
-        {history && history.events.length > 0 && <details className="drawer-more">
+        {history && history.events.length > 0 && <details className="drawer-more" onToggle={event => revealHistory(event.currentTarget)}>
           <summary>作業履歴</summary>
           <ActivityTimeline key={task.id} events={history.events} />
         </details>}
       </div>
+      {planning && (
+        <div className="drawer-body drawer-planning">
+          <PhaseRulesEditor rules={stages} client={client} task={{ id: task.id, library }}
+            initial={task.phase ?? undefined} onClose={() => setPlanning(false)} />
+        </div>
+      )}
     </aside>
     {reviewOpen && <DiffReview task={task} changes={changes} awaitingApproval={awaitingApproval}
-      canAsk={canReply && !action.pending && task.status === "running" && task.executor === "background"}
-      onClose={() => setReviewOpen(false)} focusReply={() => jump("reply")} />}
+      events={history?.events ?? []}
+      canAsk={canReply && !awaitingApproval && !action.pending && !!history && !messageError}
+      send={async (message, submission) => {
+        await client.messageTask(task.id, message, task, undefined, undefined, submission);
+        refresh(n => n + 1);
+      }}
+      onClose={() => setReviewOpen(false)} />}
     </>
   );
 }

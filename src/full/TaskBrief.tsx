@@ -1,14 +1,22 @@
-import type { BelphClient, PstackCatalog } from "../api/client";
-import { containsLine } from "./diff";
-import type { TaskDiffView } from "./useTaskDiff";
-import { useInstructionEdit, useReplyDraft } from "./ReplyDrafts";
-import { useId, useRef, useState } from "react";
-import { ChevronDown, TriangleAlert } from "lucide-react";
-import type { DecisionChoice, Task, TaskEvent, Verification, ObservedCheck } from "../api/types";
-import { planRequest, startCondition, automaticStep, operationConcern, normalRecheck, checkStatus, currentOutcome, formatTime, linkedCheck, STOPPED_SUFFIX, resolutionLabel, resolutionSummary, verificationSummary, watchEvidence, workProgress } from "./board";
+import { duplicateQuestion, progressQuestion } from "./question";
+import { numberedChoice } from "./decisionChoice";
+import { QuoteAction, useSelectedText } from "./QuoteAction";
+import { useGuidePicker } from "./GuidePicker";
+import type { BelphClient } from "../api/client";
+import { useInstructionEdit, useReplyDraft, withGuide, instructionParts } from "./ReplyDrafts";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { Clock3, ChevronDown, Reply, TriangleAlert } from "lucide-react";
+import type { DecisionChoice, MessageOrigin, Task, TaskEvent, Verification, ObservedCheck } from "../api/types";
+import { scheduledResume } from "../lib/rateLimit";
+import { currentFinding, limitNotice, providerPause, planRequest, startCondition, automaticStep, operationConcern, normalRecheck, checkStatus, currentOutcome, formatTime, linkedCheck, STOPPED_SUFFIX, resolutionLabel, resolutionSummary, verificationSummary, watchEvidence, workProgress, verificationConcern, completionFile } from "./board";
 import { SOURCE_GATE, type DevRow } from "./dev";
+import { WorkspaceChoice, workspaceChanged, type WorkspaceView } from "./TaskWorkspace";
 
 const labels: Record<string, string> = {
+  improvement_selected: "改善対象に選定",
+  improvement_ruled_out: "見送った案",
+  improvement_search: "改善点の調査",
+  improvement_withdrawn: "選定の取り消し",
   operation_issue: "操作の再確認が必要",
   operation_reconciled: "実行役が影響を再確認",
   failure_resolved: "検証失敗の解決報告",
@@ -40,7 +48,9 @@ export function eventLabel(kind: string) {
 }
 
 interface Props {
-  changes: TaskDiffView;
+  workspace?: WorkspaceView;
+  scheduleResume?: {at?: number; reserve: () => void};
+  focusReply?: () => void;
   pstackClient?: BelphClient;
   task: Task;
   row: DevRow | null;
@@ -52,8 +62,7 @@ interface Props {
   approval: boolean;
   busy: boolean;
   openWatch(url: string): void;
-  send(message: string, step?: string, guide?: string): Promise<boolean>;
-  acknowledge(eventId: number): void;
+  send(message: string, step?: string, guide?: string, origin?: MessageOrigin): Promise<boolean>;
   readReplies(through: number): void;
   withdraw(eventId: number, revision?: number): Promise<void>;
   revise(eventId: number, revision: number, kind: string, text: string): Promise<boolean>;
@@ -66,12 +75,14 @@ export function guidance({ task: t, approval, autopilot, waitReason }: Pick<Prop
   if (t.executor === "human") return { next: "" };
   if (t.source === SOURCE_GATE || t.blocker?.startsWith("レビュー待ち: ")) return { next: "" };
   if (t.status === "running" && t.executor === "background" && t.sessionId?.startsWith("opencode:"))
-    return { placeholder: "OpenCode に質問・追加指示", next: "実行中の OpenCode に送ります。送信中に追加した指示は次の報告時に渡します。", button: "追加指示を送る" };
+    return { placeholder: "OpenCode に質問・追加指示", next: "実行中の OpenCode に送ります。", button: "追加指示を送る" };
   if (t.status === "running" && t.executor === "background" && t.sessionId?.startsWith("codex:"))
-    return { placeholder: "Codex に質問・追加指示", next: "実行中の Codex に送ります。受け付けられなければ次の報告時に渡します。", button: "追加指示を送る" };
+    return { placeholder: "Codex に質問・追加指示", next: "実行中の Codex に送ります。", button: "追加指示を送る" };
   if (t.status === "running") return t.executor === "desktop"
     ? { placeholder: "Desktop の会話に追加指示", next: "Desktop の会話に指示を送れます", button: "追加指示を送る" }
     : { placeholder: "次の報告時に渡す質問・追加指示", next: "次の進捗報告時に追加指示を渡します", button: "追加指示を予約" };
+  if (scheduledResume(t)) return { next: automaticStep(t, autopilot, waitReason) ?? "" };
+  if (providerPause(t)) return { placeholder: "再開時の追加指示（任意）", next: "", button: "指示して再開" };
   const request = planRequest(t);
   if (request?.manual) return { next: "" };
   if (t.status === "needs_you" && waitReason)
@@ -86,11 +97,11 @@ export function guidance({ task: t, approval, autopilot, waitReason }: Pick<Prop
   };
   if (t.status === "blocked" && t.blocker?.endsWith(STOPPED_SUFFIX))
     return { next: "手動停止中 · 自動実行では再開しません", button: "指示して再開" };
-  if (t.status === "blocked") return { next: "障害が解消したら、担当に再開を指示してください", button: "指示して再開" };
+  if (t.status === "blocked") return { next: "問題の解消後に手動で再開", button: "指示して再開" };
   return { next: "判断や回答を実行役に直接渡せます", button: "回答して再開" };
 }
 
-const outcomeLabel = { failed: "失敗", unverified: "未確認", passed: "成功" };
+const outcomeLabel = { failed: "失敗", unverified: "未確認", passed: "成功の報告" };
 
 function RecheckResult({ check }: { check: ObservedCheck }) {
   return <small className="verification-link">
@@ -112,11 +123,11 @@ function CheckLink({ item, task }: { item: Verification; task: Task }) {
 
 function VerificationList({ items, task }: { items: Verification[]; task: Task }) {
   return <ul className="verification-list">
-    {items.map((v, index) => <li key={index} data-outcome={currentOutcome(task, v)}>
+    {items.map((v, index) => <li key={index} data-outcome={v.outcome === "passed" && !v.checkId ? "reported" : currentOutcome(task, v)}>
       <strong>{currentOutcome(task, v) !== v.outcome ? "当時は成功・現在未確認" : outcomeLabel[v.outcome]} · {v.method}</strong>
       <span>{v.observation}</span>
       <CheckLink item={v} task={task} />
-      {v.guide && <small>実行役が使った手順 · {v.guide}</small>}
+      {v.guide && <small>報告で参照した手順 · {v.guide}</small>}
     </li>)}
   </ul>;
 }
@@ -168,10 +179,13 @@ function ObservedChecks({ task, ask }: {
   const items = task.observedChecks?.filter(c => c.failed || c.exitCode !== 0 ||
     !reports.some(v => v.outcome === "passed" && linkedCheck(task, v) === c));
   if (!items?.length) return null;
-  const failed = items.filter((c) => c.failed);
-  const outdated = items.filter((c) => c.outdated && !c.failed);
-  const other = items.filter((c) => !c.failed && !c.outdated);
-  const recovered = other.filter(c => c.recovered && c.exitCode === 0).length;
+  const failed = items.filter(c => c.failed || (!c.outdated && c.exitCode != null && c.exitCode !== 0));
+  const outdated = items.filter(c => c.outdated && !c.failed);
+  const other = items.filter(c => !failed.includes(c) && !c.outdated);
+  const normal = other.filter(c => !c.carried && c.exitCode === 0);
+  const recovered = normal.filter(c => c.recovered).length;
+  const carried = other.filter(c => c.carried).length;
+  const unknown = other.filter(c => !c.carried && c.exitCode == null).length;
   const row = (item: ObservedCheck) => <li key={item.label} data-outcome={item.failed ? "failed" : "observed"}>
     <strong>{checkStatus(item)} · {item.label}</strong>
     {item.exitCode != null && <span>終了コード {item.exitCode}</span>}
@@ -184,7 +198,7 @@ function ObservedChecks({ task, ask }: {
         <small>実行役の報告 · {f.method} · <time dateTime={f.at}>{formatTime(f.at)}</time></small>
         <span>{f.observation}</span>
         {reports.filter(v => v.guide && sameFailure(f, v)).map((v, i) =>
-          <small key={i}>実行役が使った手順 · {v.guide}</small>)}
+          <small key={i}>報告で参照した手順 · {v.guide}</small>)}
         <FailureQuestion failure={f} ask={ask} />
       </div>)}
   </li>;
@@ -200,8 +214,11 @@ function ObservedChecks({ task, ask }: {
     </>}
     {other.length > 0 && <details>
       <summary>
-        正常終了 {other.filter((c) => c.exitCode === 0).length}件{recovered > 0 && `（うち失敗後の再実行 ${recovered}件）`}
-        {other.some(c => c.exitCode == null) && ` · 終了コード不明 ${other.filter(c => c.exitCode == null).length}件`}
+        {[
+          normal.length && `正常終了 ${normal.length}件` + (recovered ? `（うち失敗後の再実行 ${recovered}件）` : ""),
+          unknown && `終了コード不明 ${unknown}件`,
+          carried && `前回の記録 ${carried}件`,
+        ].filter(Boolean).join(" · ")}
       </summary>
       <ul className="verification-list">{other.map(row)}</ul>
     </details>}
@@ -280,9 +297,9 @@ function VerificationHistory({ task, events, ask }: { task: Task; events: TaskEv
       <strong>{record.label || "段階なし"}{record.movedTo && ` → ${record.movedTo}`} · <time dateTime={record.reportedAt}>{formatTime(record.reportedAt)}</time></strong>
       <MessageText text={record.line} />
       <ul className="verification-list">{record.checks.map((v, i) => <li key={i}>
-        <strong>当時の結果 · {outcomeLabel[v.outcome]} · {v.method}</strong>
+        <strong>当時の報告 · {v.outcome === "passed" ? "成功" : outcomeLabel[v.outcome]} · {v.method}</strong>
         <span>{v.observation}</span>
-        <small>{v.matchedAtReport ? "報告時に実行記録と照合済み" : "実行役の報告のみ"}{v.guide && ` · ${v.guide}`}</small>
+        <small>{v.matchedAtReport ? "実行記録への参照あり" : "実行役の報告のみ"}{v.guide && ` · ${v.guide}`}</small>
         {ask && <button type="button" className="link-btn" onClick={() => ask(
           `${formatTime(record.reportedAt)}の${record.label || "報告"}で「${v.method}」の結果は「${v.observation}」でした。その後の変更を踏まえて今も有効か、根拠を添えて返信してください。追加の操作や再実行は不要です。`
         )}>この検証の再確認を下書きに入れる</button>}
@@ -327,14 +344,14 @@ function VerificationReport({ task }: { task: Task }) {
     ? <p>pstack 指定 · 実行役からの検証報告待ち</p> : null;
   if (!failed.length && !gaps.length && !passed.length) return null;
   return <section className="verification-report" aria-label="実行役の検証報告">
-    <strong>{task.pstackActive ? "pstack 指定 · " : ""}実行役の検証</strong>
-    <p>{verificationSummary(task)}</p>
+    {(task.pstackActive || items.length > 1) && <strong>{task.pstackActive ? "pstack 指定 · " : ""}実行役の検証</strong>}
+    {verificationConcern(task) && <p>{verificationSummary(task)}</p>}
     {!!task.observedChecks?.length && <p>実行記録と対応する報告 {linked}/{items.length}件</p>}
     {stale > 0 && <p>報告後に実行記録が変わった項目 {stale}件</p>}
     {(failed.length + gaps.length) > 0 && <VerificationList task={task} items={[...failed, ...gaps]} />}
     {passed.length === 1 && <VerificationList task={task} items={passed} />}
     {passed.length > 1 && <details>
-      <summary>成功した確認方法と結果を表示（{passed.length}件）</summary>
+      <summary>成功と報告された項目（{passed.length}件）</summary>
       <VerificationList task={task} items={passed} />
     </details>}
   </section>;
@@ -420,25 +437,37 @@ function ResumeReport({ task }: Pick<Props, "task">) {
   </details>;
 }
 
-export function BriefFacts({ task: { brief } }: Pick<Props, "task">) {
+export function BriefFacts({ task, approval }: Pick<Props, "task" | "approval">) {
+  const brief = task.brief;
+  const finding = approval || brief?.handoff ? undefined : currentFinding(task);
+  const named = finding && [task.title, task.status === "needs_you" ? task.needs : task.statusLine]
+    .some(text => text?.includes(finding.candidate));
+  const original = finding && finding.evidence !== brief?.evidence;
+  if ((!finding || (named && !original)) && !brief?.evidence && !brief?.nextStep && !brief?.handoff) return null;
   return (
-    <>
-      {brief && (brief.evidence || brief.nextStep || brief.handoff) && (
-        <dl className="brief-facts" aria-label={brief.handoff ? "推進役の引き継ぎ" : "実行役の報告"}>
-          {brief.evidence && <><dt>根拠</dt><dd><MessageText key={brief.evidence} text={brief.evidence} /></dd></>}
-          {brief.nextStep && <><dt>次の一手</dt><dd><MessageText key={brief.nextStep} text={brief.nextStep} /></dd></>}
-          {brief.handoff && <><dt>推進役から</dt><dd className="num"><time dateTime={brief.reportedAt}>{formatTime(brief.reportedAt)}</time></dd></>}
-        </dl>
-      )}
-    </>
+    <dl className="brief-facts" aria-label={brief?.handoff ? "推進役の引き継ぎ" : "実行役の報告"}>
+      {finding && !named && <>
+        <dt>{finding.selected ? "改善対象" : "見送り"}</dt>
+        <dd className="finding-name" key={finding.id}>{finding.candidate}</dd>
+      </>}
+      {brief?.evidence && <><dt>{completionFile(task) ? "実行役の説明" : "根拠"}</dt><dd><MessageText key={brief.evidence} text={brief.evidence} /></dd></>}
+      {brief?.nextStep && <><dt>次の作業</dt><dd><MessageText key={brief.nextStep} text={brief.nextStep} /></dd></>}
+      {brief?.handoff && <><dt>推進役から</dt><dd className="num"><time dateTime={brief.reportedAt}>{formatTime(brief.reportedAt)}</time></dd></>}
+      {original && <dd className="finding-origin">
+        <details key={finding.id}><summary>この案を選んだ理由</summary><p>{finding.evidence}</p></details>
+      </dd>}
+    </dl>
   );
 }
 
 export function PhaseCheck({ task, row, approval }: Pick<Props, "task" | "row" | "approval">) {
+  // マージ前の確認事項は詳細の見出しで示す。終了・手動判定後は過去の確認を求めない。
+  if (!approval && task.status === "done" && row?.gate?.id === task.id && (row.review === "mergeable" || row.review === "shipped")) return null;
   const active = row?.gate?.id === task.id ? row.cells.find(c => c.verifier === "reviewer")
     : row?.task.id === task.id ? row.cells.find((c) => c.state === "active") : undefined;
   const issues = active?.items.filter(i => !i.check?.stale && (i.status === "human" || i.status === "ng"))
     .sort((a, b) => Number(b.status === "human") - Number(a.status === "human")) ?? [];
+  if (task.status === "running" && task.lastAnsweredAt && !issues.length && !active?.stale && !active?.ok) return null;
   const coveredByChoices = !approval && task.status === "needs_you" && !!task.brief?.choices.length && !active?.stale
     && !active?.items.some(item => item.status === "ng" || item.check?.stale);
   if (!active || coveredByChoices || !active.items.length || (approval && !active.stale && !issues.length)) return null;
@@ -457,7 +486,7 @@ export function PhaseCheck({ task, row, approval }: Pick<Props, "task" | "row" |
 function useWorkerQuestion(task: Task, busy: boolean, canReply: boolean, panel: React.RefObject<HTMLElement | null>) {
   const { draft, setText } = useReplyDraft(task);
   if (!canReply || task.status !== "running" || task.executor !== "background" ||
-    draft.text || draft.target || draft.line || draft.sending || busy) return;
+    draft.text || draft.target || draft.sending || busy) return;
   return (text: string) => {
     setText(text);
     panel.current?.closest(".drawer")?.querySelector<HTMLTextAreaElement>("textarea[data-jump=reply]")?.focus();
@@ -473,8 +502,8 @@ export function CheckDetails({ task, events, busy, canReply, concern }: Pick<Pro
   const ask = useWorkerQuestion(task, busy, canReply, panel);
   const id = useId();
   const summary = verificationSummary(task);
-  const observed = task.observedChecks?.length ?? 0;
-  const label = summary ? "検証報告 · " + summary
+  const observed = task.observedChecks?.filter(c => !c.failed && !c.outdated && !c.carried && c.exitCode === 0).length ?? 0;
+  const label = summary ? "検証 · " + summary
     : observed ? `検証コマンド · ${observed}件正常終了`
     : task.pstackActive ? "検証と pstack の手順" : "検証の記録";
   const reviews = events.filter(e => e.kind === "operation_issue" || e.kind === "operation_reconciled").slice(-10);
@@ -515,62 +544,186 @@ export function CheckDetails({ task, events, busy, canReply, concern }: Pick<Pro
   );
 }
 
+export function DeliveryIssues({ task, events, pstack, busy, focusReply, acknowledge }:
+  Pick<Props, "task" | "events" | "busy" | "focusReply"> & {
+    pstack: boolean; acknowledge(eventId: number): Promise<boolean>;
+  }) {
+  const { edit } = useInstructionEdit(task.id);
+  const canRestore = !!focusReply && !(edit && task.status === "running");
+  const uncertain = events.filter(e => e.kind === "uncertain_instruction" && (task.uncertainInstructions?.includes(e.id) ?? true));
+  const missed = events.filter(e => e.kind === "missed_instruction" && (task.missedInstructions?.includes(e.id) ?? true));
+  const { draft, setText, releaseSource } = useReplyDraft(task);
+  if (!missed.length && !uncertain.length) return null;
+  return (
+    <section className="delivery-issues" aria-label="指示の送信を確認">
+      {uncertain.length > 0 && <p role="status">実行役の受信を確認できませんでした。重複を避けるため自動再送はしません。</p>}
+      {[...uncertain, ...missed].map(item => (
+        <article key={item.id}>
+          <strong>{item.isApprovalFeedback
+            ? item.kind === "missed_instruction" ? "却下済み · 理由は未送信" : "却下済み · 理由の受信は未確認"
+            : item.kind === "missed_instruction" ? "未送信" : "受信未確認"} · {formatTime(item.at)}</strong>
+          {draft.restoredFrom === item.id && canRestore
+            ? <details className="original-instruction">
+                <summary>元の指示</summary>
+                <InstructionText event={item} queued />
+              </details>
+            : <InstructionText event={item} queued />}
+          {canRestore && !draft.quote && !item.isApprovalFeedback && item.kind === "missed_instruction" && !draft.text && !draft.target &&
+            <button type="button" className="btn btn-s btn-primary" disabled={busy || draft.sending}
+              onClick={() => {
+                setText(item.text, pstack && task.pstackActive ? item.requestedGuide : undefined, { restoredFrom:item.id });
+                focusReply?.();
+              }}>未送信の文を使う</button>}
+          <button type="button" className="link-btn" disabled={busy || draft.sending} onClick={async () => {
+            if (await acknowledge(item.id)) releaseSource(item.id);
+          }}>確認済みにする</button>
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function completedInstruction(task: Task, events: TaskEvent[]) {
+  const proof = completionFile(task);
+  return proof && events.find(e => e.id === proof.id && e.taskId === task.id &&
+    e.kind === "instruction" && e.isApprovalFeedback && e.feedbackSent);
+}
+
+export function FileOutcome({task, events, busy, onReview, onRecheck, drafting, sending}: Pick<Props, "task" | "events" | "busy"> & {
+  onReview(): void;
+  onRecheck?: () => void;
+  drafting: boolean;
+  sending?: boolean;
+}) {
+  const proof = completionFile(task);
+  if (!proof) return null;
+  const instruction = completedInstruction(task, events);
+  const comparison = proof.comparison === "same" ? "却下時と完了報告時の内容が一致"
+    : proof.comparison === "changed" ? "編集を却下した後、ファイルが変わりました" : "却下後の変更は未確認";
+  const basis = proof.basis;
+  const read = basis?.rechecked ? "再読" : "参照";
+  const match = basis && {
+    denial: `実行役が${read}したのは却下時の版（全文一致）`,
+    report: proof.comparison === "changed"
+      ? `実行役が変更後の版を${read}（完了時と全文一致）`
+      : `実行役が${read}した全文は完了時と一致`,
+    both: `実行役が${read}した全文は両時点と一致`,
+    neither: `実行役が${read}した全文はどちらの時点とも不一致`,
+  }[basis.version];
+  return (
+      <section className="file-outcome" aria-label="ファイルの照合" data-comparison={proof.comparison} data-conflict={proof.conflict || undefined} data-reviewed={proof.reviewed || undefined}
+        data-reference={basis || proof.unresolvedRead ? true : undefined}>
+        <div className="file-result">
+          <strong>{proof.unresolvedRead ? proof.label : comparison}</strong>
+          <span className="file-locus">
+            {(basis || proof.unresolvedRead) && <span className="file-caption">却下時 → 完了時</span>}
+            <bdi dir="ltr">{proof.fileName}</bdi>
+            {proof.comparison === "changed" && proof.firstDifference != null &&
+              <span className="file-first">最初の違いは{proof.firstDifference}行目</span>}
+            {proof.unresolvedRead && !proof.firstDifference && <span className="file-timing">{proof.comparison === "changed"
+              ? "変更あり" : proof.comparison === "same" ? "内容が一致" : "未照合"}</span>}
+          </span>
+        </div>
+        {basis && <div className="file-basis">
+          <span className="file-caption">報告の参照行</span>
+          <b>{basis.line}行目</b>
+          <span>{match}</span>
+        </div>}
+        {proof.comparison === "changed" && <p className="file-limit">変更者は不明です。比較した本文は保存していません。</p>}
+        {instruction && <div className="file-direction">
+          <span><time dateTime={instruction.at}>{formatTime(instruction.at)}</time> に却下 · 送信した指示</span>
+          <MessageText text={instruction.text} />
+        </div>}
+        {proof.conflict && (proof.reviewed
+          ? <p className="file-limit" role="status">{proof.unresolvedRead ? "未解決のまま確認済み" : "違いを確認済み"}</p>
+          : <div className="file-actions">
+              {onRecheck && <button type="button" className="btn btn-s btn-primary file-recheck" disabled={busy || sending}
+                onClick={onRecheck}>{drafting ? "相談の下書きを開く" : "再確認の依頼を下書き"}</button>}
+              <button type="button" className={proof.unresolvedRead ? "link-btn file-review" : "btn btn-s btn-primary file-review"}
+                disabled={busy || sending} onClick={onReview}>{proof.unresolvedRead ? "未解決のまま完了に移す" : "確認済みにして完了に移す"}</button>
+            </div>)}
+      </section>
+  );
+}
+
 export default function TaskBrief(props: Props) {
   const { task, row, events, busy, send } = props;
   const panel = useRef<HTMLElement>(null);
+  // 同じ画面で送達を確認できたときだけ、変化したラベルに視線を戻す。
+  const relaying = useRef(new Set<number>());
+  useLayoutEffect(() => {
+    const previous = relaying.current;
+    relaying.current = new Set(events.filter(e => e.isApprovalFeedback &&
+      (e.kind === "pending_instruction" || e.kind === "steering_instruction")).map(e => e.id));
+    if (!previous.size || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    for (const e of events) {
+      if (e.taskId !== task.id || !e.isApprovalFeedback || !e.feedbackSent || e.kind !== "instruction" || !previous.has(e.id)) continue;
+      const label = panel.current?.querySelector<HTMLElement>(`.from-user[data-instruction-id="${e.id}"] > span`);
+      label?.animate?.([{ color:"var(--fg-strong)" }, { color:"var(--fg-strong)", offset:0.32 }, {}],
+        { duration:650, easing:"ease-out", id:"feedback-sent" });
+    }
+  }, [events, task.id]);
   const { next, button, placeholder } = guidance(props);
   const history = events.filter((e) => labels[e.kind] || (e.kind === "note" && e.text.startsWith("自分:")) ||
     ["progress", "error", "handoff", "retry", "push", "unblock", "status", "result"].includes(e.kind));
   const latest = history[history.length - 1];
-  const conversation = history.filter((e) => e.kind === "worker_reply" || e.kind === "instruction" ||
-    e.kind === "note" || e.kind === "withdrawn_instruction");
+  const instruction = !props.approval && completedInstruction(task, events);
+  const conversation = history.filter(e => e !== instruction && (e.kind === "worker_reply" || e.kind === "instruction" ||
+    e.kind === "note" || e.kind === "withdrawn_instruction"));
   // 既読にした直後も、読んでいた質問と回答を同じ位置に残す。
   const [readRange, setReadRange] = useState<Task["unreadReplies"]>();
   const highlight = task.unreadReplies ?? readRange;
-  const thread = conversation.length > 0 && <Conversation messages={conversation} task={task} highlight={highlight}
+  const pause = !props.approval && !props.handled && providerPause(task);
+  const once = scheduledResume(task);
+  const decision = !props.approval && (pause || once || task.retryAt || task.status === "running") ? task.latestDecision : undefined;
+  // 通常の履歴取得範囲を外れた回答も、同じイベントIDで一度だけ表示する。
+  if (decision && !conversation.some(e => e.id === decision.answerId)) {
+    conversation.push({ id: decision.answerId, taskId: task.id, kind: "note", at: decision.at,
+      text: "自分: " + decision.answer, answeredQuestion: decision.question });
+    conversation.sort((a, b) => a.id - b.id);
+  }
+  const answering = task.status === "needs_you" && !pause && !once && !props.approval && !props.handled;
+  const threadFirst = !answering && (!!highlight || !!pause || !!once || !!decision || task.status === "running");
+  const { edit } = useInstructionEdit(task.id);
+  const editing = !!edit && task.status === "running";
+  const canQuote = !editing && !!button && task.status === "running" && !props.approval && !props.handled;
+  const thread = conversation.length > 0 && <Conversation decision={decision} canQuote={canQuote} messages={conversation} task={task} highlight={highlight}
     readReplies={(through) => { setReadRange(task.unreadReplies); props.readReplies(through); }} busy={busy} />;
-  const uncertain = history.filter(e => e.kind === "uncertain_instruction" && (task.uncertainInstructions?.includes(e.id) ?? true));
-  const missed = history.filter(e => e.kind === "missed_instruction" && (task.missedInstructions?.includes(e.id) ?? true));
-  const { draft, setText } = useReplyDraft(task);
+  const { draft } = useReplyDraft(task);
   const [manual, setManual] = useState<string>();
   const queued = task.queued && props.autopilot && task.status !== "needs_you";
-  const offerManual = (props.handled || queued) && manual !== task.updatedAt && !draft.text && !draft.target && !draft.line && !draft.sending;
-  const reply = button && (offerManual
+  const offerManual = (props.handled || queued) && manual !== task.updatedAt && !draft.text && !draft.workspace && !draft.target && !draft.sending;
+  const reply = button && (!props.workspace?.missing || task.status === "running" || draft.text) && (!editing || draft.target) && (offerManual
     ? <button type="button" className="link-btn" onClick={() => setManual(task.updatedAt)}>
         {task.status === "needs_you" ? "自分で回答する" : task.status === "todo" ? "順番を待たずに開始する" : "自分で再開する"}
       </button>
-    : <TaskReply task={task} changes={props.changes} pstackClient={props.pstackClient} placeholder={placeholder} delivery={placeholder && next} button={button} busy={busy} send={send} />);
-  const ask = useWorkerQuestion(task, busy, !!button, panel);
+    : <TaskReply workspace={props.workspace} scheduleResume={props.scheduleResume} task={task} events={events} pstackClient={props.pstackClient} placeholder={placeholder} delivery={placeholder && next} button={button} busy={busy}
+        send={async (message, step, guide, origin) => {
+          const ok = await send(message, step, guide, origin);
+          if (ok && origin?.quotedReplyId != null && includesReply(task.unreadReplies, origin.quotedReplyId))
+            setReadRange(task.unreadReplies);
+          return ok;
+        }} />);
+  const ask = useWorkerQuestion(task, busy, !!button && !editing, panel);
   const failure = task.retryAt && [...history].reverse().find((e) => e.kind === "error");
   const watch = task.status === "blocked" && task.watch && /^https:\/\/github\.com\//.test(task.watch.url) ? task.watch : null;
   const evidence = watchEvidence(task);
   const summary = latest?.text.replace(/^(要対応|ブロック|停止): /, "");
-  const show = latest && task.status !== "done" && task.status !== "dropped"
+  const show = latest && !(latest.kind === "error" && (once || providerPause(task) || task.status === "running" && task.statusLine && latest.at < task.updatedAt)) && task.status !== "done" && task.status !== "dropped"
     && ![task.statusLine, task.needs, task.result, task.blocker].some((value) => value === latest.text || value === summary)
     && ((task.status !== "needs_you" && task.status !== "todo") || latest.kind === "error")
     && !labels[latest.kind] && latest.kind !== "note"
     && !(task.retryAt && (latest.kind === "retry" || latest === failure));
   return (
     <section ref={panel} className="task-brief" aria-label="状況と次の一手">
-      {(missed.length > 0 || uncertain.length > 0) && <section className="delivery-issues" aria-label="指示の送信を確認">
-        {uncertain.length > 0 && <p role="status">実行役の受信を確認できませんでした。重複を避けるため自動再送はしません。</p>}
-        {[...uncertain, ...missed].map(item => (
-          <article key={item.id}>
-            <strong>{item.kind === "missed_instruction" ? "未送信" : "受信未確認"} · {formatTime(item.at)}</strong>
-            <MessageText text={item.text} />
-            {button && item.kind === "missed_instruction" && !draft.text && !draft.target && !draft.line &&
-              <button type="button" className="link-btn" disabled={busy || draft.sending}
-                onClick={() => setText(item.text, props.pstackClient && task.pstackActive ? item.requestedGuide : undefined)}>未送信の文を使う</button>}
-            <button type="button" className="link-btn" disabled={busy} onClick={() => props.acknowledge(item.id)}>確認済みにする</button>
-          </article>
-        ))}
-      </section>}
       {!props.approval && task.status === "running" && task.quietSince &&
-        <p className="brief-event" role="status"><strong>実行役から10分以上更新がありません</strong>
-          {" · "}<time dateTime={task.quietSince}>{formatTime(task.quietSince)}</time> 以降、新しい動きを確認できていません。
-          {task.activity ? "操作の終了通知を待っています。長い処理が進んでいる場合もあります。" : "現在、終了待ちとして記録された操作はありません。"}</p>}
+        <p className="brief-event" role="status"><strong>10分以上、実行役の更新なし</strong>
+          {" · 最終更新 "}<time dateTime={task.quietSince}>{formatTime(task.quietSince)}</time>
+          {task.activity || task.activeOperations?.length ? " · 処理中の可能性あり" : " · 終了待ちの操作なし"}</p>}
+      {threadFirst && thread}
+      <WorkerPlan task={task} events={events} busy={busy} focusReply={editing ? undefined : props.focusReply} />
       {!props.approval && <ActiveOperations task={task} ask={ask} />}
-      {!offerManual && <BriefFacts task={task} />}
+      {!offerManual && <BriefFacts task={task} approval={props.approval} />}
       {task.status === "done" && !!task.reconciledOperations?.length &&
         <details className="guide-history">
           <summary>失敗・取消後に実行役が再確認した操作 {task.reconciledOperations.length}件</summary>
@@ -583,9 +736,9 @@ export default function TaskBrief(props: Props) {
           <small>完了報告の時点で終了通知は届いていませんでした。実行役が報告した根拠をもとに完了を受け付けました。</small>
           <ul>{task.reviewedOperations.map((label, i) => <li key={i}><MessageText text={label || "操作名なし"} /></li>)}</ul>
         </details>}
-      {highlight && thread}
       {!props.approval && <PhaseCheck task={task} row={row} approval={false} />}
-      {failure && <p className="brief-event">前回のエラー · {failure.text}</p>}
+      {failure && !(task.blocker === "実行役の5時間枠を使い切りました" && task.statusLine === "実行役の利用制限で停止") &&
+        <p className="brief-event">前回のエラー · {failure.text}</p>}
       {show && (!task.statusLine || latest.kind === "error" || (task.status === "running" && !task.brief && latest.kind === "progress")) && <p className="brief-event"><time>{formatTime(latest.at)}</time> {eventLabel(latest.kind) || "直近の記録 · "}{latest.text}</p>}
       <InstructionQueue task={task} events={history} busy={busy} withdraw={props.withdraw} revise={props.revise} />
       {!props.guidanceAbove && next && !placeholder && (props.waitReason || !(button && task.status === "needs_you")) && <p>{next}</p>}
@@ -598,10 +751,28 @@ export default function TaskBrief(props: Props) {
       {reply}
       <ResumeReport task={task} />
       <ReviewedAnswers events={events} ask={ask} />
-      {!highlight && thread}
+      {!threadFirst && thread}
       <LastPlan task={task} />
     </section>
   );
+}
+
+function QuotedReply({ label, text }: { label: string; text: string }) {
+  return <details className="quoted-reply">
+    <summary>{label} の返答に返信</summary>
+    <p>{text}</p>
+  </details>;
+}
+
+function InstructionText({ event, queued }: { event: TaskEvent; queued?: boolean }) {
+  if (event.isApprovalFeedback) return <MessageText text={event.text} />;
+  const { text, quote, guide } = instructionParts(event);
+  if (!quote && !(guide && queued)) return <MessageText text={text} />;
+  return <section className="instruction-body">
+    <MessageText text={text} />
+    {queued && guide && <small>pstack · {guide}</small>}
+    {quote && <QuotedReply {...quote} />}
+  </section>;
 }
 
 function InstructionQueue({ task, events, busy, withdraw, revise }: Pick<Props, "task" | "events" | "busy" | "withdraw" | "revise">) {
@@ -609,56 +780,74 @@ function InstructionQueue({ task, events, busy, withdraw, revise }: Pick<Props, 
     q.id === e.id && q.kind === e.kind && (q.revision ?? 0) === (e.revision ?? 0))) : events;
   const { edit, change, save } = useInstructionEdit(task.id);
   const current = edit && history.find(e => e.id === edit.id && e.kind === edit.kind && e.revision === edit.revision);
-  const keepGuide = edit?.guide && edit.text.trim().replace(/^「[^\n]*」について\n/, "").startsWith(`pstack の ${edit.guide} を参照して、`);
+  const revised = edit && withGuide(edit.text.trim(), edit.guide) + (edit.quote?.source ?? "");
+  const duplicate = current && revised && revised !== edit?.original && duplicateQuestion(task,events,revised,current.id);
   const recipient = task.sessionId?.startsWith("opencode:") ? "OpenCode" : "Codex";
   const sending = history.filter((e) => e.kind === "steering_instruction" || e.kind === "launching_instruction");
   const pending = history.filter((e) => e.kind === "pending_instruction" || e.kind === "retry_instruction");
+  const onlyFeedback = pending.length === 1 && pending[0].isApprovalFeedback;
   return (
     <>
-      {sending.map((item) => <div className="brief-pending" key={item.id} data-instruction-id={item.id} tabIndex={-1}>
-        <p role="status">{item.kind === "launching_instruction" ? "再開処理中 · 取り消し不可" : recipient + " に送信中"}</p>
-        <MessageText text={item.text} />
+      {sending.map((item) => <div className="brief-pending" key={item.id} data-instruction-id={item.id} data-feedback={item.isApprovalFeedback || undefined} tabIndex={-1}>
+        <p role="status">{item.isApprovalFeedback ? "却下済み · 指示を送信中"
+          : item.kind === "launching_instruction" ? "再開処理中 · 取り消し不可" : recipient + " に送信中"}</p>
+        <InstructionText event={item} queued />
       </div>)}
-      {pending.length > 0 && <div className="brief-pending">
-        <p role="status">送信待ち {pending.length} 件</p>
-        {pending.map((item) => <div key={item.id} data-instruction-id={item.id} tabIndex={-1}>
-          <MessageText text={item.text} />
+      {pending.length > 0 && <div className="brief-pending" data-feedback={onlyFeedback || undefined}>
+        {onlyFeedback ? <p role="status">却下済み · 指示は送信待ち</p>
+          : (!current || pending.length > 1) && <p role="status">{pending.every(item => item.kind === "retry_instruction") ? "再開時に送信" : "送信待ち"} {pending.length} 件</p>}
+        {pending.filter(item => item !== current).map((item) => <div key={item.id} data-instruction-id={item.id} tabIndex={-1}>
+          {item.isApprovalFeedback && !onlyFeedback
+            ? <div className="instruction-body"><small>却下済み · 指示は送信待ち</small><InstructionText event={item} queued /></div>
+            : <InstructionText event={item} queued />}
           {item.revision != null && !edit && <button className="link-btn" type="button" disabled={busy}
-            onClick={() => change({ id: item.id, revision: item.revision!, kind: item.kind, guide: item.requestedGuide,
-              original: item.text, text: item.text, saving: false })}>編集</button>}
+            onClick={() => change({ id: item.id, revision: item.revision!, kind: item.kind,
+              original: item.text, ...instructionParts(item), saving: false })}>編集</button>}
           <button className="link-btn" type="button" disabled={busy || edit?.id === item.id}
             onClick={() => void withdraw(item.id, item.revision)}>
-            {item.kind === "retry_instruction" ? "再開時の送信を取り消す" : "取り消す"}
+            {item.isApprovalFeedback ? "指示の送信を取り消す" : item.kind === "retry_instruction" ? "再開時の送信を取り消す" : "取り消す"}
           </button>
         </div>)}
       </div>}
-      {edit && <section className="instruction-edit" aria-label="指示の編集">
-        <strong>送信前の指示を編集</strong>
-        <p>{current ? "編集中も送信は進みます。保存前に送信が始まった場合は元の文が届きます。"
+      {edit && <section className="instruction-edit" aria-label="指示の編集" data-instruction-id={current?.id} tabIndex={-1}>
+        <strong>{edit.kind === "retry_instruction" ? "再開時の指示を編集" : "送信待ちの指示を編集"}</strong>
+        <p>{current ? "更新前に送信が始まると、元の文が届きます。"
           : "指示の内容か送信状況が変わりました。編集は反映されていません。文面をコピーできます。"}</p>
-        <textarea aria-label="編集する指示" rows={3} maxLength={4000} disabled={busy || edit.saving} readOnly={!current}
+        <textarea aria-label="編集する指示" autoFocus rows={2}
+          onFocus={e => e.currentTarget.closest(".instruction-edit")?.scrollIntoView?.({ block:"nearest" })} maxLength={4000} disabled={busy || edit.saving} readOnly={!current}
           value={edit.text} onChange={e => change({ ...edit, text: e.target.value })} />
-        {edit.guide && <p>{keepGuide ? "指定手順 · " : "保存すると手順指定を解除 · "}{edit.guide}</p>}
-        <button className="link-btn" type="button" disabled={edit.saving} onClick={() => change()}>編集を破棄</button>
-        <button className="btn btn-s btn-primary" type="button"
-          disabled={busy || edit.saving || !current || !edit.text.trim() || edit.text.trim() === edit.original}
-          onClick={() => save(d => revise(d.id, d.revision, d.kind, d.text.trim()))}>指示を更新</button>
+        {edit.quote && <section className="reply-quote">
+          {current && <button type="button" className="link-btn" disabled={edit.saving} onClick={() => change({...edit, quote:undefined})}>引用を外す</button>}
+          <QuotedReply {...edit.quote} />
+        </section>}
+        {edit.guide && <p>pstack · {edit.guide} {current &&
+          <button type="button" className="link-btn" disabled={edit.saving} onClick={() => change({...edit, guide:undefined})}>手順指定を解除</button>}</p>}
+        {revised && revised.length > 4000 && <p role="alert">引用・手順を含め4000文字以内にしてください。</p>}
+        {duplicate && <p role="status">{duplicate}</p>}
+        <div className="reply-actions">
+          <button className="link-btn" type="button" disabled={edit.saving} onClick={() => change()}>編集を破棄</button>
+          <button className="btn btn-s btn-primary" type="button"
+            disabled={busy || !!duplicate || edit.saving || !current || !edit.text.trim() || !revised || revised.length > 4000 || revised === edit.original}
+            onClick={() => revised && save(d => revise(d.id, d.revision, d.kind, revised))}>指示を更新</button>
+        </div>
       </section>}
     </>
   );
 }
 
-export function MessageText({ text, className }: { text: string; className?: string }) {
+export function MessageText({ text, className, source }: { text: string; className?: string; source?: number }) {
   const [open, setOpen] = useState(false);
   const lines = text.split("\n");
   const limit = className ? 100 : 160;
-  if (text.length <= limit && lines.length <= 4) return <p className={className}>{text}</p>;
+  if (text.length <= limit && lines.length <= 4) return <p data-quote-source={source} className={className}>{text}</p>;
   const preview = Array.from(text.trim().split("\n").slice(0, 3).join(" ")).slice(0, Math.min(100, limit - 24)).join("");
   return (
-    <details className="brief-long" onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary>{open ? <small>折りたたむ</small>
+    <details className="brief-long" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+      {/* toggle 通知は次の描画より後になることがある。複数行の要約を閉じるのと本文を開くのを同じ描画にする。 */}
+      <summary onClick={event => { event.preventDefault(); setOpen(value => !value); }}>
+        {open ? <small>折りたたむ</small>
         : <span className={className}>{preview}… <small>全文を読む</small></span>}</summary>
-      <p>{text}</p>
+      <p data-quote-source={source}>{text}</p>
     </details>
   );
 }
@@ -742,19 +931,61 @@ function ReplyProgress({ task, event }: { task: Task; event: TaskEvent }) {
     : <details className="reply-progress"><summary>回答前の途中経過 {at}</summary>{content}</details>;
 }
 
+function includesReply(range: Task["unreadReplies"], id: number) {
+  return !!range && (range.ids ? range.ids.includes(id) : id >= range.firstId && id <= range.lastId);
+}
+
 export function hasUnreadRange(task: Task, events: TaskEvent[]) {
   const unread = task.unreadReplies;
   if (!unread) return true;
   const ids = new Set(events.filter(e => e.taskId === task.id && e.kind === "worker_reply"
-    && e.id >= unread.firstId && e.id <= unread.lastId).map(e => e.id));
+    && includesReply(unread, e.id)).map(e => e.id));
   return ids.size === unread.count && ids.has(unread.firstId) && ids.has(unread.lastId);
 }
 
-function Conversation({ messages, task, busy, readReplies, highlight }: Pick<Props, "task" | "busy" | "readReplies"> & { messages: TaskEvent[]; highlight: Task["unreadReplies"] }) {
+function DecisionRecord({ decision }: { decision: NonNullable<Task["latestDecision"]> }) {
+  const { answer, question, at, receivedAt, firstReportAt, previousReport: report } = decision;
+  const [expanded, setExpanded] = useState(false);
+  const selected = report && numberedChoice(answer, report.choices);
+  return <div className="decision-record" role="group" aria-label="直近の回答と受信状況">
+    <div className="decision-receipt">
+      <span>自分の回答<time dateTime={at}>{formatTime(at)}</time></span>
+      <span>{receivedAt ? <>実行役が受信<time dateTime={receivedAt}>{formatTime(receivedAt)}</time></>
+        : firstReportAt ? "報告あり · 回答の受信未確認" : "受信未確認 · 回答後の報告なし"}</span>
+    </div>
+    {report && selected != null ? <p className="decision-answer">
+      <span>{answer}</span>
+      {!expanded && <strong className="decision-match">{report.choices[selected].label}</strong>}
+    </p> : <MessageText text={answer} />}
+    <div className="decision-question"><MessageText text={question} /></div>
+    {report && (!!report.choices.length || report.evidence || report.nextStep) &&
+    <details open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary onClick={event => { event.preventDefault(); setExpanded(value => !value); }}>
+        {report.choices.length ? "回答時の選択肢" : "回答時の状況"}
+      </summary>
+      {!!report.choices.length && <ol>{report.choices.map(({label,consequence}, i) =>
+        <li key={i} data-selected={i === selected || undefined}><b>{label}</b>{consequence && " · " + consequence}</li>)}</ol>}
+      {report.evidence && <MessageText text={report.evidence} />}
+      {report.nextStep && <MessageText text={report.nextStep} />}
+    </details>}
+  </div>;
+}
+
+function Conversation({ decision, messages, task, busy, readReplies, highlight, canQuote }: Pick<Props, "task" | "busy" | "readReplies"> & { decision?: Task["latestDecision"]; messages: TaskEvent[]; highlight: Task["unreadReplies"]; canQuote: boolean }) {
+  const { draft, stale, setQuote } = useReplyDraft(task);
+  const root = useRef<HTMLElement>(null);
+  const picked = useSelectedText(root, canQuote && !busy && !draft.sending && !stale);
+  const source = picked && messages.find(e => e.kind === "worker_reply" && String(e.id) === picked.source && e.text.includes(picked.text));
+  const reply = (event: TaskEvent, excerpt?: string) => {
+    const input = root.current?.closest(".task-brief")?.querySelector<HTMLTextAreaElement>("[data-jump=reply]");
+    setQuote(!excerpt && draft.quote?.id === event.id ? undefined : event, excerpt);
+    input?.focus({preventScroll:true});
+    requestAnimationFrame(() => input?.form?.querySelector(".reply-actions")?.scrollIntoView?.({block:"nearest"}));
+  };
   const running = task.status === "running";
   const unread = task.unreadReplies;
-  const inRange = (id: number) => highlight && id >= highlight.firstId && id <= highlight.lastId;
-  const isUnread = (id: number) => unread && inRange(id);
+  const inRange = (id: number) => includesReply(highlight, id);
+  const isUnread = (id: number) => includesReply(unread, id);
   const loaded = unread && hasUnreadRange(task, messages);
   const last = messages[messages.length - 1];
   const [expanded, setExpanded] = useState(false);
@@ -773,36 +1004,51 @@ function Conversation({ messages, task, busy, readReplies, highlight }: Pick<Pro
     batch.push(message);
     questions.set(message.replyEventId, batch);
   }
-  const recent = entries.filter(e => e === last || e === previous || e.awaitingReply || e.id === previous?.replyEventId ||
+  const resumed = last?.text === "自分: 続きから再開" && (!last.answeredQuestion || !!limitNotice(last.answeredQuestion));
+  const recent = entries.filter(e => (decision && (task.status !== "running" || !decision.firstReportAt) && e.id === decision.answerId) || e === last || e.id === draft.quote?.id || e === previous || e.awaitingReply || e.id === previous?.replyEventId ||
     (e.kind === "worker_reply" && inRange(e.id)) ||
     (e.replyEventId != null && inRange(e.replyEventId)));
-  const visible = expanded ? entries : recent;
+  const visible = expanded ? entries : recent.filter(e => !(resumed && e === last && running));
+  if (!visible.length && entries.length === 1) return null;
   const label = (e: TaskEvent) => {
     if (e === previous) return "同じ質問への前回の回答";
     if (e.laterAnswerId) return "自分 · 同じ質問に新しい回答あり";
-    if (e.answeredQuestion) return "自分 · 回答";
+    if (e.answeredQuestion) return limitNotice(e.answeredQuestion) ? "自分" : "自分 · 回答";
     if (e.kind === "worker_reply") return isUnread(e.id) ? "実行役 · 未読" : "実行役";
+    if (e.isApprovalFeedback) return <><time dateTime={e.at}>{formatTime(e.at)} に却下</time> · {
+      e.kind === "withdrawn_instruction" ? "指示の送信を取り消し" : e.feedbackSent ? "指示を送信済み" : "指示の送信は未確認"
+    }</>;
     if (e.kind === "withdrawn_instruction") return "自分 · 取り消し済み";
     if (e.awaitingReply && e.replyProgress) return running ? "自分 · 結果待ち" : "自分 · 最終回答未記録";
     if (e.awaitingReply) return running ? "自分 · 送信済み・返答待ち" : "自分 · 返答未記録";
     return e.replyEventId && !replies.has(e.replyEventId) ? "自分 · 返答あり" : "自分";
   };
-  const body = (e: TaskEvent) => <>
+  const body = (e: TaskEvent) => decision && e.id === decision.answerId
+    ? <DecisionRecord decision={decision} /> : <>
     <span>{label(e)}</span>
-    <time dateTime={e.at}>{formatTime(e.at)}</time>
+    {!e.isApprovalFeedback && <time dateTime={e.at}>{formatTime(e.at)}</time>}
+    {canQuote && e.kind === "worker_reply" && <button type="button" className="reply-to"
+      aria-label={`この返答に返信 · ${formatTime(e.at)}`} aria-pressed={draft.quote?.id === e.id}
+      style={source === e || (draft.quote?.excerpt && draft.quote.id === e.id) ? {visibility:"hidden"} : undefined}
+      disabled={busy || draft.sending || stale} onClick={() => reply(e)}><Reply size={14} aria-hidden="true" />{draft.quote?.id === e.id ? "返信先" : "返信"}</button>}
     <QuestionGuide event={e} />
-    {e.answeredQuestion && e !== previous && <MessageText text={`質問 · ${e.answeredQuestion}`} />}
-    <MessageText text={e.kind === "note" ? e.text.replace(/^自分:\s*/, "") : e.text} />
+    {e.answeredQuestion && e !== previous && !limitNotice(e.answeredQuestion) && <MessageText text={`質問 · ${e.answeredQuestion}`} />}
+    {e.kind === "instruction" || e.kind === "withdrawn_instruction" ? <InstructionText event={e} />
+      : e.kind === "worker_reply" && task.status === "done" && task.source !== SOURCE_GATE && e.text === task.result
+        ? <span> · 完了報告と同じ内容</span>
+      : <MessageText source={e.kind === "worker_reply" ? e.id : undefined} text={e.kind === "note" ? e.text.replace(/^自分:\s*/, "") : e.text} />}
     <ReplyProgress task={task} event={e} />
   </>;
   return (
-    <section className="brief-messages" aria-label="担当とのやりとり">
-      {entries.length > recent.length && <button type="button" className="link-btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+    <section className="brief-messages" ref={root} aria-label="担当とのやりとり">
+      {picked && source && <QuoteAction picked={picked} label="選択箇所に返信" onPick={text => reply(source, text)} />}
+      {(entries.length > recent.length || resumed) && <button type="button" className="link-btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? "最新のやりとりに戻す" : `直近のやりとりを表示（${messages.length}件）`}
       </button>}
       {visible.map(e => {
         const batch = questions.get(e.id);
         return <div key={e.id} className={e.kind === "worker_reply" ? "from-worker" : "from-user"}
+          data-highlight={e.kind === "worker_reply" && inRange(e.id) || undefined}
           data-instruction-id={e.id} tabIndex={-1}>
           {batch && <div className="reply-targets" role="group" aria-label="返答先の指示">
             {batch.map(q => <div key={q.id} data-instruction-id={q.id} tabIndex={-1}>{body(q)}</div>)}
@@ -817,63 +1063,6 @@ function Conversation({ messages, task, busy, readReplies, highlight }: Pick<Pro
         onClick={() => readReplies(unread.lastId)}>返答 {unread.count}件を既読にする</button>}
     </section>
   );
-}
-
-const questions = [
-  ["ketchup", "進捗を要約", "前回の連絡から変わったこと、残りの作業、私の判断が必要な点を分けて簡潔に返信してください。"],
-  ["why", "判断の根拠", "現在の方針を選んだ理由と、判断に使った事実・記録を簡潔に返信してください。"],
-  ["blast-radius", "変更の影響範囲", "影響する機能・呼び出し元と、影響を確認した範囲・未確認の範囲を分けて返信してください。"],
-  ["in-your-own-words", "目的と完了条件", "この仕事の目的と、どこまで確認できれば完了と考えているかを自分の言葉で返信してください。"],
-  ["show-me-your-work", "作業の経緯", "これまでの作業を、実施したこと・判断の理由・確認結果の順で簡潔に返信してください。"],
-] as const;
-
-function PstackRequests({ client, onChoose, busy }: {
-  client: BelphClient; onChoose: (text: string, guide: string) => void; busy: boolean;
-}) {
-  const [catalog, setCatalog] = useState<PstackCatalog>();
-  const [failed, setFailed] = useState(false);
-  const [query, setQuery] = useState("");
-  const all = [...(catalog?.guides ?? []), ...(catalog?.playbooks ?? [])];
-  const terms = query.trim().toLowerCase().split(/\s+/);
-  const matches = all.filter(({ name, when }) => {
-    const label = questions.find(([id]) => id === name)?.[1] ?? "";
-    const keywords = [name, when, label].join(" ").toLowerCase();
-    return terms.every(term => keywords.includes(term));
-  });
-  const available = questions.filter(([name]) => matches.some(g => g.name === name));
-  const others = matches.filter(g => !questions.some(([id]) => id === g.name));
-  const choose = (name: string, text: string) => onChoose(
-    `pstack の ${name} を参照して、${text}追加の変更や外部送信は不要です。`, name);
-
-  return <details className="pstack-requests" onToggle={e => {
-    if (!e.currentTarget.open) return;
-    setFailed(false);
-    setQuery("");
-    setCatalog(undefined);
-    client.checkPstack().then(setCatalog, () => setFailed(true));
-  }}>
-    <summary>pstack の手順で実行役に質問</summary>
-    {failed ? <p role="alert">手順を確認できません。設定で pstack の状態を確認してください。</p>
-      : !catalog ? <p>手順を確認中…</p>
-      : !all.length ? <p>質問に使える手順が見つかりません。</p>
-      : <>
-        <p>選んだ質問を下書きに入れます。送信前に編集できます。</p>
-        <input type="search" aria-label="pstack の手順を検索" placeholder={`名前や用途で検索（全${all.length}件）`}
-          value={query} onChange={e => setQuery(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault(); }} />
-        {!matches.length && <p role="status">該当する手順がありません。</p>}
-        {available.map(([name, label, text]) => <button type="button" className="btn btn-s" disabled={busy}
-          key={name} onClick={() => choose(name, text)}>
-          {label} <small>{name}</small>
-        </button>)}
-        {!!others.length && <div className="pstack-results">
-          {others.map(({ name, when }) => <button type="button" key={name} disabled={busy}
-            onClick={() => choose(name, "この手順に照らして、現状の根拠・不足している確認・次の一手を簡潔に返信してください。")}>
-            {when}<small>{name}</small>
-          </button>)}
-        </div>}
-      </>}
-  </details>;
 }
 
 type StepLink = NonNullable<Task["stepMessages"]>[number];
@@ -931,7 +1120,7 @@ function StepThread({ task, links, events }: Pick<Props, "task" | "events"> & { 
   </div>;
 }
 
-export function WorkerPlan({ task, events, busy: pendingAction, focusReply }: Pick<Props, "task" | "busy" | "events"> & { focusReply?: () => void }) {
+function WorkerPlan({ task, events, busy: pendingAction, focusReply }: Pick<Props, "task" | "busy" | "events" | "focusReply">) {
   const { draft, setTarget } = useReplyDraft(task);
   const { target } = draft;
   const busy = pendingAction || draft.sending;
@@ -971,56 +1160,72 @@ export function WorkerPlan({ task, events, busy: pendingAction, focusReply }: Pi
   </details>;
 }
 
-function TaskReply({ task, changes, button, busy: pending, send, pstackClient, placeholder, delivery }: Pick<Props, "task" | "changes" | "busy" | "send" | "pstackClient"> & {
+function TaskReply({ task, events, button, busy: pending, send, pstackClient, scheduleResume, placeholder, delivery, workspace }: Pick<Props, "workspace" | "scheduleResume" | "task" | "events" | "busy" | "send" | "pstackClient"> & {
   button: string; placeholder?: string; delivery?: string;
 }) {
   const choices = task.status === "needs_you" ? task.brief?.choices ?? [] : [];
-  const { draft, setText, setTarget, setLine, submit, stale, carryOver } = useReplyDraft(task);
-  const { target, line } = draft;
-  const missingLine = line && !containsLine(changes.diff, line);
-  const busy = pending || draft.sending;
+  const { draft, setText, setTarget, setQuote, setWorkspace, submit, stale, carryOver } = useReplyDraft(task);
+  const { target, quote } = draft;
+  const excerpt = quote?.text.replace(/\s+/g, " ").trim();
+  const quoteText = quote?.excerpt?.replace(/[\r\n]+/g, " ") ??
+    (excerpt && Array.from(excerpt).length > 96 ? Array.from(excerpt).slice(0,96).join("") + "…" : excerpt);
+  const allowGuide = task.pstackActive && task.status === "running" && task.executor === "background" && pstackClient;
+  const busy = pending || draft.sending || !!workspace?.submitted;
   const work = workProgress(task);
   const selected = target && work?.steps[target.index];
   const changed = target && (selected?.text !== target.text || selected.status !== target.status);
-  const message = (target ? `「${target.text}」について\n` : "") + draft.text.trim()
-    + (line ? `\n対象行 · ${line.label}` : "");
-  const disabled = busy || stale || !!changed || !!missingLine || (!!line && changes.loading)
-    || !draft.text.trim() || message.length > 4000;
+  const message = (target ? `「${target.text}」について\n` : "") + withGuide(draft.text.trim(),draft.guide)
+    + (quote ? `\n返信先 · 実行役 ${formatTime(quote.at)}（返答 ${quote.id}）「${quoteText}」` : "");
+  const samePlace = task.status === "blocked" && task.blocker?.endsWith(STOPPED_SUFFIX) &&
+    !!workspace?.bound && !workspace.missing;
+  const resume = (!!providerPause(task) || samePlace) && !draft.text.trim() && !target;
+  const duplicate = duplicateQuestion(task, events, message);
+  const resetAt = resume && !quote && !draft.guide && !stale ? scheduleResume?.at : undefined;
+  const timed = resetAt != null;
+  const after = timed ? formatTime(new Date(resetAt * 1000).toISOString()) : null;
+  const first = workspace?.first && draft.restoredFrom == null && !quote && !target;
+  const choice = first && !workspace.bound ? draft.workspace : undefined;
+  const outdated = !!first && workspaceChanged(workspace, task, choice);
+  const start = first && (!!choice || !message);
+  const startLabel = busy ? "開始しています…" : choice ? "専用の作業場所で開始" : workspace?.bound ? "同じ作業場所で開始" : "本文のまま開始";
+  const disabled = busy || !!duplicate || stale || (!!draft.guide && !allowGuide) || !!changed
+    || (task.status !== "running" && !!workspace?.missing) || (!!samePlace && workspace.loading)
+    || (!!first && (workspace.loading || !!workspace.error || outdated))
+    || (!start && !resume && !draft.text.trim()) || message.length > 4000;
+  const submitLabel = start || (first && workspace.bound) ? startLabel
+    : resume ? samePlace ? "同じ場所で再開" : scheduleResume ? "今すぐ再開" : "続きから再開"
+    : quote?.excerpt && button === "追加指示を送る" ? "返信する" : button;
   const box = useRef<HTMLTextAreaElement>(null);
+  const picker = useGuidePicker(allowGuide || undefined, box, draft, setText, busy || stale);
   const select = (choice: DecisionChoice) => {
     const current = draft.text;
     const previous = choices.find((c) => current === c.label || current.startsWith(c.label + "\n"));
     const rest = previous ? current.slice(previous.label.length).replace(/^\n/, "") : current;
     setText([choice.label, rest].filter(Boolean).join("\n"));
-    box.current?.focus();
+    box.current?.focus({ preventScroll:true });
+    box.current?.form?.querySelector(".reply-actions")?.scrollIntoView?.({block:"nearest"});
   };
   return (
-    <form onSubmit={async (e) => {
+    <form className={providerPause(task) ? "resume-form" : undefined} data-schedulable={!!scheduleResume || undefined} onSubmit={async (e) => {
       e.preventDefault();
-      if (!disabled) {
-        await submit(() => send(message, target ? JSON.stringify(target) : undefined, draft.guide));
+      if (!disabled && !picker.open) {
+        if (start) await submit(() => workspace.start(message, choice ?? null), true);
+        else if (resume) await submit(() => send("続きから再開"), true);
+        else await submit(() => send(message, target ? JSON.stringify(target) : undefined, draft.guide, {
+          restoredFrom: draft.restoredFrom, quotedReplyId: quote?.id,
+        }));
       }
     }}>
-      {pstackClient && task.pstackActive && task.status === "running" && task.executor === "background" && !draft.text &&
-        <PstackRequests client={pstackClient} busy={busy} onChoose={(text, name) => {
-          setText(text, name);
-          box.current?.focus();
-        }} />}
-      {draft.guide && <p className="brief-event">指定手順 · {draft.guide}（冒頭の指定を削除すると解除）</p>}
-      {task.status === "running" && task.quietSince && !draft.text && !target && !line &&
+      {task.status === "running" && task.quietSince && !draft.text && !target && !quote && !duplicateQuestion(task, events, progressQuestion) &&
         <button type="button" className="link-btn" disabled={busy} onClick={() => {
-          setText("今の作業を中断せず、次に報告できる時点で、最後に確認した結果・現在の処理や待ちの理由・次の一手を返信してください。");
+          setText(progressQuestion);
           box.current?.focus();
-        }}>進捗を尋ねる文を下書きに入れる</button>}
-      {line && <p className="step-target">
-        {missingLine && !changes.loading && <strong role="alert">対象行を確認できません。選び直すか、指定を外してください。</strong>}
-        {line.label} <button type="button" className="link-btn" disabled={busy} onClick={() => setLine()}>行の指定を外す</button>
-      </p>}
+        }}>進捗を聞く</button>}
       {target && <p className="step-target">
         {changed && <strong role="alert">対象の状況が変わりました。選び直すか、指定を外してください。</strong>}
         指示先 · {target.text} <button type="button" className="link-btn" disabled={busy} onClick={() => setTarget(null)}>指定を外す</button>
       </p>}
-      {task.status === "needs_you" && task.previousAnswer && <div className="previous-answer">
+      {task.status === "needs_you" && !providerPause(task) && task.previousAnswer && <div className="previous-answer">
         <strong>同じ質問への前回の回答</strong>
         {task.previousContext && <time dateTime={task.previousContext.at}> · {formatTime(task.previousContext.at)}</time>}
         <MessageText text={task.previousAnswer} />
@@ -1032,7 +1237,7 @@ function TaskReply({ task, changes, button, busy: pending, send, pstackClient, p
       </div>}
       {choices.length > 0 && (
         <fieldset className="decision-choices" disabled={busy || stale}>
-          <legend>回答案を選んで編集</legend>
+          <legend>回答案</legend>
           {choices.map((choice) => (
             <button key={choice.label} type="button" className="decision-choice" onClick={() => select(choice)}
               aria-pressed={draft.text === choice.label || draft.text.startsWith(choice.label + "\n")}>
@@ -1042,20 +1247,53 @@ function TaskReply({ task, changes, button, busy: pending, send, pstackClient, p
           ))}
         </fieldset>
       )}
-      {stale && <p role="alert">状況が変わりました。下書きを確認してから送信してください。
-        <button className="link-btn" type="button" disabled={busy} onClick={carryOver}>下書きを引き継ぐ</button>
+      {stale && <p role="alert" className="previous-draft">
+        {task.status === "needs_you" && !providerPause(task)
+          ? "今回の質問が届く前の下書きです。" : "状況が変わりました。下書きを確認してから送信してください。"}
+        <button className="link-btn" type="button" disabled={busy} onClick={() => {
+          carryOver();
+          box.current?.focus({ preventScroll:true });
+        }}>下書きを引き継ぐ</button>
       </p>}
-      <textarea data-jump="reply" ref={box} rows={2} aria-label="担当へのメッセージ" placeholder={
-        line ? "この行について実行役に質問・追加指示" : placeholder ? placeholder :
-        task.status === "blocked" ? "再開できる理由や変更点を伝える" :
-        task.status === "todo" ? "着手前に伝えたい条件や優先事項" :
-        choices.length ? "自分の言葉で回答することもできます" : "担当への回答"
+      {quote && <section className="reply-quote" aria-label="返信先">
+        <button type="button" className="link-btn" disabled={busy} onClick={() => { setQuote(); box.current?.focus(); }}>引用を外す</button>
+        {quote.excerpt ? <div className="selected-excerpt">
+          <span>{formatTime(quote.at)} の返答から引用</span>
+          <MessageText key={quote.id} text={quoteText ?? ""} />
+        </div> : <QuotedReply key={quote.id} label={formatTime(quote.at)} text={quoteText ?? ""} />}
+      </section>}
+      {picker.control}
+      {first && workspace.startError && <p role="alert" className="inline-error workspace-start-error">{workspace.startError}</p>}
+      {first && <WorkspaceChoice view={workspace} selected={choice} change={value => {
+        workspace.clearError();
+        setWorkspace(value);
+      }} disabled={busy || stale} changed={outdated} />}
+      <textarea data-jump="reply" ref={box} rows={resume ? 1 : 2} aria-label="担当へのメッセージ" placeholder={
+        placeholder ? placeholder :
+        samePlace ? "再開時の追加指示（任意）" : task.status === "blocked" ? "再開できる理由や変更点を伝える" :
+        first ? "追加の指示（任意）" : task.status === "todo" ? "着手前に伝えたい条件や優先事項" :
+        choices.length ? "回答案を選ぶか、直接入力" : "担当への回答"
       }
-        maxLength={4000} disabled={busy} value={draft.text} onChange={(e) => setText(e.target.value)} />
+        maxLength={4000} disabled={busy} value={draft.text} onChange={picker.onChange}
+        aria-controls={picker.listId} aria-activedescendant={picker.activeId}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (picker.onKeyDown(e)) return;
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && task.status === "running") {
+            e.preventDefault();
+            if (!disabled && !e.repeat) e.currentTarget.form?.requestSubmit();
+          }
+        }} />
       {message.length > 4000 && <p role="alert">回答は指示先を含め4000文字以内にしてください。</p>}
       <div className="reply-actions">
-        {delivery && !!draft.text.trim() && <small>{delivery}</small>}
-        <button className="btn btn-s btn-primary" disabled={disabled}>{button}</button>
+        {duplicate ? <small role="status">{duplicate}</small> : delivery && !!draft.text.trim() && <small>{delivery}</small>}
+        {resume && scheduleResume && !quote && !draft.guide && !stale &&
+          <button className={"btn btn-s schedule-resume" + (timed ? " btn-primary" : "")} type="button" disabled={disabled}
+            title={after ? after + " 以降にこの仕事だけを1回再開します" : "この仕事だけを15分後に1回再開します"} onClick={scheduleResume.reserve}>
+            <Clock3 size={15} aria-hidden="true" />{after ? after + " 以降に再開" : "15分後に再開"}
+          </button>}
+        <button type="submit" className={timed ? "btn btn-s" : "btn btn-s btn-primary"} disabled={disabled || picker.open}
+          title={task.status === "running" ? "Ctrl+Enter で送信" : undefined} aria-keyshortcuts={task.status === "running" ? "Control+Enter Meta+Enter" : undefined}>{submitLabel}</button>
       </div>
     </form>
   );

@@ -190,9 +190,9 @@ describe("ボードの要対応", () => {
     const box = screen.getByRole("textbox", { name: "担当へのメッセージ" });
     await user.type(box, "返品を優先");
     expect(screen.queryByRole("region", { name: "実行役の検証報告" })).toBeNull();
-    expect(screen.getByRole("button", { name: "検証報告 · 成功 1件" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "検証 · コマンド正常終了 1件" })).toHaveAttribute("aria-expanded", "false");
     await openChecks(user);
-    expect(screen.getByText("実行役が使った手順 · poteto-mode")).toBeVisible();
+    expect(screen.getByText("報告で参照した手順 · poteto-mode")).toBeVisible();
     expect(screen.getByText(/pytest · 正常終了（終了コード 0）/)).toBeVisible();
     expect(screen.queryByRole("region", { name: "検証コマンドの実行記録" })).toBeNull();
     const { tasks } = await client.getSnapshot();
@@ -217,7 +217,7 @@ describe("ボードの要対応", () => {
     const card = within(screen.getByRole("dialog"));
     await user.click(card.getByRole("button", { name: /実行失敗 · cargo test/ }));
     expect(card.getByText("終了コード 101")).toBeVisible();
-    expect(card.getByRole("button", { name: "許可" })).toBeEnabled();
+    expect(card.getByRole("button", { name: "今回だけ許可" })).toBeEnabled();
     expect(callsOf(client, "decideApproval")).toHaveLength(0);
   });
 
@@ -228,7 +228,7 @@ describe("ボードの要対応", () => {
     await user.click(screen.getByRole("button", { name: /今回は小規模な更新のみ/ }));
     await user.click(close());
     await user.click(screen.getByRole("button", { name: /の承認依頼を確認/ }));
-    await user.click(screen.getByRole("button", { name: "許可" }));
+    await user.click(screen.getByRole("button", { name: "今回だけ許可" }));
     expect(screen.getByRole("region", { name: "要対応 1件" })).toBeInTheDocument();
     await user.click(answer());
     await user.click(screen.getByRole("button", { name: "回答して再開" }));
@@ -245,7 +245,7 @@ describe("ボードの要対応", () => {
     expect(screen.getByRole("region", { name: "Belph が対応中 1件" })).toBeInTheDocument();
     expect(screen.queryByText("回答して再開")).toBeNull();
     await user.click(screen.getByRole("button", { name: /の承認依頼を確認/ }));
-    await user.click(screen.getByRole("button", { name: "許可" }));
+    await user.click(screen.getByRole("button", { name: "今回だけ許可" }));
     expect(answer()).toBeVisible();
     expect(screen.getByRole("region", { name: "要対応 1件" })).toBeInTheDocument();
   });
@@ -461,6 +461,81 @@ describe("スイッチと設定", () => {
 describe("ボード", () => {
   const card = (id: number) => screen.getByRole("button", { name: new RegExp(`^#${id} `) });
 
+  it("本人の仕事を完了にしても選択した1件だけを完了欄に残し、閉じると同じ行へ戻る", async () => {
+    const { user } = await setup(s => { s.tasks.push(...demoFactoryTasks()); });
+    await user.click(card(17));
+    await user.click(screen.getByRole("button", { name: "完了にする" }));
+    expect(card(17)).toHaveAttribute("aria-current", "true");
+    expect(card(17).closest(".bcol-done")).not.toBeNull();
+    expect(document.querySelectorAll(".bcol-done [data-ticket]")).toHaveLength(1);
+    expect(document.querySelector(".drawer-title")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(card(17)).toHaveFocus();
+    expect(document.querySelectorAll(".bcol-done [data-ticket]")).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: /^#17 / })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "完了にする" })).toBeNull();
+  });
+
+  it("新たな完了で選択した仕事が4件目になっても、3件の表示を保ち選択元へ戻れる", async () => {
+    const { user, client } = await setup(s => {
+      s.approvals = [];
+      const done = s.tasks.find(t => t.id === 8)!;
+      s.tasks = [1, 2, 3, 4, 5].map(n => ({
+        ...done, id: 100 + n, title: `店舗${n}の在庫確認`, updatedAt: new Date(Date.now() - n * 60_000).toISOString(),
+      }));
+    });
+    const ids = () => [...document.querySelectorAll<HTMLElement>(".bcol-done [data-ticket]")].map(el => el.dataset.ticket);
+    expect(ids()).toEqual(["101", "102", "103"]);
+    await user.click(card(103));
+    expect(ids()).toEqual(["101", "102", "103"]);
+    const { tasks } = await client.getSnapshot();
+    tasks.push({ ...tasks[0], id: 106, title: "全店の在庫確認", updatedAt: new Date().toISOString() });
+    act(() => client.emit("tasks-changed", tasks));
+    expect(ids()).toEqual(["106", "101", "103"]);
+    expect(card(103)).toHaveAttribute("aria-current", "true");
+    await user.keyboard("{Escape}");
+    expect(card(103)).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "残り3件を表示" }));
+    await user.click(card(105));
+    await user.keyboard("{Escape}");
+    expect(ids()).toHaveLength(6);
+    expect(card(105)).toHaveFocus();
+  });
+
+  it("更新をすべて確認して完了の行が通常の一覧に戻った場合も同じ仕事に復帰する", async () => {
+    const { user } = await setup(s => {
+      const done = s.tasks.find(t => t.id === 8)!;
+      done.statusDigest = { previous: "running", through: 8, count: 1 };
+      done.statusChanges = [{ at: done.updatedAt, previous: "running", current: "done", reason: done.result }];
+    });
+    await user.click(screen.getByText("更新のある仕事 1件"));
+    await user.click(card(8));
+    await user.click(screen.getByText("変更通知 1件を既読にする"));
+    expect(card(8)).toHaveAttribute("aria-current", "true");
+    expect(card(8).closest(".bcol-done")).not.toBeNull();
+    await user.keyboard("{Escape}");
+    expect(card(8)).toHaveFocus();
+  });
+
+  it("既読で絞り込みの対象から外れた場合は、別の仕事に移らず更新一覧の見出しへ戻る", async () => {
+    const at = new Date().toISOString();
+    const { user, client } = await setup(s => {
+      s.tasks.find(t => t.id === 13)!.unreadReplies = { firstId: 2, lastId: 2, count: 1, preview: "集計済み" };
+      s.tasks.find(t => t.id === 8)!.checkDigest = { at, through: 12, label: "在庫照合", failures: 0, recoveries: 1, recovered: true };
+    });
+    client.getTaskEvents = async taskId => [{ id: 2, taskId, at, kind: "worker_reply", text: "集計済み" }];
+    await user.click(screen.getByText("更新のある仕事 2件"));
+    await user.selectOptions(screen.getByRole("combobox", { name: "表示する仕事" }), "unread");
+    await user.click(card(13));
+    await user.click(await screen.findByRole("button", { name: "返答 1件を既読にする" }));
+    expect(screen.getByText("該当する更新はありません")).toBeVisible();
+    expect(document.querySelector(".drawer-title")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.getByText("すべての仕事に戻る").closest("summary")).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "表示する仕事" })).toHaveValue("unread");
+  });
+
   it("同じ仕事の送信状況・返答・変更を一行にまとめ、ボードで確認して実行役へ追加指示できる", async () => {
     const at = new Date().toISOString();
     const { user, client } = await setup(s => {
@@ -490,7 +565,11 @@ describe("ボード", () => {
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     expect(await panel.findByText("書籍は何件？")).toBeVisible();
     expect(panel.getByText("書籍は3件です")).toBeVisible();
-    expect(panel.getByText("別の未送信")).toBeVisible();
+    const detail = within(screen.getByRole("dialog", { name: /^#13 / }));
+    const delivery = detail.getByRole("region", { name: "指示の送信を確認" });
+    expect(within(delivery).getByText("別の未送信")).toBeVisible();
+    expect(delivery.compareDocumentPosition(panel.getByText("書籍は3件です")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(detail.getAllByText("別の未送信")).toHaveLength(1);
     await user.type(panel.getByRole("textbox", { name: "担当へのメッセージ" }), "雑誌も確認");
     await user.click(panel.getByText("追加指示を送る"));
     expect(callsOf(client,"messageTask")).toEqual([[13,"雑誌も確認","running"]]);
@@ -555,17 +634,16 @@ describe("ボード", () => {
       { id: 2, taskId, kind: "worker_reply", text: "集計済み", at: new Date().toISOString() },
       ...(await original(taskId)).filter(e => e.kind === "pending_instruction"),
     ];
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    expect(card(13)).toHaveTextContent("集計済み");
+    await user.click(card(13));
+    expect(screen.queryByText("すべての仕事に戻る")).toBeNull();
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     await user.type(await panel.findByRole("textbox"), "倉庫別に確認");
     await user.click(panel.getByText("追加指示を送る"));
     expect(await panel.findByText("倉庫別に確認")).toBeVisible();
     await user.click(panel.getByText("返答 1件を既読にする"));
-    expect(list.getByText("送信待ち 1件")).toBeVisible();
-    expect(list.queryByRole("textbox")).toBeNull();
+    expect(within(card(13)).getByText("送信待ち 1件")).toBeVisible();
+    expect(screen.getAllByRole("textbox", {name:"担当へのメッセージ"})).toHaveLength(1);
     await user.click(await panel.findByText("取り消す"));
     expect(callsOf(client, "withdrawInstruction")).toEqual([[13,4]]);
     expect(screen.queryByText("更新のある仕事 1件")).toBeNull();
@@ -576,10 +654,8 @@ describe("ボード", () => {
       Object.assign(s.tasks.find(t => t.id === 13)!, { status: "running", executor: "background" });
     });
     await act(async () => { await client.messageTask(13,"注文を確認",(await client.getSnapshot()).tasks.find(t => t.id === 13)!,null); });
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    expect(screen.queryByText(/更新のある仕事/)).toBeNull();
+    await user.click(card(13));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     await user.type(await panel.findByRole("textbox", { name: "担当へのメッセージ" }), "下書き");
     await user.click(panel.getByRole("button", { name: "編集" }));
@@ -587,7 +663,7 @@ describe("ボード", () => {
     await user.clear(editor);
     await user.type(editor, "書籍の注文を確認");
     await user.keyboard("{Escape}");
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    await user.click(card(13));
     const drawer = within(screen.getByRole("dialog", { name: /#13/ }));
     expect(await drawer.findByRole("textbox", { name: "編集する指示" })).toHaveValue("書籍の注文を確認");
     const save = drawer.getByRole("button", { name: "指示を更新" });
@@ -605,10 +681,8 @@ describe("ボード", () => {
       Object.assign(s.tasks.find(t => t.id === 13)!, { status: "running", executor: "background" });
     });
     await act(async () => { await client.messageTask(13,"注文を確認",(await client.getSnapshot()).tasks.find(t => t.id === 13)!,null); });
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    expect(screen.queryByText(/更新のある仕事/)).toBeNull();
+    await user.click(card(13));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     await user.click(await panel.findByRole("button", { name: "編集" }));
     await user.type(panel.getByRole("textbox", { name: "編集する指示" }), "、雑誌は除外");
@@ -636,10 +710,8 @@ describe("ボード", () => {
       task.instructionQueue = [{ id: 8, kind: "launching_instruction" }];
       client.emit("tasks-changed", structuredClone(tasks));
     };
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    await user.click(list.getByRole("button", { name: /^#15 / }));
+    expect(screen.queryByText(/更新のある仕事/)).toBeNull();
+    await user.click(card(15));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     expect(await panel.findByText("注文も確認")).toBeVisible();
     await user.click(panel.getAllByText("再開時の送信を取り消す")[0]);
@@ -658,10 +730,8 @@ describe("ボード", () => {
     });
     const at = new Date().toISOString();
     client.getTaskEvents = async taskId => [{ id: 8, taskId, at, kind: "steering_instruction", text: "個数は？" }];
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    expect(screen.queryByText(/更新のある仕事/)).toBeNull();
+    await user.click(card(13));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     expect(await panel.findByText("OpenCode に送信中")).toBeVisible();
     expect(panel.queryByText("取り消す")).toBeNull();
@@ -671,7 +741,7 @@ describe("ボード", () => {
     act(() => client.emit("tasks-changed", tasks));
     expect(await panel.findByText("自分 · 送信済み・返答待ち")).toBeVisible();
     expect(panel.getByText("個数は？")).toBeVisible();
-    expect(list.queryByText("取り消す")).toBeNull();
+    expect(within(card(13)).queryByText("取り消す")).toBeNull();
   });
 
   it("途中経過を開いたまま更新し、最終回答までは結果待ちのままにする", async () => {
@@ -690,11 +760,8 @@ describe("ボード", () => {
     ];
     expect(within(card(13)).getByText("結果待ち 1件")).toBeVisible();
     expect(within(card(13)).getByText("返答待ち 1件")).toBeVisible();
-    const summary = screen.getByText("更新のある仕事 1件");
-    await user.click(summary);
-    const list = within(summary.closest("details")!);
-    expect(list.getByText("返答待ち 1件 · 結果待ち 1件")).toBeVisible();
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    expect(screen.queryByText(/更新のある仕事/)).toBeNull();
+    await user.click(card(13));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     const thread = within(await panel.findByRole("region", { name: "担当とのやりとり" }));
     expect(thread.getByText("倉庫を確認します")).toBeVisible();
@@ -724,16 +791,13 @@ describe("ボード", () => {
     client.getTaskEvents = async taskId => [
       { id: 8, taskId, kind: "worker_reply", text: "在庫あり", at: new Date().toISOString() },
     ];
-    const summary = screen.getByText("更新のある仕事 1件");
-    const list = within(summary.closest("details")!);
-    await user.click(summary);
-    await user.click(list.getByRole("button", { name: /^#13 / }));
+    await user.click(card(13));
     const panel = within(screen.getByRole("region", { name: "状況と次の一手" }));
     expect(await panel.findByText("返答 1件を既読にする")).toBeVisible();
     tasks.find(t => t.id === 13)!.unreadReplies = { firstId: 8, lastId: 11, count: 2, preview: "注文も確認" };
     act(() => client.emit("tasks-changed", tasks));
     expect(panel.queryByText(/既読にする/)).toBeNull();
-    expect(list.getByRole("button", { name: /^#13 / })).toHaveTextContent("注文も確認");
+    expect(card(13)).toHaveTextContent("注文も確認");
     expect(await screen.findByRole("alert")).toHaveTextContent("返答が更新されました");
     expect(panel.queryByText(/既読にする/)).toBeNull();
     expect(callsOf(client,"readReplies")).toHaveLength(0);
@@ -751,16 +815,16 @@ describe("ボード", () => {
     const list = within(summary.closest("details")!);
     expect(list.getByText(/pytest · 連続失敗を検出/)).toBeVisible();
     expect(list.getByText(/pytest · 連続失敗を検出 · 同条件で3回失敗/)).toBeVisible();
-    expect(list.getByText("変更 1件を確認済みにする")).toBeEnabled();
+    expect(list.getByText("変更通知 1件を既読にする")).toBeEnabled();
     const { tasks } = await client.getSnapshot();
     const task = tasks.find(t => t.id === 13)!;
     task.checkDigest = { ...task.checkDigest!, through: 19, recovered: true, recoveries: 1 };
     task.observedChecks = [{ at, label: "pytest", failed: false, failureCount: 3, recovered: true, exitCode: 0 }];
     act(() => client.emit("tasks-changed", tasks));
     expect(list.getByText(/pytest · 連続失敗後に正常終了/)).toBeVisible();
-    expect(list.getByText("変更 0件を確認済みにする")).toBeDisabled();
+    expect(list.getByText("変更通知 0件を既読にする")).toBeDisabled();
     await user.click(list.getByText("新しい変更 1件も含める"));
-    await user.click(list.getByText("変更 1件を確認済みにする"));
+    await user.click(list.getByText("変更通知 1件を既読にする"));
     expect(callsOf(client, "acknowledgeChanges")).toEqual([[[], [19]]]);
   });
 
@@ -774,7 +838,7 @@ describe("ボード", () => {
       task.unreadReplies = { firstId: 53, lastId: 53, count: 1, preview: "在庫確認" };
     });
     await user.click(screen.getByText("更新のある仕事 1件"));
-    await user.click(screen.getByText("変更 1件を確認済みにする"));
+    await user.click(screen.getByText("変更通知 1件を既読にする"));
     expect(callsOf(client, "acknowledgeChanges")).toEqual([[[8], [52]]]);
     expect(screen.queryByText("検証に変化 1件")).toBeNull();
     expect(screen.queryByText("状態が変わった仕事 1件")).toBeNull();
@@ -791,13 +855,15 @@ describe("ボード", () => {
       task.unreadReplies = { firstId: 12, lastId: 12, count: 1, preview: "調査しました" };
     });
     expect(screen.queryByRole("button", { name: /^判断待ち/ })).toBeNull();
+    const lane = within(screen.getByRole("region", { name: "要対応 2件" }));
+    expect(lane.getByRole("button", { name: /^#9 / })).toHaveTextContent("回答する");
     const summary = screen.getByText("更新のある仕事 1件");
     await user.click(summary);
     const list = within(summary.closest("details")!);
+    expect(screen.queryByRole("region", { name: "要対応 2件" })).toBeNull();
+    const ticket = screen.getByRole("button", { name: /^#9 / });
+    expect(ticket).toHaveTextContent((await client.getSnapshot()).tasks.find(t => t.id === 9)!.needs!);
     expect(list.queryByText("根拠を見て回答")).toBeNull();
-    const lane = within(screen.getByRole("region", { name: "要対応 2件" }));
-    const ticket = lane.getByRole("button", { name: /^#9 / });
-    expect(ticket).toHaveTextContent("回答する");
     await user.click(ticket);
     const panel = within(screen.getByRole("dialog", { name: /#9/ }));
     expect(panel.getByLabelText("実行役の報告")).toHaveTextContent("返品のテストが2件失敗");
@@ -835,10 +901,10 @@ describe("ボード", () => {
     expect(list.getByText("4件中 1件を表示")).toBeVisible();
     expect(list.getByText(/#82 /)).toBeVisible();
     expect(list.queryByText(/#81 |#83 |#84 /)).toBeNull();
-    await user.click(list.getByText("変更 1件を確認済みにする"));
+    await user.click(list.getByText("変更通知 1件を既読にする"));
     expect(callsOf(client,"acknowledgeChanges")).toEqual([[[82]]]);
     expect(list.getByText("該当する更新はありません")).toBeVisible();
-    expect(list.queryByText(/件を確認済みにする/)).toBeNull();
+    expect(list.queryByText(/変更通知 .*件を既読にする/)).toBeNull();
     await user.selectOptions(filter, "checks");
     expect(list.getByText(/#84 /)).toBeVisible();
     expect(list.getByText("3件中 1件を表示")).toBeVisible();
@@ -864,17 +930,17 @@ describe("ボード", () => {
     await user.click(summary);
     const list = within(summary.closest("details")!);
     const first = list.getAllByRole("button")[0];
-    expect(first).toHaveTextContent("要対応に戻る · 2回");
+    expect(first).toHaveTextContent("要対応に戻る · 状態変更2回");
     expect(first).toHaveTextContent("注文範囲の確認");
     expect(list.getByText(/新着 → 完了/)).toBeVisible();
     await user.click(first);
     await user.click(within(screen.getByRole("dialog", { name: /#9/ })).getByRole("button", { name: "詳細を閉じる" }));
-    await list.findByText("変更 2件を確認済みにする");
+    await list.findByText("変更通知 2件を既読にする");
     tasks.find(t => t.id === 9)!.statusDigest = { previous: "needs_you", through: 14, count: 4 };
     act(() => client.emit("tasks-changed", tasks));
     expect(list.getByText(/新着の変更 · #9/)).toBeVisible();
     expect(list.getByText("新しい変更 1件も含める")).toBeVisible();
-    await user.click(list.getByText("変更 1件を確認済みにする"));
+    await user.click(list.getByText("変更通知 1件を既読にする"));
     expect(callsOf(client, "acknowledgeChanges")).toEqual([[[13]]]);
     expect(screen.getByText("更新のある仕事 2件")).toBeVisible();
     expect(screen.getByText("未読の返答 1件")).toBeVisible();
@@ -956,7 +1022,7 @@ describe("ボード", () => {
     const drawer = within(screen.getByRole("dialog", { name: /#16/ }));
     expect(drawer.getByText("実行予約なし")).toBeVisible();
     expect(drawer.getByText(/入荷通知を受け取る方法/)).toBeVisible();
-    expect(drawer.getByRole("button", { name: "指示して開始" })).toBeDisabled();
+    expect(drawer.getByRole("button", { name: "本文のまま開始" })).toBeEnabled();
     expect(drawer.queryByText(/順番待ち|着手待ち|作業に着手/)).toBeNull();
   });
 
@@ -973,7 +1039,7 @@ describe("ボード", () => {
     expect(drawer.getByText(reason)).toBeInTheDocument();
     expect(drawer.queryByRole("textbox")).toBeNull();
     await user.click(drawer.getByRole("button", { name: "順番を待たずに開始する" }));
-    expect(drawer.getByRole("button", { name: "指示して開始" })).toBeDisabled();
+    expect(drawer.getByRole("button", { name: "本文のまま開始" })).toBeEnabled();
   });
 
   it("自動実行オフでは予約済みでも回答でき、以前の待ち理由は別の質問に残らない", async () => {
@@ -1035,6 +1101,147 @@ describe("ボード", () => {
     expect(screen.queryByRole("region", { name: /Belph が対応中/ })).toBeNull();
   });
 
+  function manualPause(s: Snapshot) {
+    s.settings.autopilot = false;
+    Object.assign(s.tasks.find(t => t.id === 13)!, {
+      status: "needs_you", statusLine: "着手しました", needs: "エラーで止まりました: HTTP 429 Too Many Requests", activity: "",
+    });
+  }
+  const quickResume = () => screen.queryByRole("button", { name: "続きから再開 · #13" });
+
+  it("一覧から再開すると 1 件だけ再開し、移動先にフォーカスを残す", async () => {
+    const { user, client } = await setup(manualPause);
+    await user.click(quickResume()!);
+    expect(callsOf(client, "messageTask")).toEqual([[13, "続きから再開", "needs_you"]]);
+    expect(card(13)).toHaveFocus();
+    expect(card(13)).toHaveTextContent("作業を再開しました");
+    expect(quickResume()).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect((await client.getSnapshot()).settings.autopilot).toBe(false);
+  });
+
+  it("一覧から再開する前に保存した下書きを、閉じても飛ばさない", async () => {
+    const { user, client } = await setup(manualPause);
+    const box = () => screen.getByPlaceholderText("再開時の追加指示（任意）");
+    expect(quickResume()).toBeVisible();
+    await user.click(card(13));
+    await user.type(box(), "店頭分だけ");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(quickResume()).toBeNull();
+    await user.click(card(13));
+    expect(box()).toHaveValue("店頭分だけ");
+    expect(callsOf(client, "messageTask")).toHaveLength(0);
+  });
+
+  it.each([
+    { awaitingReplies: 1 },
+    { unreadReplies: { firstId: 2, lastId: 2, count: 1, preview: "集計済み" } },
+    { instructionQueue: [{ id: 2, kind: "retry_instruction", text: "店頭分だけ" }] },
+  ])("一覧から再開できない未確認のやり取りがある場合 %o", async state => {
+    await setup(s => {
+      manualPause(s);
+      Object.assign(s.tasks.find(t => t.id === 13)!, state);
+    });
+    expect(card(13)).toHaveTextContent("利用制限");
+    expect(quickResume()).toBeNull();
+  });
+
+  it("一覧から再開が拒否されたら状態を動かさず、理由を再開ボタンのそばに残す", async () => {
+    const { user, client } = await setup(manualPause);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failed = new Error("質問が更新されました");
+    vi.spyOn(client, "messageTask").mockRejectedValueOnce(failed);
+    await user.click(quickResume()!);
+    expect(log).toHaveBeenCalledWith(failed);
+    expect(screen.getByRole("alert")).toHaveTextContent(failed.message);
+    expect(card(13)).toHaveTextContent("利用制限");
+    expect(quickResume()).toBeEnabled();
+  });
+
+  it("予約時刻は、過去の相対時刻や利用枠の次回確認と区別する", async () => {
+    const retryAt = new Date(Date.now() + 30 * 60000).toISOString();
+    const { user } = await setup(s => {
+      s.settings.autopilot = true;
+      Object.assign(s.tasks.find(t => t.id === 15)!, {
+        queued: true, retryAt, blocker: "一時的なエラーのため、15分後にやり直す", statusLine: "15分後にやり直す",
+      });
+      s.engine.workerWaits = {15: "5時間枠を再判定"};
+    });
+    expect(card(15)).toHaveTextContent(formatTime(retryAt) + " 以降に自動再試行");
+    expect(card(15)).not.toHaveTextContent("15分後");
+    await user.click(card(15));
+    const panel = screen.getByRole("dialog", { name: /#15/ });
+    expect(panel).toHaveTextContent("5時間枠を再判定");
+    expect(panel).toHaveTextContent("停止理由 · 一時的なエラー");
+    // 当時の報告は作業履歴にだけ残し、現在の予定と並べない。
+    const past = within(panel).getByText("作業履歴").closest("details")!;
+    const reports = within(panel).getAllByText(/15分後/);
+    expect(reports).toHaveLength(1);
+    expect(past).toContainElement(reports[0]);
+    expect(past).not.toHaveAttribute("open");
+  });
+
+  function stoppedAfterAnswer(s: Snapshot) {
+    manualPause(s);
+    const t = s.tasks.find(t => t.id === 13)!;
+    t.sessionId = "codex:bookstore";
+    t.canScheduleResume = true;
+    t.latestDecision = {answerId:91, at:t.updatedAt, question:"返品を含めますか？", answer:"除いてください"};
+  }
+
+  it("予約と取消は特定の停止・予約だけを対象とし、回答を再送しない", async () => {
+    const {user,client} = await setup(stoppedAfterAnswer);
+    expect(card(13)).toHaveTextContent("回答の受信未確認");
+    await user.click(card(13));
+    const drawer = within(screen.getByRole("dialog", {name:/#13/}));
+    expect(drawer.getByText("除いてください")).toBeVisible();
+    await user.click(drawer.getByRole("button", {name:"15分後に再開"}));
+    const scheduled = await client.getSnapshot();
+    const target = scheduled.tasks.find(t => t.id === 13)!;
+    expect(callsOf(client,"scheduleResumeOnce")).toEqual([[13,target.updatedAt]]);
+    expect(quickResume()).toBeNull();
+    expect(drawer.queryByRole("textbox")).toBeNull();
+    expect(drawer.getByText(/以降に1回だけ再開/)).toHaveTextContent(formatTime(target.resumeOnceAt!));
+    await user.click(drawer.getByRole("button", {name:"予約を取り消す"}));
+    expect(callsOf(client,"cancelResumeOnce")).toEqual([[13,target.resumeOnceAt]]);
+    expect((await client.getSnapshot()).settings.autopilot).toBe(false);
+    expect(callsOf(client,"messageTask")).toEqual([]);
+    expect(drawer.getByRole("button", {name:"今すぐ再開"})).toBeEnabled();
+  });
+
+  it("報告を受理しても、本人回答への受信確認を推測しない", async () => {
+    const {user} = await setup(s => {
+      stoppedAfterAnswer(s);
+      const task = s.tasks.find(t => t.id === 13)!;
+      task.latestDecision!.firstReportAt = task.updatedAt;
+    });
+    await user.click(card(13));
+    const drawer = within(screen.getByRole("dialog",{name:/#13/}));
+    expect(drawer.getByText("報告あり · 回答の受信未確認")).toBeVisible();
+    expect(drawer.queryByText(/実行役が受信/)).toBeNull();
+  });
+
+  it("以前の利用制限で停止した仕事は、回答の書き直しなしで本人の操作から再開する", async () => {
+    const { user, client } = await setup(s => {
+      s.settings.autopilot = false;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {
+        status:"needs_you", statusLine:"着手しました", needs:"エラーで止まりました: HTTP 429 Too Many Requests",
+      });
+    });
+    expect(card(13)).not.toHaveTextContent("回答する");
+    expect(card(13)).toHaveTextContent("再試行の予約なし");
+    await user.click(card(13));
+    const drawer = within(screen.getByRole("dialog", {name:/#13/}));
+    expect(drawer.getByText("利用制限で一時停止")).toBeVisible();
+    expect(drawer.getByPlaceholderText("再開時の追加指示（任意）")).toHaveValue("");
+    expect(callsOf(client,"messageTask")).toHaveLength(0);
+    await user.click(drawer.getByRole("button",{ name:"続きから再開" }));
+    expect(callsOf(client,"messageTask")).toEqual([[13,"続きから再開","needs_you"]]);
+    expect(drawer.queryByText("自分 · 回答")).toBeNull();
+    expect(drawer.queryByText(/質問 · .*429/)).toBeNull();
+  });
+
   it("再試行の予定と失敗理由が分かり、実行を待たずに自動再開を止められる", async () => {
     const { user, client } = await setup((s) => {
       s.settings.autopilot = true;
@@ -1051,14 +1258,14 @@ describe("ボード", () => {
     expect(within(card(15)).getByText(/以降に自動再試行/)).toBeInTheDocument();
     await user.click(card(15));
     const drawer = within(screen.getByRole("dialog", { name: /#15/ }));
-    expect(drawer.getByText("Belph が対応中")).toBeInTheDocument();
+    expect(drawer.getByText("再試行待ち")).toBeVisible();
     expect(drawer.queryByRole("button", { name: "今すぐ指示して再開" })).toBeNull();
     expect(drawer.getByRole("button", { name: "自分で再開する" })).toBeInTheDocument();
     const resume = drawer.getByText("Belph の再開予定");
     expect(resume.parentElement).toHaveTextContent(/以降に自動再試行/);
     expect(resume.compareDocumentPosition(drawer.getByRole("region", { name: "状況と次の一手" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(await drawer.findByText("前回のエラー · HTTP 503")).toBeInTheDocument();
-    expect(drawer.getByText(/送信待ち 1 件/)).toBeInTheDocument();
+    expect(drawer.getByText(/再開時に送信 1 件/)).toBeInTheDocument();
     await user.click(screen.getByLabelText("チケットの操作"));
     await user.click(drawer.getByRole("button", { name: "自動再開を停止" }));
     expect(callsOf(client, "stopTask")).toEqual([[15]]);
@@ -1130,12 +1337,12 @@ describe("ボード", () => {
   it("承認を待つ仕事は左列だけに出し、許可すると実行中に戻す", async () => {
     const { user } = await setup();
     const approval = within(screen.getByRole("article", { name: /承認待ち.*git push/ }));
-    expect(approval.getByText("Bash: git push origin fix/review-482")).toBeVisible();
+    expect(approval.getByText("git push origin fix/review-482")).toBeVisible();
     expect(approval.getByRole("button", { name: /^#12 / })).toBeVisible();
     expect(within(screen.getByRole("region", { name: /^実行中 / })).queryByRole("button", { name: /^#12 / })).toBeNull();
-    expect(approval.queryByRole("button", { name: "許可" })).toBeNull();
+    expect(approval.queryByRole("button", { name: "今回だけ許可" })).toBeNull();
     await user.click(approval.getByRole("button", { name: /^#12 / }));
-    await user.click(screen.getByRole("button", { name: "許可" }));
+    await user.click(screen.getByRole("button", { name: "今回だけ許可" }));
     expect(within(screen.getByRole("region", { name: /^実行中 / })).getByRole("button", { name: /^#12 / })).toBeVisible();
   });
 
@@ -1269,13 +1476,13 @@ describe("ボード", () => {
       playbooks: [{ name: "playbook-feature", when: "新機能の検証" }] });
     await user.click(card(13));
     const panel = within(screen.getByRole("dialog", { name: /#13/ }));
-    await user.click(panel.getByText("pstack の手順で実行役に質問"));
+    await user.click(panel.getByRole("button", {name:"pstack の手順"}));
     const search = await panel.findByRole("searchbox", { name: "pstack の手順を検索" });
     expect(panel.getByText("principle-prove-it-works")).toBeVisible();
     await user.type(search, "検証 BUG");
     expect(panel.getByText("該当する手順がありません。")).toBeVisible();
     await user.clear(search);
-    await user.type(search, "検証 FEATURE{Enter}");
+    await user.type(search, "検証 FEATURE");
     expect(panel.queryByText("principle-prove-it-works")).toBeNull();
     await user.click(panel.getByRole("button", { name: /新機能の検証/ }));
     expect(callsOf(client, "messageTask")).toHaveLength(0);
@@ -1295,23 +1502,172 @@ describe("ボード", () => {
     await user.click(card(13));
     const panel = within(screen.getByRole("dialog", { name: /#13/ }));
     expect(client.checkPstack).not.toHaveBeenCalled();
-    await user.click(panel.getByText("pstack の手順で実行役に質問"));
+    await user.click(panel.getByRole("button", {name:"pstack の手順"}));
     const why = await panel.findByRole("button", { name: /判断の根拠 why/ });
     expect(panel.queryByRole("button", { name: /進捗を要約/ })).toBeNull();
     await user.click(why);
     const box = panel.getByRole("textbox", { name: "担当へのメッセージ" });
     expect(box).toHaveFocus();
-    expect((box as HTMLTextAreaElement).value).toContain("pstack の why");
-    expect(panel.getByText(/指定手順 · why/)).toBeVisible();
+    expect((box as HTMLTextAreaElement).value).not.toContain("pstack の why");
+    expect((box as HTMLTextAreaElement).value).toContain("方針を選んだ理由");
+    expect(panel.getByText("why")).toBeVisible();
+    const message = (box as HTMLTextAreaElement).value;
+    await user.click(panel.getByRole("button", {name:"手順指定を解除"}));
+    expect(box).toHaveValue(message);
+    expect(box).toHaveFocus();
+    expect(panel.queryByText("why")).toBeNull();
     await user.clear(box);
-    expect(panel.queryByText(/指定手順 · why/)).toBeNull();
-    await user.click(panel.getByText("pstack の手順で実行役に質問"));
+    expect(panel.queryByText("why")).toBeNull();
+    await user.click(panel.getByRole("button", {name:"pstack の手順"}));
     await user.click(await panel.findByRole("button", { name: /判断の根拠 why/ }));
     expect(callsOf(client, "messageTask")).toHaveLength(0);
-    expect(panel.queryByText("pstack の手順で実行役に質問")).toBeNull();
+    expect(panel.queryByRole("button", {name:"pstack の手順"})).toBeNull();
     await user.type(box, "在庫の扱いを中心に。");
     await user.click(panel.getByRole("button", { name: "追加指示を送る" }));
     expect(callsOf(client, "messageTask")).toEqual([[13, expect.stringMatching(/pstack の why.*在庫の扱いを中心に。/), "running", "why"]]);
+  });
+
+  it("前の返答に返信し、引用と本文を保ったまま / で手順を選ぶ。選択と IME 確定では送信しない", async () => {
+    const { client, user } = await setup(s => {
+      s.settings.pstack = true;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {
+        pstackActive:true, sessionId:"opencode:stock",
+        unreadReplies:{firstId:21,lastId:23,count:2,preview:"店頭在庫は2冊です。"},
+      });
+    });
+    const at = new Date().toISOString();
+    client.getTaskEvents = async taskId => taskId === 13 ? [
+      {taskId, at, id:21,kind:"worker_reply",text:"予約分を4冊除外しました。"},
+      {taskId, at, id:23,kind:"worker_reply",text:"店頭在庫は2冊です。"},
+    ] : [];
+    await user.click(card(13));
+    const editor = () => screen.getByRole("textbox", {name:"担当へのメッセージ"});
+    const buttons = await screen.findAllByRole("button",{name:/この返答に返信/});
+    await user.type(editor(), "除外した理由は？");
+    await user.click(buttons[0]);
+    expect(editor()).toHaveFocus();
+    expect(screen.getByLabelText("返信先")).toHaveTextContent("予約分を4冊");
+    await user.keyboard(" /why");
+    const why = await screen.findByRole("button",{name:/判断の根拠 why/});
+    expect(editor()).toHaveAttribute("aria-activedescendant",why.id);
+    fireEvent.keyDown(editor(), {key:"Enter",isComposing:true});
+    expect(why).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(editor()).toHaveValue("除外した理由は？");
+    expect(editor()).toHaveFocus();
+    expect(screen.getByText("why")).toBeVisible();
+    await user.keyboard("{Escape}");
+    await user.click(card(13));
+    expect(screen.getByLabelText("返信先")).toHaveTextContent("予約分を4冊");
+    fireEvent.keyDown(editor(), {key:"Enter",ctrlKey:true,isComposing:true});
+    expect(callsOf(client,"messageTask")).toEqual([]);
+    await user.click(editor());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(callsOf(client,"messageTask")).toEqual([[13,`pstack の why を参照して、除外した理由は？\n返信先 · 実行役 ${formatTime(at)}（返答 21）「予約分を4冊除外しました。」`,"running","why"]]);
+    expect(callsOf(client,"readReplies")).toEqual([]);
+    expect(editor()).toHaveValue("");
+    expect(screen.queryByLabelText("返信先")).toBeNull();
+  });
+
+  it("引用を外しても本文・手順を保持し、実行役が変わったら古い返信先を送らない", async () => {
+    const { client, user } = await setup(s => {
+      s.settings.pstack = true;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {pstackActive:true,sessionId:"opencode:stock"});
+    });
+    const at = new Date().toISOString();
+    client.getTaskEvents = async taskId => [{taskId,at,id:5,kind:"worker_reply",text:"入荷は来週です。"}];
+    await user.click(card(13));
+    const reply = await screen.findByRole("button",{name:/この返答に返信/});
+    const editor = screen.getByRole("textbox",{name:"担当へのメッセージ"});
+    await user.type(editor, "今週分は？");
+    await user.click(reply);
+    await user.click(screen.getByRole("button",{name:"pstack の手順"}));
+    await user.click(await screen.findByRole("button",{name:/判断の根拠 why/}));
+    await user.click(screen.getByText("引用を外す"));
+    expect(editor).toHaveValue("今週分は？");
+    expect(screen.getByText("why")).toBeVisible();
+    await user.click(reply);
+    const {tasks} = await client.getSnapshot();
+    tasks.find(t => t.id === 13)!.sessionId = "opencode:other";
+    act(() => client.emit("tasks-changed",tasks));
+    expect(screen.queryByLabelText("返信先")).toBeNull();
+    expect(editor).toHaveValue("今週分は？");
+    expect(screen.getByText("追加指示を送る")).toBeDisabled();
+    expect(callsOf(client,"messageTask")).toEqual([]);
+  });
+
+  it("候補を選び直すと定型文は差し替え、書き足した質問は保持する", async () => {
+    const { client, user } = await setup(s => {
+      s.settings.pstack = true;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {pstackActive:true});
+    });
+    await user.click(card(13));
+    const editor = screen.getByRole("textbox",{name:"担当へのメッセージ"}) as HTMLTextAreaElement;
+    await user.type(editor, "/why");
+    await screen.findByRole("button",{name:/判断の根拠 why/});
+    await user.keyboard("{Enter}");
+    expect(editor.value).toContain("方針を選んだ理由");
+    await user.keyboard(" /ketchup");
+    await screen.findByRole("button",{name:/進捗を要約 ketchup/});
+    await user.keyboard("{Enter}");
+    expect(editor.value).toContain("前回からの変更");
+    await user.keyboard("倉庫別に。");
+    const body = editor.value;
+    await user.keyboard(" /why");
+    await screen.findByRole("button",{name:/判断の根拠 why/});
+    await user.keyboard("{Enter}");
+    expect(editor).toHaveValue(body);
+    expect(callsOf(client, "messageTask")).toEqual([]);
+  });
+
+  it("送信待ちの質問を編集しても引用と手順を保ち、それぞれ外せる", async () => {
+    const {client,user} = await setup(s => {
+      s.settings.pstack = true;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {pstackActive:true});
+    });
+    const suffix = "\n返信先 · 実行役 12:34（返答 2）「予約は4件です。」";
+    const prefix = "pstack の why を参照して、";
+    const task = (await client.getSnapshot()).tasks.find(t => t.id === 13)!;
+    await act(async () => { await client.messageTask(13, prefix + "理由は？" + suffix, task, null, "why"); });
+    await user.click(card(13));
+    const panel = within(screen.getByRole("dialog",{name:/#13/}));
+    await user.click(await panel.findByRole("button",{name:"編集"}));
+    const box = panel.getByRole("textbox",{name:"編集する指示"});
+    expect(box).toHaveValue("理由は？");
+    expect(panel.queryByRole("textbox",{name:"担当へのメッセージ"})).toBeNull();
+    await user.clear(box);
+    await user.type(box,"内訳は？");
+    await user.click(panel.getByText("指示を更新"));
+    expect(callsOf(client,"editInstruction")).toEqual([[13,4,0,"pending_instruction",prefix + "内訳は？" + suffix]]);
+    await user.click(await panel.findByRole("button",{name:"編集"}));
+    await user.click(panel.getByText("手順指定を解除"));
+    await user.click(panel.getByText("引用を外す"));
+    await user.click(panel.getByText("指示を更新"));
+    expect(callsOf(client,"editInstruction")[1]).toEqual([13,4,1,"pending_instruction","内訳は？"]);
+  });
+
+  it("手順候補を Esc で閉じても編集中の仕事と入力したパスは残る", async () => {
+    const { client, user } = await setup(s => {
+      s.settings.pstack = true;
+      Object.assign(s.tasks.find(t => t.id === 13)!, {pstackActive:true});
+    });
+    client.checkPstack = vi.fn(client.checkPstack);
+    await user.click(card(13));
+    const editor = screen.getByRole("textbox",{name:"担当へのメッセージ"});
+    await user.type(editor, "orders/items ");
+    expect(client.checkPstack).not.toHaveBeenCalled();
+    await user.keyboard("/orders");
+    expect(await screen.findByText("該当する手順がありません。")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(editor).toHaveValue("orders/items /orders");
+    expect(screen.queryByText("該当する手順がありません。")).toBeNull();
+    await user.clear(editor);
+    await user.keyboard("/");
+    await screen.findByText("why");
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(screen.getByText("why")).toBeVisible();
+    expect((editor as HTMLTextAreaElement).value).toContain("方針を選んだ理由");
+    expect(callsOf(client,"messageTask")).toEqual([]);
   });
 
   it("再開後にまだ基本手順を受け取っていなければ前回の取得と区別する", async () => {
@@ -1449,7 +1805,7 @@ describe("ボード", () => {
     const checks = within(await screen.findByRole("region", { name: "検証コマンドの実行記録" }));
     const order = within(checks.getByText("実行失敗 · pytest #2").closest("li")!);
     expect(screen.getByText("注文不足")).toBe(order.getByText("注文不足"));
-    expect(order.getByText("実行役が使った手順 · poteto-mode")).toBeVisible();
+    expect(order.getByText("報告で参照した手順 · poteto-mode")).toBeVisible();
     expect(screen.queryByRole("region", { name: "実行役の検証報告" })).toBeNull();
     expect(screen.getByPlaceholderText("OpenCode に質問・追加指示")).toBeVisible();
     expect(screen.queryByText(/実行中の OpenCode に送ります/)).toBeNull();
@@ -1533,7 +1889,7 @@ describe("ボード", () => {
     const history = within(summary.closest("details")!);
     expect(history.getByText(/棚卸し → 確認/)).toBeVisible();
     expect(history.getByText("在庫を照合")).toBeVisible();
-    expect(history.getByText("報告時に実行記録と照合済み · playbook-feature")).toBeVisible();
+    expect(history.getByText("実行記録への参照あり · playbook-feature")).toBeVisible();
     await user.click(history.getByText("この検証の再確認を下書きに入れる"));
     const box = screen.getByRole("textbox", { name: "担当へのメッセージ" });
     expect(box).toHaveFocus();
@@ -1642,16 +1998,18 @@ describe("ボード", () => {
       });
     });
     await user.click(screen.getByRole("button", { name: /^完了 \d+件を開く$/ }));
-    expect(card(50)).toHaveAccessibleDescription(/検証 · 未確認 1件 · 成功 2件/);
+    expect(card(50)).toHaveAccessibleDescription(/検証 · 未確認 1件 · 実行役の報告のみ 2件/);
     await user.click(card(50));
     await openChecks(user);
     const report = within(screen.getByRole("region", { name: "実行役の検証報告" }));
     expect(report.getByText("pstack 指定 · 実行役の検証")).toBeVisible();
     expect(report.getByText("プリンターなし")).toBeVisible();
     expect(report.getByText("注文3件")).not.toBeVisible();
-    await user.click(report.getByText(/成功した確認方法と結果/));
+    await user.click(report.getByText(/成功と報告された項目/));
     expect(report.getByText("注文3件")).toBeVisible();
-    expect(report.getByText("実行役が使った手順 · poteto-mode")).toBeVisible();
+    expect(report.getByText("報告で参照した手順 · poteto-mode")).toBeVisible();
+    expect(report.getByText("成功の報告 · 一覧").closest("li")).toHaveAttribute("data-outcome", "reported");
+    expect(report.queryByText(/コマンド正常終了|成功 2件/)).toBeNull();
   });
 
   it("取りやめたタスクは理由を出し、カードの内容が読み上げにも含まれる", async () => {
@@ -1734,7 +2092,7 @@ describe("ボード", () => {
 
   it("チケットの詳細で差分を確認し、並行する承認を個別に判断できる", async () => {
     const { user, client } = await setup((s) => {
-      s.approvals.push({ ...s.approvals[0], id: "second", summary: "Bash: git status" });
+      s.approvals.push({ ...s.approvals[0], id: "second", summary: "Bash: git status", input: { command: "git status" } });
     });
     const first = within(screen.getByRole("article", { name: /承認待ち.*git push/ }));
     await user.click(first.getByRole("button", { name: /#12 PR #482 のレビュー指摘に対応/ }));
@@ -1746,14 +2104,18 @@ describe("ボード", () => {
     expect(await screen.findByText("承認待ちの変更")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /行目）について実行役に質問/ })).toBeNull();
     await user.keyboard("{Escape}");
+    expect(drawer.getAllByRole("article", { name: /^承認待ち/ })).toHaveLength(1);
+    await user.click(drawer.getByRole("button", { name: /git status/ }));
     const status = within(drawer.getByRole("article", { name: /git status/ }));
-    await user.click(status.getByRole("button", { name: "許可" }));
+    await user.click(status.getByRole("button", { name: "今回だけ許可" }));
     expect(callsOf(client, "decideApproval")).toEqual([["second", true, undefined]]);
     expect(drawer.queryByRole("textbox", { name: "担当へのメッセージ" })).toBeNull();
     const push = within(drawer.getByRole("article", { name: /git push/ }));
     await user.click(push.getByRole("button", { name: "却下" }));
     await user.type(push.getByRole("textbox"), "差分の確認まで");
-    await user.click(push.getByRole("button", { name: "却下する" }));
+    const reject = push.getByRole("button", { name: "却下して送信" });
+    await waitFor(() => expect(reject).toBeEnabled());
+    await user.click(reject);
     expect(callsOf(client, "decideApproval")[1]).toEqual(["a-1", false, "差分の確認まで"]);
     expect(drawer.getByRole("textbox", { name: "担当へのメッセージ" })).toBeInTheDocument();
   });
@@ -1766,14 +2128,24 @@ describe("ボード", () => {
       ];
     });
     await user.click(screen.getByRole("button", { name: /^#13 / }));
+    await user.click(screen.getByRole("button", { name: "再読み込み許可中 2件" }));
     const section = within(screen.getByRole("region", { name: "再読み込みの許可" }));
     expect(section.getByText("自動許可 3回")).toBeVisible();
     await user.click(section.getByRole("button", { name: /books/ }));
     expect(callsOf(client, "revokeRead")).toEqual([[13, "books"]]);
     expect(callsOf(client, "stopTask")).toHaveLength(0);
     expect(section.queryByText("/shop/books")).toBeNull();
-    await user.click(section.getByRole("button", { name: /orders/ }));
+    expect(section.queryByRole("button", { name: /books/ })).toBeNull();
+    const remaining = section.getByRole("button", { name: /orders/ });
+    expect(remaining).toBeDisabled();
+    await user.click(remaining);
+    expect(callsOf(client, "revokeRead")).toEqual([[13, "books"]]);
+    await waitFor(() => expect(remaining).toBeEnabled());
+    await user.click(remaining);
+    expect(callsOf(client, "revokeRead")).toEqual([[13, "books"], [13, "orders"]]);
     expect(screen.queryByRole("region", { name: "再読み込みの許可" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /再読み込み許可中/ })).toBeNull();
+    expect(screen.getByRole("dialog").querySelector(".drawer-title")).toHaveFocus();
   });
 
   it("再読み込みの許可は明示的に選んだファイルだけに適用する", async () => {
@@ -1785,21 +2157,46 @@ describe("ボード", () => {
     });
     expect(screen.getAllByRole("button", { name: /の承認依頼を確認/ })).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: /の承認依頼を確認/ }));
-    const card = within(within(screen.getByRole("dialog")).getByRole("article", { name: /書籍一覧/ }));
-    expect(card.getByText("/books/catalog.txt")).toBeVisible();
+    const card = within(within(screen.getByRole("dialog")).getByRole("article", { name: /catalog.txt/ }));
+    expect(card.getByText("catalog.txt")).toBeVisible();
+    expect(card.getByText("catalog.txt").parentElement).toHaveTextContent("/books/catalog.txt");
     const box = card.getByRole("checkbox", { name: /再読み込みも許可/ });
     expect(box).not.toBeChecked();
     await user.click(box);
     expect(card.getByText(/別ファイルや書き込みは含みません/)).toBeVisible();
-    await user.click(card.getByRole("button", { name: "再読み込みも許可" }));
+    await user.click(screen.getByRole("button", { name: /stock.txt/ }));
+    await user.click(screen.getByRole("button", { name: /catalog.txt/ }));
+    const again = screen.getByRole("checkbox", { name: /再読み込みも許可/ });
+    expect(again).not.toBeChecked();
+    await user.click(again);
+    await user.click(screen.getByRole("button", { name: "再読み込みも許可" }));
     expect(callsOf(client, "decideApproval")).toEqual([["a-1", true, undefined, true]]);
     expect(screen.getByRole("checkbox", { name: /再読み込みも許可/ })).not.toBeChecked();
+  });
+
+  it("チケットなしの承認でも交代直後の連続許可を防ぎ、却下理由を渡せるときだけ入力できる", async () => {
+    const { user, client } = await setup(s => {
+      const request = { ...s.approvals[0], taskId: null, requester: "secretary" };
+      s.approvals = ["codex", "mcp"].map((source, i) => {
+        const command = i === 0 ? "books list" : "books stock";
+        return { ...request, id: source, input: { command, belphApproval: { source, action: "command", target: command } } };
+      });
+    });
+    const allow = () => screen.getByRole("button", { name: "今回だけ許可" });
+    expect(allow()).toBeDisabled();
+    expect(screen.queryByRole("textbox", { name: "却下の理由（任意）" })).toBeNull();
+    await waitFor(() => expect(allow()).toBeEnabled(), { timeout: 2000 });
+    await user.click(allow());
+    expect(allow()).toBeDisabled();
+    await user.click(allow());
+    expect(screen.getByRole("textbox", { name: "却下の理由（任意）" })).toBeVisible();
+    expect(callsOf(client, "decideApproval")).toEqual([["codex", true, undefined]]);
   });
 
   it("承認の許可は decideApproval(id, true) を呼ぶ", async () => {
     const { client, user } = await setup();
     await user.click(screen.getByRole("button", { name: /の承認依頼を確認/ }));
-    await user.click(screen.getByRole("button", { name: "許可" }));
+    await user.click(screen.getByRole("button", { name: "今回だけ許可" }));
     expect(callsOf(client, "decideApproval")).toEqual([["a-1", true, undefined]]);
     await waitFor(() => expect(screen.queryByText("承認待ち")).not.toBeInTheDocument());
   });
@@ -1809,7 +2206,7 @@ describe("ボード", () => {
     await user.click(screen.getByRole("button", { name: /の承認依頼を確認/ }));
     await user.click(screen.getByRole("button", { name: "却下" }));
     await user.type(screen.getByRole("textbox", { name: "却下の理由（任意）" }), "push は自分でやる");
-    await user.click(screen.getByRole("button", { name: "却下する" }));
+    await user.click(screen.getByRole("button", { name: "却下して送信" }));
     expect(callsOf(client, "decideApproval")).toEqual([["a-1", false, "push は自分でやる"]]);
   });
 });
@@ -1972,7 +2369,9 @@ describe("PR ビュー", () => {
     await user.click(drawer.getByRole("button", { name: "マージ可と判定…" }));
     await act(async () => client.emit("approvals-changed", [{ ...approvals[0], taskId: 35 }]));
     expect(drawer.queryByRole("button", { name: /マージ可と/ })).toBeNull();
-    expect(drawer.getByRole("button", { name: "許可" })).toBeVisible();
+    const arrived = drawer.getByRole("button", { name: "今回だけ許可" });
+    expect(arrived).toBeVisible();
+    expect(arrived).toBeDisabled();
     client.checks.checks.filter(c => c.taskId === 35).forEach(c => { c.stale = true; });
     await act(async () => client.emit("approvals-changed", []));
     expect(await drawer.findByText(/再確認待ち/)).toBeVisible();
@@ -2086,7 +2485,7 @@ describe("開発ビュー", () => {
     // まだ確かめていない項目は、確かめ方を出す
     expect(within(checks).getAllByText("まだ確かめていません").length).toBeGreaterThan(0);
 
-    await user.click(within(checks).getByRole("button", { name: "タスク #9" }));
+    await user.click(screen.getByRole("button", { name: "回答する #9" }));
     expect(screen.getByRole("dialog", { name: /#9/ })).toBeInTheDocument();
   });
 
@@ -2131,6 +2530,7 @@ describe("開発ビュー", () => {
       ["数字の突き合わせ", "worker", ["先週の値と一致する"]],
     ]);
     // 決めた並びで、開発ビューの行になる
+    await user.click(within(drawer).getByRole("button", { name: "詳細を閉じる" }));
     expect(stepsOf(13)).toEqual(["実装", "数字の突き合わせ"]);
     expect(within(screen.getByRole("list", { name: "進行中の仕事" })).getByText("週次レポートの下書き")).toBeVisible();
   });
@@ -2138,7 +2538,7 @@ describe("開発ビュー", () => {
   it("仕事の段階は、詳細から並べ替える・消すことができる（型は変わらない）", async () => {
     const { client, user } = await openDev();
     await user.click(cell("#9 依存ライブラリの更新（要対応）の受け入れ要件を見る"));
-    await user.click(screen.getByRole("button", { name: "タスク #9" }));
+    await user.click(screen.getByRole("button", { name: "回答する #9" }));
     const drawer = screen.getByRole("dialog", { name: /#9/ });
     await user.click(within(drawer).getByText("チケット情報と段階"));
     await user.click(within(drawer).getByRole("button", { name: "段階を編集" }));
@@ -2151,6 +2551,7 @@ describe("開発ビュー", () => {
     await user.click(within(editor).getByRole("button", { name: "保存" }));
     const [, plan] = callsOf(client, "setTaskPlan")[0] as [number, PhaseRule[]];
     expect(plan.map((r) => r.phase)).toEqual(["spec", "review", "implementation"]);
+    await user.click(within(drawer).getByRole("button", { name: "詳細を閉じる" }));
     expect(stepsOf(9)).toEqual(["詳細要件", "レビュー", "実装"]);
     expect(callsOf(client, "updateSettings")).toEqual([]);
   });
@@ -2290,6 +2691,9 @@ describe("詳細パネル", () => {
     await user.click(drawer.getByRole("button", { name: "回答して再開" }));
     expect(callsOf(client, "messageTask")).toEqual([[9, "メジャー更新も含める\n注文も確認", "needs_you"]]);
     expect(drawer.queryByLabelText("実行役の報告")).not.toBeInTheDocument();
+    expect(await drawer.findByText("指示を受けて再開", { selector: ".drawer-focus-text" })).toBeVisible();
+    expect(drawer.queryByText(/^要判断/)).toBeNull();
+    expect(drawer.queryByText(/確認事項 · メジャー更新/)).toBeNull();
   });
 
   it("回答中に新しい質問が届いたら下書きを保持して送信を止める", async () => {
@@ -2305,7 +2709,7 @@ describe("詳細パネル", () => {
     act(() => client.emit("tasks-changed", tasks));
     expect(box).toHaveValue("今週中でお願いします");
     expect(drawer.getByRole("button", { name: "回答して再開" })).toBeDisabled();
-    expect(drawer.queryByRole("group", { name: "回答案を選んで編集" })).not.toBeInTheDocument();
+    expect(drawer.queryByRole("group", { name: "回答案" })).not.toBeInTheDocument();
     await user.click(drawer.getByRole("button", { name: "下書きを引き継ぐ" }));
     expect(drawer.getByRole("button", { name: "回答して再開" })).toBeEnabled();
     expect(callsOf(client, "messageTask")).toEqual([]);
@@ -2323,8 +2727,8 @@ describe("詳細パネル", () => {
       { id: 3, taskId, kind: "missed_instruction", at: new Date().toISOString(), text: "出荷を確認" },
       { id: 4, taskId, kind: "worker_reply", at: new Date().toISOString(), text: "別件の返答" },
     ];
-    await user.click(screen.getByText("指示の送信を確認 3件"));
-    await user.click(screen.getByRole("button", { name: /未送信 2件 · 受信未確認 1件/ }));
+    await user.click(screen.getByRole("button",{ name: /^#9 / }));
+    expect(screen.getByRole("button", {name:/^#9 /})).toHaveTextContent("未送信 2件 · 受信未確認 1件");
     const panel = within(await screen.findByRole("region", { name: "指示の送信を確認" }));
     const [uncertain, first, second] = panel.getAllByRole("article");
     expect(uncertain).toHaveTextContent("注文を確認");
@@ -2336,7 +2740,7 @@ describe("詳細パネル", () => {
     expect(callsOf(client, "acknowledgeDeliveryIssue")).toEqual([[9, 2]]);
     expect(panel.queryByText("在庫を確認")).toBeNull();
     expect(panel.getByText("出荷を確認")).toBeVisible();
-    expect(screen.getByText("指示の送信を確認 2件")).toBeInTheDocument();
+    expect(screen.getByRole("button",{name:/^#9 /})).toHaveTextContent("未送信 1件 · 受信未確認 1件");
     await user.click(within(uncertain).getByText("確認済みにする"));
     await user.click(within(second).getByText("確認済みにする"));
     expect(screen.queryByRole("region", { name: "指示の送信を確認" })).toBeNull();
@@ -2359,7 +2763,7 @@ describe("詳細パネル", () => {
     await user.click(screen.getByRole("button", { name: /^#13 .*（実行中）/ }));
     const drawer = within(screen.getByRole("dialog", { name: /#13/ }));
     await user.click(await drawer.findByText("未送信の文を使う"));
-    expect(drawer.getByText(/指定手順 · why/)).toBeVisible();
+    expect(drawer.getByText("why")).toBeVisible();
     expect(callsOf(client, "messageTask")).toHaveLength(0);
     await user.click(drawer.getByRole("button", { name: "追加指示を送る" }));
     expect(callsOf(client, "messageTask")).toEqual([[13, text, "running", "why"]]);
@@ -2435,7 +2839,7 @@ describe("詳細パネル", () => {
     await user.click(card);
     const panel = within(screen.getByRole("dialog", { name: /#9/ }));
     expect(panel.getByText("終了未確認の操作")).toBeVisible();
-    expect(panel.getByText(/操作の終了通知を待っています/)).toBeVisible();
+    expect(panel.getByText(/処理中の可能性あり/)).toBeVisible();
     await user.click(await panel.findByText("作業履歴"));
     expect(await panel.findByText("操作終了 · 注文を集計")).toBeVisible();
     expect(panel.getByText("操作開始 · 注文を集計")).toBeVisible();
@@ -2485,17 +2889,116 @@ describe("詳細パネル", () => {
     expect(card).toHaveAccessibleDescription(/実行役の更新なし/);
     await user.click(card);
     const panel = within(screen.getByRole("dialog", { name: /#9/ }));
-    expect(panel.getByText("実行役から10分以上更新がありません")).toBeVisible();
-    expect(panel.getByText(/終了待ちとして記録された操作はありません/)).toBeVisible();
-    await user.click(panel.getByRole("button", { name: "進捗を尋ねる文を下書きに入れる" }));
-    const box = panel.getByRole("textbox", { name: "担当へのメッセージ" });
+    expect(panel.getByText("10分以上、実行役の更新なし")).toBeVisible();
+    expect(panel.getByText(/終了待ちの操作なし/)).toBeVisible();
+    const ask = { name: "進捗を聞く" };
+    await user.click(panel.getByRole("button", ask));
+    const box = panel.getByRole("textbox", { name: "担当へのメッセージ" }) as HTMLTextAreaElement;
     expect(box).toHaveFocus();
-    expect((box as HTMLTextAreaElement).value).toContain("現在の処理や待ちの理由");
+    const question = box.value;
+    expect(question).toMatch(/中断せず.*直近の結果.*待機理由.*次の予定/);
     expect(callsOf(client, "messageTask")).toHaveLength(0);
-    expect(panel.queryByRole("button", { name: "進捗を尋ねる文を下書きに入れる" })).toBeNull();
-    await user.click(panel.getByRole("button", { name: "追加指示を送る" }));
-    expect(callsOf(client, "messageTask")).toEqual([[9, expect.stringContaining("現在の処理や待ちの理由"), "running"]]);
+    expect(panel.queryByRole("button", ask)).toBeNull();
+    const send = panel.getByRole("button", { name: "追加指示を送る" });
+    await user.click(send);
+    expect(await panel.findByText("送信待ち 1 件")).toBeVisible();
+    expect(panel.getByText(question)).toBeVisible();
+    expect(panel.queryByRole("button", ask)).toBeNull();
+    await user.click(box);
+    await user.paste(" " + question + " ");
+    expect(send).toBeDisabled();
+    expect(panel.getByText("同じ内容が送信待ちです。")).toBeVisible();
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(callsOf(client, "messageTask")).toEqual([[9, question, "running"]]);
+    await user.clear(box);
+    await user.click(panel.getByRole("button", {name:"取り消す"}));
+    expect(await panel.findByRole("button", ask)).toBeVisible();
     expect(callsOf(client, "stopTask")).toHaveLength(0);
+  });
+
+  it("進捗の質問は別の指示があっても送れ、編集で同文に重ねられない", async () => {
+    const { client, user } = await setup(s => {
+      s.tasks.find(t => t.id === 13)!.quietSince = new Date(Date.now() - 720000).toISOString();
+    });
+    await user.click(screen.getByRole("button", {name:/^#13 /}));
+    const panel = within(screen.getByRole("dialog", {name:/#13/}));
+    const box = panel.getByRole("textbox", {name:"担当へのメッセージ"}) as HTMLTextAreaElement;
+    const send = panel.getByRole("button", {name:"追加指示を予約"});
+    await user.type(box,"店頭分を除外");
+    await user.click(send);
+    const other = (await panel.findByText("店頭分を除外")).closest<HTMLElement>("[data-instruction-id]")!;
+    await user.click(panel.getByRole("button", {name:"進捗を聞く"}));
+    const question = box.value;
+    await user.click(send);
+    expect(await panel.findByText("送信待ち 2 件")).toBeVisible();
+    await user.click(within(other).getByRole("button", {name:"編集"}));
+    const edit = panel.getByRole("textbox", {name:"編集する指示"});
+    await user.clear(edit);
+    await user.paste(question);
+    expect(panel.getByRole("button", {name:"指示を更新"})).toBeDisabled();
+    expect(callsOf(client,"editInstruction")).toHaveLength(0);
+    await user.type(edit,"返品も確認");
+    expect(panel.getByRole("button", {name:"指示を更新"})).toBeEnabled();
+  });
+
+  it("進捗の質問を送信中・受信未確認・返答待ちには重ねず、別の文は送れる", async () => {
+    const { client, user } = await setup(s => {
+      Object.assign(s.tasks.find(t => t.id === 13)!, {
+        sessionId:"codex:books", quietSince:new Date(Date.now() - 720000).toISOString(),
+      });
+    });
+    const ticket = () => screen.getByRole("button", {name:/^#13 /});
+    await user.click(ticket());
+    const panel = () => within(screen.getByRole("dialog", {name:/#13/}));
+    const ask = () => panel().queryByRole("button", {name:"進捗を聞く"});
+    const send = () => panel().getByRole("button", {name:"追加指示を送る"});
+    const box = () => panel().getByRole("textbox", {name:"担当へのメッセージ"}) as HTMLTextAreaElement;
+    await user.click(ask()!);
+    const text = box().value;
+    await user.click(send());
+    expect(await panel().findByText("送信待ち 1 件")).toBeVisible();
+    const { tasks } = await client.getSnapshot();
+    const task = tasks.find(t => t.id === 13)!;
+    const instruction = { id:task.instructionQueue![0].id, taskId:task.id, text, at:task.updatedAt };
+    const update = (state: Partial<typeof task>) => {
+      Object.assign(task,state);
+      act(() => client.emit("tasks-changed",structuredClone(tasks)));
+    };
+    client.getTaskEvents = async () => [{...instruction,kind:"steering_instruction"}];
+    update({ instructionQueue:[{id:instruction.id,kind:"steering_instruction"}] });
+    expect(await panel().findByText("Codex に送信中")).toBeVisible();
+    expect(ask()).toBeNull();
+    client.getTaskEvents = async () => [{...instruction,kind:"uncertain_instruction"}];
+    update({ instructionQueue:[], uncertainInstructions:[instruction.id] });
+    expect(await panel().findByText(/実行役の受信を確認できませんでした/)).toBeVisible();
+    expect(ask()).toBeNull();
+    client.getTaskEvents = async () => [{...instruction,kind:"instruction",awaitingReply:true}];
+    update({ uncertainInstructions:[], awaitingReplies:1 });
+    expect(await panel().findByText("自分 · 送信済み・返答待ち")).toBeVisible();
+    expect(ask()).toBeNull();
+    await user.click(panel().getByRole("button", {name:"詳細を閉じる"}));
+    await user.click(ticket());
+    expect(await panel().findByText(text)).toBeVisible();
+    expect(ask()).toBeNull();
+    await user.click(box());
+    await user.paste(text);
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(send()).toBeDisabled();
+    expect(callsOf(client,"messageTask")).toHaveLength(1);
+    await user.clear(box());
+    await user.type(box(),"先に返品分を確認");
+    expect(send()).toBeEnabled();
+    await user.clear(box());
+    const replyId = instruction.id + 1;
+    client.getTaskEvents = async () => [
+      {...instruction,kind:"instruction",replyEventId:replyId},
+      {...instruction,id:replyId,kind:"worker_reply",text:"残り3冊です"},
+    ];
+    update({ awaitingReplies:0,quietSince:undefined });
+    expect(await panel().findByText("残り3冊です")).toBeVisible();
+    expect(ask()).toBeNull();
+    update({quietSince:instruction.at});
+    expect(ask()).toBeVisible();
   });
 
   it.each(["Codex", "OpenCode"])("実行中の %s は直接送信を案内し、受信未確認の文を自動再送しない", async (provider) => {
@@ -2817,7 +3320,7 @@ describe("詳細パネル", () => {
       { id: 5, taskId, kind: "note", text: "自分: 次も確認", at },
     ];
     await user.click(screen.getByText("未読の返答 2件"));
-    await user.click(screen.getByRole("button", { name: /#13 .*注文は3件です/ }));
+    expect(screen.getByRole("dialog", { name: /#13/ })).toBeVisible();
     const thread = within(await screen.findByRole("region", { name: "担当とのやりとり" }));
     expect(thread.getByText("在庫は？")).toBeVisible();
     expect(thread.getByText("残り2冊です")).toBeVisible();
@@ -2827,6 +3330,8 @@ describe("詳細パネル", () => {
     expect(screen.queryByText("未読の返答 2件")).toBeNull();
     expect(thread.queryByText("実行役 · 未読")).toBeNull();
     expect(thread.getByText("残り2冊です")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("button", { name: /^#13 / })).toHaveFocus();
   });
 
   it("まとめて返答された質問ごとに手順の取得時点を示し、後の取得を過去の返答に使わない", async () => {
@@ -2918,7 +3423,7 @@ describe("詳細パネル", () => {
   it("未完了のチケットでは Desktop に担当を引き継ぐと分かり、アシスタントにも相談できる", async () => {
     const { client, user } = await setup(s => {
       s.approvals = [];
-      s.tasks.find(t => t.id === 12)!.status = "needs_you";
+      Object.assign(s.tasks.find(t => t.id === 12)!, { status: "needs_you", activeRun: undefined });
     });
     await user.click(screen.getByRole("button", { name: /#12 PR #482 のレビュー指摘に対応/ }));
 
@@ -3052,7 +3557,7 @@ describe("詳細パネル", () => {
 });
 
 describe("変更したコード", () => {
-  it("差分で追加行を指定すると入力済みの指示を残し、同じチケットの入力欄に戻る", async () => {
+  it("差分で複数行に指示しても入力済みの通常の質問と混ぜず、位置と質問を一緒に一度だけ渡す", async () => {
     const { user, client } = await setup(s => { s.approvals = []; });
     await user.click(screen.getByRole("button", { name: /^#12 / }));
     const panel = within(screen.getByRole("dialog"));
@@ -3069,16 +3574,30 @@ describe("変更したコード", () => {
     await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
     expect(lines[3]).toHaveFocus();
     await user.keyboard("{Enter}");
-    expect(screen.queryByRole("dialog", { name: /の変更したコード/ })).toBeNull();
-    const text = "テストは残してください。";
     const ref = "src/orders/refund.ts の追加行（変更後 21行目）";
-    expect(panel.getByText(ref)).toBeVisible();
-    await waitFor(() => expect(box).toHaveFocus());
-    expect(box).toHaveValue(text);
-    expect(callsOf(client, "messageTask")).toHaveLength(0);
+    expect(review.getByRole("textbox", { name: ref + "へのコメント" })).toHaveFocus();
+    expect(box).toHaveValue("テストは残してください。");
     await user.keyboard("未発送の判定根拠は？");
-    await user.click(panel.getByRole("button", { name: "追加指示を予約" }));
-    expect(callsOf(client, "messageTask")).toEqual([[12, text + "未発送の判定根拠は？\n対象行 · " + ref, "running"]]);
+    await user.click(lines[0]);
+    await user.keyboard("期限は撤廃しますか？");
+    expect(review.getByText("未発送の判定根拠は？")).toBeVisible();
+    await user.click(review.getByRole("button", { name: /tests\/orders\/refund\.test\.ts/ }));
+    await user.click(review.getByRole("button", { name: /変更後 2行目/ }));
+    await user.keyboard("支払い前の例も追加");
+    await user.click(review.getByRole("button", { name: "差分を閉じる" }));
+    expect(panel.getByText("下書き 3件")).toBeVisible();
+    await user.click(panel.getByText("差分を確認"));
+    const again = within(screen.getByRole("dialog", { name: /の変更したコード/ }));
+    expect(again.getByText("支払い前の例も追加")).toBeVisible();
+    expect(callsOf(client, "messageTask")).toHaveLength(0);
+    await user.click(again.getByRole("button", { name: "実行役に3件を送る" }));
+    expect(await again.findByText("送信待ち")).toBeVisible();
+    expect(again.queryByRole("button", { name: /実行役に.*件を送る/ })).toBeNull();
+    expect(callsOf(client, "messageTask")).toEqual([[12, ref + "\n未発送の判定根拠は？\n\n" +
+      "src/orders/refund.ts の削除行（変更前 19行目）\n期限は撤廃しますか？\n\n" +
+      "tests/orders/refund.test.ts の追加行（変更後 2行目）\n支払い前の例も追加", "running"]]);
+    await user.click(again.getByRole("button", { name: "差分を閉じる" }));
+    expect(panel.getByRole("textbox", { name: "担当へのメッセージ" })).toHaveValue("テストは残してください。");
   });
 
   it("差分が1ファイルなら選択欄がなく、保存済みの変更には質問操作が出ない", async () => {
@@ -3100,21 +3619,23 @@ describe("変更したコード", () => {
     const panel = within(screen.getByRole("dialog"));
     await user.click(await panel.findByText("差分を確認"));
     await user.click(screen.getByRole("button", { name: /cancel.ts の削除行/ }));
-    expect(panel.getByText("src/cancel.ts の削除行（変更前 19行目）")).toBeVisible();
-    const send = panel.getByRole("button", { name: "追加指示を予約" });
-    expect(send).toBeDisabled();
-    await user.type(panel.getByRole("textbox", { name: "担当へのメッセージ" }), "条件を削除した理由は？");
-    expect(send).toBeEnabled();
-    await user.click(panel.getByText("差分を確認"));
+    const note = screen.getByRole("textbox", { name: "src/cancel.ts の削除行（変更前 19行目）へのコメント" });
+    await user.type(note, "条件を削除した理由は？");
+    expect(screen.getByRole("button", { name: "実行役に1件を送る" })).toBeEnabled();
     client.getTaskDiff = async () => ({ ...diff, files: [], additions: 0, deletions: 0 });
     await user.click(screen.getByRole("button", { name: "差分を読み直す" }));
     expect(await screen.findByText("変更されたファイルはありません。")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "実行役に1件を送る" })).not.toBeEnabled();
     await user.keyboard("{Escape}");
     expect(panel.queryByText("差分を確認")).toBeNull();
-    expect(send).toBeDisabled();
-    expect(panel.getByRole("alert")).toHaveTextContent("対象行を確認できません");
-    await user.click(panel.getByText("行の指定を外す"));
-    expect(send).toBeEnabled();
+    await user.click(panel.getByRole("button", { name: /行コメントの下書き/ }));
+    const earlier = within(screen.getByRole("region", { name: "以前のコメント" }));
+    expect(earlier.getByText("src/cancel.ts の削除行（変更前 19行目）")).toBeVisible();
+    expect(earlier.getByText("条件を削除した理由は？")).toBeVisible();
+    await user.click(earlier.getByRole("button", { name: "削除" }));
+    await user.keyboard("{Escape}");
+    expect(panel.queryByRole("button", { name: /行コメントの下書き|差分/ })).toBeNull();
+    expect(callsOf(client, "messageTask")).toHaveLength(0);
   });
 
   it("詳細パネルに変更したファイルと行数を出し、アプリ内でファイルごとの差分を確認できる", async () => {
@@ -3367,6 +3888,7 @@ describe("アシスタントのチャット", () => {
     const send = vi.spyOn(client, "sendChat").mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }));
     await consult(user, 9);
     expect(input()).toHaveAccessibleDescription("#9 依存ライブラリの更新");
+    expect(screen.queryByText("今日のタスクを進めて")).not.toBeInTheDocument();
     await user.type(input(), "  更新の相談  {Enter}");
     expect(send).toHaveBeenCalledWith("#9 について: 更新の相談");
     await consult(user, 13);
@@ -3542,6 +4064,33 @@ describe("初期設定とパーソナライズ設定の対話", () => {
     client.emit("workflow-changed", { ...workflow, nodes: workflow.nodes.map((n) => (n.id === "pr_loop" ? { ...n, enabled: false } : n)) });
   };
 
+  it("オートメーションから設定と別タブを往復しても条件の下書きが残り、別の保存を上書きしない", async () => {
+    const { client, user } = await setup();
+    const go = (name:string) => user.click(screen.getByRole("button", {name}));
+    const save = () => screen.getByRole("button",{name:"オートメーションを保存"});
+    await go("オートメーション");
+    await go("ノードを追加");
+    await user.click(screen.getByRole("menuitem", {name:"条件"}));
+    await user.type(screen.getByRole("textbox", {name:"名前"}), "予約がある注文");
+    await personalize(user);
+    await go("オートメーションに戻る");
+    expect(screen.getByRole("textbox", {name:"名前"})).toHaveValue("予約がある注文");
+    expect(save()).toBeEnabled();
+    await go("ボード");
+    stopPrReview(client);
+    await go("オートメーション");
+    expect(screen.getByRole("textbox", {name:"名前"})).toHaveValue("予約がある注文");
+    expect(save()).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("保存済みの図が更新");
+    expect(callsOf(client,"saveWorkflow")).toEqual([]);
+    await go("下書きを破棄して最新の図を開く");
+    expect(screen.queryByText("未保存")).toBeNull();
+    expect(save()).toBeDisabled();
+    await go("開発");
+    await go("オートメーション");
+    expect(screen.queryByText("予約がある注文")).toBeNull();
+  });
+
   it("設定の「設定する」で変更の対話に入り、左上の「ボードに戻る」で戻る。何も変えていなければ、まとめを頼まない", async () => {
     const { client, user } = await setup();
     await personalize(user);
@@ -3598,7 +4147,7 @@ describe("初期設定とパーソナライズ設定の対話", () => {
     await user.click(await screen.findByRole("button", { name: /^もう無い/ }, { timeout: 3000 }));
     await waitFor(() => expect(board()).toBeInTheDocument());
     expect(callsOf(client, "onboardingSay")).toEqual([
-      ["edit", "何を変えたいですか？ 困っていることを、そのまま言ってもらっても構いません。\n上の項目を押すと、自分の手で直すこともできます。", "PR のレビューは自分でやるから止めて"],
+      ["edit", "何を変えたいですか？", "PR のレビューは自分でやるから止めて"],
       ["edit_end", null, null],
     ]);
   }, 20_000);
@@ -3788,7 +4337,7 @@ describe("オートメーション", () => {
     // 中に置いた入口・出口が、外から見たファンクションの入口・出口になる
     expect(nodeButton("ファンクション 整理")).toHaveTextContent("GitHub の変化");
     expect(nodeButton("ファンクション 整理")).toHaveTextContent("実行役に作業させるチケット");
-    expect(crumbs().getByText("オートメーション")).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("navigation", { name: "階層" })).not.toBeInTheDocument();
     // 何も選んでいない時はパネルを畳んで図を広く見せ、説明は開いた時だけ出す
     expect(screen.queryByRole("complementary", { name: "ノードの設定" })).not.toBeInTheDocument();
     await help(user);
@@ -3816,7 +4365,7 @@ describe("オートメーション", () => {
 
   it("実行ログは見ている階層の分を出し、選んだ記録を開いたままファンクションの中のログへ入れる", async () => {
     const { client, user, enter, top } = await open();
-    expect(log("オートメーション").getByText(/まだ動いていません/)).toBeInTheDocument();
+    expect(await log("オートメーション").findByText("この階層に実行の記録はありません")).toBeInTheDocument();
     act(() => client.emit("automation-run", { run: collected(), removed: null }));
     const row = () => log("オートメーション").getByRole("button", { name: /5分ごと.*変化 1件.*絞り込みの Issue/ });
     await user.click(row());
@@ -3829,7 +4378,7 @@ describe("オートメーション", () => {
     expect(log("収集").getByRole("button", { name: /変化 1件/ })).toHaveAttribute("aria-expanded", "true");
     await top();
     await enter("遂行");
-    expect(log("遂行").getByText(/まだ動いていません/)).toBeInTheDocument();
+    expect(log("遂行").getByText("この階層に実行の記録はありません")).toBeInTheDocument();
   });
 
   it("動いている AI は、今していることがログとノードに出て、終わると結果に替わる", async () => {
@@ -4192,7 +4741,7 @@ describe("オートメーション", () => {
     await user.click(within(inspector()).getByRole("button", { name: "起きた → 収集役: 新しい仕事を拾ってチケットにする を外す" }));
     await user.click(screen.getByRole("button", { name: "オートメーションを保存" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("保存できませんでした: 線が輪になっています");
-    expect(screen.getByText("未保存の変更があります")).toBeInTheDocument();
+    expect(screen.getByText("未保存")).toBeVisible();
   });
 
   it("昔の保存（ファンクションの無い平らな図）はそのまま1枚で出て、既定に戻すと階層の図になる", async () => {

@@ -10,13 +10,17 @@ import { curveLength, inPoint, nameOf, outPoint, parentOf, type Specs } from "./
 
 /** 1つの階層に出す件数 */
 export const RUNS_SHOWN = 30;
+export const RUN_LABEL: Record<AutomationRun["state"], string> = {
+  running: "実行中", done: "完了", quiet: "変わりなし", error: "エラー", stopped: "中断",
+};
 
 // ---- 読む ----
 
 /** 記録を読み、増えた・進んだ分を受け取り続ける */
-export function useRuns(client: BelphClient): { runs: AutomationRun[]; error: string | null } {
+export function useRuns(client: BelphClient) {
   const [byId, setById] = useState<Map<number, AutomationRun>>(() => new Map());
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
   useEffect(() => {
     let alive = true;
     // 一覧を読んでいる間に届いた分は、一覧より新しい
@@ -32,21 +36,27 @@ export function useRuns(client: BelphClient): { runs: AutomationRun[]; error: st
     off
       .then(() => client.getAutomationRuns())
       .then((list) => alive && setById((m) => new Map([...list.filter((r) => !gone.has(r.id)).map((r) => [r.id, r] as const), ...m])))
-      .catch((e: unknown) => alive && setError(String(e)));
+      .catch((e: unknown) => alive && setError(String(e)))
+      .finally(() => { if (alive) setLoading(false); });
     return () => {
       alive = false;
       void off.then((f) => f());
     };
   }, [client]);
-  return { runs: [...byId.values()], error };
+  return { runs: [...byId.values()], error, loading };
 }
 
 /** 階層 level の記録。動いている物を先に、あとは新しい順 */
-export const runsOf = (runs: AutomationRun[], level: string): AutomationRun[] =>
-  runs
+export function runsOf(runs: AutomationRun[], level: string, selected: number | null = null): AutomationRun[] {
+  const ordered = runs
     .filter((r) => r.functions.includes(level))
-    .sort((a, b) => Number(b.state === "running") - Number(a.state === "running") || Date.parse(b.lastAt) - Date.parse(a.lastAt) || b.id - a.id)
-    .slice(0, RUNS_SHOWN);
+    .sort((a, b) => Number(b.state === "running") - Number(a.state === "running") || Date.parse(b.lastAt) - Date.parse(a.lastAt) || b.id - a.id);
+  const list = ordered.slice(0, RUNS_SHOWN);
+  // 階層を戻った時や新着が来た時も、読みかけの記録を図だけに残さない。
+  const pinned = ordered.find((r) => r.id === selected);
+  if (pinned && !list.includes(pinned)) list[list.length - 1] = pinned;
+  return list;
+}
 
 // ---- 階層に読み替える ----
 
@@ -110,11 +120,14 @@ export function lineOf(run: AutomationRun, steps: RunStep[]): Line {
   const root = run.steps[0];
   if (run.source !== "flow") {
     const work = run.source === "work" && root.items.length > 0;
-    const text = run.state === "running" ? (run.acts[run.acts.length - 1]?.text ?? "考えている") : run.result || "終わった";
+    const text = run.state === "running" ? (run.acts[run.acts.length - 1]?.text ?? "考えている") : run.result || RUN_LABEL[run.state];
     return { title: work ? root.items[0] : shortName(root.name), text, items: work ? [] : root.items };
   }
   if (run.state === "quiet") return { title: root.name, text: "変わりなし", items: [] };
-  if (run.state === "error") return { title: root.name, text: run.result, items: [] };
+  if (run.state === "error" || run.state === "stopped") {
+    const last = run.steps[run.steps.length - 1];
+    return { title: root.name, text: run.result || last.result || RUN_LABEL[run.state], items: last.items };
+  }
   const key = keyStep(steps);
   return { title: root.name, text: key && key !== root ? stepText(key) : (key?.result ?? ""), items: key?.items ?? [] };
 }

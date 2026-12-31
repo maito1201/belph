@@ -1,20 +1,24 @@
-import { GitPullRequest, Info, ListChecks, ScanSearch } from "lucide-react";
-import { useState } from "react";
+import { approvalHeadline } from "../lib/approval";
+import { scheduledResume } from "../lib/rateLimit";
+import { Clock3, GitPullRequest, Info, ListChecks, ScanSearch } from "lucide-react";
+import { useRef, useState } from "react";
+import { useBoardViewport } from "./useBoardViewport";
 import type { BelphClient } from "../api/client";
 import type { ChecksView, Snapshot, Task } from "../api/types";
 import { handlingStep, taskWaitReason } from "../lib/overview";
 import { StatusIcon } from "../components/icons";
-import { automaticStep, blockerReason, buildBoard, compareOpen, planRequest, STATUS_LABEL } from "./board";
+import { resultPreview, automaticStep, blockerReason, buildBoard, compareOpen, planRequest, STATUS_LABEL } from "./board";
 import { guidance } from "./TaskBrief";
 import { buildPipeline, type DevRow, type StageCell } from "./dev";
 import PhaseRulesEditor from "./PhaseRulesEditor";
-import StageChecks, { CELL_LABEL, CellMark, cellTone } from "./StageChecks";
+import StageChecks, { CELL_LABEL, CellMark, cellTone, selectedCell } from "./StageChecks";
 import { reviewLabel, reviewPriority, type ReviewDisplay } from "./reviewPriority";
 import "./dev.css";
 import "./pr.css";
 import { useAction } from "./useAction";
 
 export interface PhaseViewProps {
+  selectedId?: number;
   snapshot: Snapshot;
   client: BelphClient;
   /** 受け入れ要件の結果（読み込み中は null） */
@@ -30,7 +34,7 @@ const lineOf = (t: Task, row: DevRow | null) => {
   if (t.status === "running") return t.statusLine || t.activity;
   if (t.status === "todo" && !row) return t.statusLine || "段階の決定待ち";
   // 終わったチケットは結果の1行目（レビューならマージ可否と根拠）
-  return t.status === "done" ? (t.result ?? "").split("\n")[0] : t.statusLine;
+  return t.status === "done" && t.result ? resultPreview(t.result) : t.statusLine;
 };
 
 /** 段階の名前の下に出す短い文（満たした数・レビューの様子） */
@@ -40,9 +44,8 @@ function cellText(c: StageCell, review?: ReviewDisplay): string {
     if (review === "mergeable" && !c.stale && c.human > 0) return "要確認";
     return review === "handling" ? "対応中" : reviewLabel[review];
   }
-  if (c.items.length === 0) return c.state === "passed" ? "済み" : "";
-  if (c.state === "upcoming") return `${c.items.length} 項目`;
-  return c.unrecorded ? "済み" : `${c.ok}/${c.items.length}`;
+  if (c.state !== "active" || !c.items.length) return "";
+  return c.stale ? "再確認中" : `${c.ok}/${c.items.length}`;
 }
 
 /**
@@ -50,13 +53,14 @@ function cellText(c: StageCell, review?: ReviewDisplay): string {
  * 今の段階の受け入れ要件をいくつ満たしたかが行で分かり、行を開くと項目ごとの結果と根拠が出る。
  * PR のレビューは「別のレビュアーが確かめる段階」として同じ行に載る。段階の並びを変えるのは、チケットの詳細から
  */
-export default function PhaseView({ snapshot, client, checks, onOpenTask }: PhaseViewProps) {
+export default function PhaseView({ snapshot, client, checks, onOpenTask, selectedId }: PhaseViewProps) {
+  const content = useRef<HTMLDivElement>(null);
+  useBoardViewport(content);
   const [editing, setEditing] = useState(false);
   const [picked, setPicked] = useState<{ id: number; phase: string | null } | null>(null);
   const link = useAction();
   const library = snapshot.settings.phaseRules;
   const pipe = buildPipeline(snapshot.tasks, library, checks);
-  const pick = (id: number, phase: string | null) => setPicked((p) => (p?.id === id && p.phase === phase ? null : { id, phase }));
 
   // ボードと同じく、同一チケットへの複数の承認依頼は最も古いものを先頭に出す。
   const { approvals } = buildBoard(snapshot.tasks, snapshot.approvals);
@@ -69,21 +73,27 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
     const review = r && reviewPriority(snapshot, r);
     const approval = approvals.find((a) => a.taskId === t.id || a.taskId === r?.gate?.id || a.taskId === r?.fix?.id);
     const handling = handlingStep(snapshot, t);
-    const ownQuestion = t.status === "needs_you" && !handling;
+    const ownQuestion = t.status === "needs_you" && !handling && !t.queued;
     const current = r?.cells[r.at];
-    const humanCheck = current?.state === "active" && !current.stale && current.human > 0 && !handling && review?.state !== "handling";
+    const items = !r?.closed && current?.state === "active" && !current.stale ? current.items : [];
+    const humanCheck = handling || t.queued || review?.state === "handling" ? null : items.find(i => i.status === "human")?.check;
+    const failure = items.find(i => i.status === "ng")?.check;
     const attention = !r?.closed && !!(approval || ownQuestion || review?.human || humanCheck);
     const target = approval?.taskId ?? (!ownQuestion && review?.human ? review.taskId : t.id);
     const handled = !attention && !!(handling || review?.state === "handling");
     const status = attention ? "needs_you" : handled ? "running" : t.status;
-    const label = approval ? "承認待ち" : handled ? "Belph が対応中" : STATUS_LABEL[status];
+    const scheduled = handled && !!scheduledResume(t);
+    const label = approval ? "承認待ち" : scheduled ? "再開予定" : handled ? "Belph が対応中" : STATUS_LABEL[status];
     const waitReason = taskWaitReason(snapshot, t);
-    const next = handling ?? (t.status === "todo" ? automaticStep(t, autopilot, waitReason) : null);
-    const line = approval?.summary || (ownQuestion ? lineOf(t, r) : review?.reason || next || lineOf(t, r));
+    const next = scheduled || t.status === "todo" ? automaticStep(t, autopilot, waitReason) : handling;
+    const question = approval ? approvalHeadline(approval) : (ownQuestion ? lineOf(t, r) : review?.reason || next || humanCheck?.fix);
+    const evidence = failure?.evidence || humanCheck?.evidence;
+    const line = question || (evidence && t.status === "running" ? null : lineOf(t, r));
+    const finding = evidence && line !== evidence && current ? { label: current.label, evidence, failed: !!failure } : null;
     const action = !attention ? null : approval ? "操作を確認"
       : planRequest(t)?.manual ? "段階を決める"
       : ownQuestion && guidance({ task: t, approval: false, autopilot, waitReason }).button ? "回答する" : "確認する";
-    return { t, r, review, approval, attention, label, target, handled, status, line, action };
+    return { t, r, review, approval, attention, label, target, handled, scheduled, status, line, action, finding };
   };
   const active = [...pipe.open.map((r) => context(r.task, r)), ...pipe.unplanned.map((t) => context(t, null))]
     .sort((a, b) => {
@@ -92,14 +102,14 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
       if (a.attention && b.attention) return compareOpen(a.t, b.t);
       return Number(b.attention) - Number(a.attention);
     });
-  const row = ({ t, r, review, approval, attention, label, target, handled, status, line, action }: ReturnType<typeof context>) => {
+  const row = ({ t, r, review, approval, attention, label, target, handled, scheduled, status, line, action, finding }: ReturnType<typeof context>) => {
     const open = picked?.id === t.id;
     const count = approval ? approvalCount.get(target) ?? 0 : 0;
     const className = `dev-row dev-row-${status}${open ? " is-open" : ""}${r?.closed ? " is-closed" : ""}${attention ? " is-attention" : ""}`;
     const heading = (
       <>
         <span className="dev-row-top">
-          <StatusIcon status={status} size={14} />
+          {scheduled ? <Clock3 size={14} aria-hidden="true" /> : <StatusIcon status={status} size={14} />}
           <span className="dev-row-id num">#{t.id}</span>
           {attention ? <strong className="dev-attention">{label}{count > 1 && ` ${count}件`}</strong> : (handled || !r) && <span>{label}</span>}
           {r?.pr && (
@@ -113,9 +123,24 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
         <span className="dev-row-title">{r?.gate?.id === t.id ? (r.pr?.title ?? t.title) : t.title}</span>
       </>
     );
+    if (selectedId != null) {
+      const current = selectedId === t.id || selectedId === r?.gate?.id || selectedId === r?.fix?.id;
+      return (
+        <li key={t.id} className="dev-row">
+          <button type="button" className="dev-row-main" aria-current={current} aria-disabled={current}
+            onClick={() => {
+              if (current) return;
+              setPicked(null);
+              onOpenTask(target);
+            }}>
+            {heading}
+          </button>
+        </li>
+      );
+    }
     if (!r) return (
       <li key={t.id} className={className}>
-        <button type="button" className="dev-row-main dev-unplanned-btn"
+        <button type="button" className="dev-row-main dev-unplanned-btn" data-ticket={t.id}
           aria-label={`#${t.id} ${t.title}${approval ? " の承認依頼を確認" : `（${label}）の詳細を開く`}`}
           aria-describedby={`dev-note-${t.id}`} onClick={() => onOpenTask(t.id)}>
           <span className="dev-row-info">{heading}</span>
@@ -126,6 +151,8 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
         </button>
       </li>
     );
+    const selectedPhase = open ? selectedCell(r, picked.phase)?.phase : null;
+    const pick = (phase: string | null) => setPicked(open && (!phase || selectedPhase === phase) ? null : { id: t.id, phase });
     return (
       <li key={t.id} className={className}>
         <div className="dev-row-grid">
@@ -133,43 +160,52 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
             <button
               type="button"
               className="dev-row-main"
+              data-ticket={t.id}
               aria-expanded={open}
+              aria-describedby={finding ? `dev-finding-${t.id}` : undefined}
               aria-label={`#${t.id} ${t.title}（${label}）の受け入れ要件を見る`}
-              onClick={() => pick(t.id, null)}
+              onClick={() => pick(null)}
             >
               {heading}
+              {finding && (
+                <span className="dev-evidence" id={`dev-finding-${t.id}`}>
+                  <strong className={finding.failed ? "is-failed" : undefined}>{finding.label}</strong>
+                  {finding.evidence}
+                </span>
+              )}
               {line && <span className="dev-row-line">{line}</span>}
             </button>
-            {action && !open && (
-              <button type="button" className="link-btn dev-action" aria-label={`${action} #${target}`} onClick={() => onOpenTask(target)}>
+            {action && (
+              <button type="button" className="link-btn dev-action" data-ticket={target !== t.id ? target : undefined}
+                aria-label={`${action} #${target}`} onClick={() => onOpenTask(target)}>
                 {action}{target !== t.id && ` #${target}`}
               </button>
             )}
           </div>
           <ol className="dev-steps" aria-label={`#${t.id} が踏む段階`}>
             {r.cells.map((c, i) => {
-              const tone = handled && cellTone(c) === "human" ? "now" : cellTone(c);
-              const live = c.state === "active" && (c.verifier === "reviewer" ? r.review === "checking" || r.review === "fixing" : t.status === "running");
-              const text = cellText(c, review?.state);
-              const style = text === "要確認" ? "needsYou" : review?.state;
-              // 前後の段階とつなぐ線。済んだ区間は色を付ける
-              const reached = c.state === "passed" || c.state === "active";
+              const unconfirmed = c.verifier === "reviewer" && r.pr?.unconfirmed && c.state !== "skipped" && c.state !== "upcoming";
+              const tone = unconfirmed || ((handled || t.queued) && cellTone(c) === "human") ? "now" : cellTone(c);
+              const live = tone === "now" && c.state === "active" && (c.verifier === "reviewer" ? r.review === "checking" || r.review === "fixing" : t.status === "running");
+              const text = unconfirmed ? "未確認" : cellText(c, review?.state);
+              const style = unconfirmed ? "waiting" : text === "要確認" ? "needsYou" : review?.state;
               return (
                 <li key={c.phase}>
                   <button
                     type="button"
-                    className={`dev-cell dev-cell-${tone}${reached ? " is-reached" : ""}${i === 0 ? " is-first" : ""}`}
-                    aria-label={`#${t.id} ${c.label}: ${CELL_LABEL[tone]}${c.items.length && c.state !== "skipped" && c.state !== "upcoming" ? `（${c.ok}/${c.items.length}）` : ""}`}
-                    title={`${c.label}: ${CELL_LABEL[tone]}`}
+                    className={`dev-cell dev-cell-${tone}${i === 0 || r.cells[i - 1].state === "skipped" ? " is-first" : ""}`}
+                    aria-expanded={selectedPhase === c.phase}
+                    aria-label={`#${t.id} ${c.label}: ${unconfirmed ? text : CELL_LABEL[tone]}${!unconfirmed && c.items.length && c.state !== "skipped" && c.state !== "upcoming" ? `（${c.ok}/${c.items.length}）` : ""}`}
+                    title={`${c.label}: ${unconfirmed ? text : CELL_LABEL[tone]}`}
                     disabled={c.state === "skipped"}
-                    onClick={() => pick(t.id, c.phase)}
+                    onClick={() => pick(c.phase)}
                   >
                     <CellMark tone={tone} live={live} dim={c.unrecorded} />
                     <span className="dev-cell-label">
                       {c.label}
                       {c.verifier === "reviewer" && <ScanSearch width={10} height={10} aria-hidden="true" />}
                     </span>
-                    <span className={`dev-cell-text num${c.verifier === "reviewer" && review && c.state !== "upcoming" ? ` ck-review-${style}` : ""}`}>{text}</span>
+                    {text && <span className={`dev-cell-text num${c.verifier === "reviewer" && review && c.state !== "upcoming" ? ` ck-review-${style}` : ""}`}>{text}</span>}
                   </button>
                 </li>
               );
@@ -178,7 +214,8 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
         </div>
         {open && (
           <div className="dev-row-detail">
-            <StageChecks selectedOnly row={r} focus={picked?.phase} onOpenTask={onOpenTask} onOpenUrl={(url) => void link.run(() => client.openUrl(url))} />
+            <StageChecks selectedOnly row={r} focus={selectedPhase} actionTask={action ? target : undefined} previewEvidence={finding?.evidence}
+              onOpenTask={onOpenTask} onOpenUrl={(url) => void link.run(() => client.openUrl(url))} />
           </div>
         )}
       </li>
@@ -186,8 +223,8 @@ export default function PhaseView({ snapshot, client, checks, onOpenTask }: Phas
   };
 
   return (
-    <div className="dev">
-      <div className="prv-toolbar">
+    <div ref={content} className="dev">
+      <div className="prv-toolbar" hidden={selectedId != null}>
         <button type="button" className="link-btn" aria-expanded={editing} onClick={() => setEditing((v) => !v)}>
           <ListChecks aria-hidden="true" />
           段階の型（{library.length}）

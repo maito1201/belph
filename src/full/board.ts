@@ -16,6 +16,9 @@ import {
 } from "lucide-react";
 import type { Approval, Executor, ObservedCheck, Task, TaskStatus, Verification } from "../api/types";
 import { STOPPED_SUFFIX } from "../lib/overview";
+import { formatTime, localDay } from "../lib/localTime";
+export { formatTime };
+import { pausedByProvider, scheduledResume } from "../lib/rateLimit";
 import { GithubIcon } from "../components/icons";
 
 export interface Board {
@@ -136,8 +139,6 @@ export const EXECUTOR_BADGE: Record<Executor, { icon: LucideIcon; label: string;
   human: { icon: User, label: "自分", title: "自分で対応" },
 };
 
-const pad = (n: number) => String(n).padStart(2, "0");
-const localDay = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const monthDay = (ymd: string) => {
   const [, m, d] = ymd.split("-");
   return `${Number(m)}/${Number(d)}`;
@@ -149,14 +150,6 @@ export function formatDue(due: string, now: Date = new Date()): { text: string; 
   if (due === today) return { text: "今日まで", urgent: true };
   if (due < today) return { text: `${monthDay(due)} 期限切れ`, urgent: true };
   return { text: `〜${monthDay(due)}`, urgent: false };
-}
-
-/** 履歴などの時刻。今日なら時刻だけ */
-export function formatTime(iso: string, now: Date = new Date()): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  return localDay(d) === localDay(now) ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
 }
 
 /** 経過時間の短い表示（「たった今」「5分」「3時間」「2日」） */
@@ -178,16 +171,83 @@ export function errorText(e: unknown): string {
 
 // orchestrator::STOPPED_BLOCKER_SUFFIX は過去のチケットでも手動停止を識別する印。
 export { STOPPED_SUFFIX };
+/** 利用制限による停止は人への質問ではない。旧版の保存済み停止も対象にする。 */
+export function limitNotice(text: string) {
+  if (!pausedByProvider(text)) return null;
+  return {
+    title: text.startsWith("実行役の利用制限で止まりました。予約した1回の再開でも")
+      ? "再開を試みましたが、利用制限が続いています" : "利用制限で一時停止",
+    reason: text.includes("自動実行がオフ")
+      ? "自動実行がオフのため、再試行の予約はありません。"
+      : "再試行の予約はありません。",
+  };
+}
+
+export function providerPause(task: Task) {
+  if (scheduledResume(task)) return null;
+  if (task.status !== "needs_you" || task.executor !== "background" || task.source === "pr_gate" || task.queued || task.retryAt || task.brief?.choices.length) return null;
+  if (task.interruptedOnce) return {
+    title:"アプリ終了で作業が中断しました",
+    reason:"予約した再開は1回限りです。自動では再開しません。",
+  };
+  return limitNotice(task.needs ?? "");
+}
+
+/** 実行を予約した時刻と、利用枠を再判定する時刻は別。後者だけでは再開を約束しない。 */
+export function retrySchedule(task: Task, autopilot: boolean, now?: Date, waitReason?: string) {
+  const once = scheduledResume(task);
+  if (once && waitReason) return {
+    label: "再開待ち",
+    next: waitReason,
+    reason: formatTime(once, now) + " の再開予約",
+  };
+  if (once) return {
+    label: "再開予約",
+    next: `${formatTime(once, now)} 以降に1回だけ再開`,
+    reason: "利用制限で一時停止",
+  };
+  if (autopilot && waitReason?.startsWith("起動待ち · ")) return null;
+  if (task.status !== "blocked" || task.executor === "human" || !task.queued || !task.retryAt ||
+      task.blocker?.endsWith(STOPPED_SUFFIX) || !Number.isFinite(Date.parse(task.retryAt))) return null;
+  const at = formatTime(task.retryAt, now);
+  return {
+    label: autopilot ? "再試行待ち" : "自動実行オフ",
+    next: autopilot ? `${at} 以降に自動再試行` : `自動実行オフ · ${at} の再試行は保留`,
+    reason: (blockerReason(task.blocker ?? "") || task.statusLine)
+      .replace(/^一時的なエラーのため、\d+分後にやり直す$/u, "一時的なエラー"),
+  };
+}
+
+export function isPreviousDecision(task: Task, checkedAt?: string) {
+  return task.status === "running" && !!task.lastAnsweredAt && !!checkedAt
+    && Date.parse(checkedAt) < Date.parse(task.lastAnsweredAt);
+}
+
 export function blockerReason(blocker: string) {
   return blocker.endsWith(STOPPED_SUFFIX) ? blocker.slice(0, -STOPPED_SUFFIX.length) : blocker;
+}
+
+/** 未採用の案はその調査報告を表示している間だけ補う。最新の質問や停止理由を優先する。 */
+export function currentFinding(task: Task) {
+  const found = task.improvementFinding;
+  if (!found || (task.status !== "running" && task.status !== "needs_you") ||
+      providerPause(task) || task.retryAt || task.resumeOnceAt || planRequest(task) ||
+      task.missedInstructions?.length || task.uncertainInstructions?.length || task.unreadReplies) return;
+  if (!found.selected && (task.status !== "running" || found.evidence !== task.brief?.evidence)) return;
+  return found;
 }
 
 /** 実行開始時の定型文より、進行中の作業が分かる情報をカードと詳細の両方で優先する。 */
 export function runningFocus(task: Task) {
   if (task.activity && task.quietSince)
     return { label: "終了未確認の操作", text: task.activity, mono: true };
-  if (task.activity && (!task.statusLine || task.statusLine === "Claude Desktop で作業中"))
+  const started = /^(?:着手しました|作業を開始しました|作業に着手しました|作業に着手)[。.]?$/.test(task.statusLine.trim());
+  if (task.activity && (started || !task.statusLine || task.statusLine === "Claude Desktop で作業中"))
     return { label: "現在の操作", text: task.activity, mono: true };
+  if (started) {
+    const { lead } = resultParts(task.detail);
+    return lead && lead !== task.title ? { label: "依頼内容", text: lead } : null;
+  }
   return task.statusLine ? { label: "進捗", text: task.statusLine } : null;
 }
 
@@ -202,10 +262,11 @@ export function startCondition(task: Task, autopilot: boolean): string {
 export function automaticStep(task: Task, autopilot: boolean, reason?: string, now?: Date): string | null {
   if (task.executor === "human" || task.status === "running" || task.status === "done" ||
       task.status === "dropped" || task.blocker?.endsWith(STOPPED_SUFFIX)) return null;
-  if (task.queued) {
+  if (task.queued || scheduledResume(task)) {
+    const retry = retrySchedule(task, autopilot, now, reason);
+    if (retry) return retry.next;
     if (!autopilot) return "実行待ち · 自動実行オフ";
     if (reason) return reason;
-    if (task.retryAt) return `${formatTime(task.retryAt, now)} 以降に自動再試行`;
     if (task.status === "todo" && task.plan === null) return "段階の決定待ち";
     return "実行役の順番待ち";
   }
@@ -249,6 +310,44 @@ export function watchEvidence(task: Task): string | null {
   return `${formatTime(sample.at)} 確認 · ${states[sample.state] ?? sample.state}${ci}`;
 }
 
+/** 本文・履歴・一覧で同じ区切りを使う。文中にある問い合わせの原文やコードは途中で切らない。 */
+export function resultParts(report: string) {
+  const text = report.trim();
+  const chars = Array.from(text);
+  if (chars.length <= 96 && text.split("\n").length <= 3) return { lead: text, body: "" };
+  const pairs: Record<string,string> = { "「":"」", "『":"』", "（":"）", "(":")", "【":"】", "\u0060":"\u0060" };
+  const ends: string[] = [];
+  for (let i = 0; i < Math.min(chars.length, 180); i++) {
+    const ch = chars[i];
+    if (ends.length && ends[ends.length - 1] === ch) ends.pop();
+    else if (ends[ends.length - 1] !== "\u0060" && pairs[ch]) ends.push(pairs[ch]);
+    if (ends.length) continue;
+    if ("。！？\n".includes(ch) || (".!?".includes(ch) && /^\s*$/.test(chars[i+1] ?? ""))) {
+      const lead = chars.slice(0, i+1).join("").trimEnd();
+      return { lead, body: text.slice(lead.length).trimStart() };
+    }
+  }
+  // 区切りが見つからない原文は、切れ端を結論扱いしない。
+  return chars.length <= 180 ? { lead: text, body: "" } : { lead: "", body: text };
+}
+
+export function resultPreview(report: string) {
+  const { lead, body } = resultParts(report);
+  return lead ? lead + (body ? "…" : "") : '報告 ' + Array.from(body).length + '文字';
+}
+
+/** 完了報告の要点と同じ抜粋なら、未読件数だけにする。 */
+export function replyPreview(preview: string | undefined, visibleReport?: string | null) {
+  if (!preview?.trim()) return null;
+  const limited = Array.from(preview).length >= 101;
+  if (limited && visibleReport?.trimStart().startsWith(preview.trimStart())) return null;
+  const { lead, body } = resultParts(preview);
+  if (!lead) return null;
+  const shown = visibleReport && resultParts(visibleReport).lead;
+  if (shown && shown.replace(/\s+/g, " ") === lead.replace(/\s+/g, " ")) return null;
+  return lead + (body || limited ? "…" : "");
+}
+
 /** 受け入れ要件・工程とは別に、実行役が現在示している作業項目だけを数える。 */
 export function workProgress(task: Task) {
   if (task.status !== "running" || task.executor !== "background" || !task.workerSteps?.length) return null;
@@ -262,7 +361,13 @@ export function workProgress(task: Task) {
 
 export function linkedCheck(task: Task, item: Verification) {
   if (!item.checkId) return undefined;
-  return task.observedChecks?.find(c => c.checkId === item.checkId && !c.carried && !c.outdated);
+  const matches = task.observedChecks?.filter(c => c.checkId === item.checkId);
+  if (matches?.length !== 1) return;
+  const [check] = matches;
+  if (check.carried || check.outdated) return;
+  if (item.outcome === "passed" && (check.failed || check.exitCode !== 0)) return;
+  if (item.outcome === "failed" && !check.failed) return;
+  return check;
 }
 
 /** 自己申告と照合済みの結果を区別し、更新された成功を現時点の成功として扱わない。 */
@@ -276,6 +381,8 @@ export function checkStatus(item: ObservedCheck) {
   if (item.failed && count >= 2) return (item.carried ? "前回から未解決 · " : "") + `同条件で${count}回失敗`;
   if (item.failed) return item.carried ? "前回から未解決" : "実行失敗";
   if (item.exitCode == null) return "終了コード不明";
+  if (item.exitCode !== 0) return "実行失敗";
+  if (item.carried) return "前回の記録";
   if (item.recovered && count >= 2) return `${count}回失敗後に正常終了`;
   return item.recovered ? "再実行で正常終了" : "正常終了";
 }
@@ -328,12 +435,12 @@ export function verificationConcern(task: Task): string | null {
   if (changed) return "検証開始後に変更あり · " + changed.label;
   const pending = openFailureHeadline(task);
   if (pending) return pending;
+  const uncertain = checks.find(c => c.exitCode !== 0 || c.carried);
+  if (uncertain) return checkHeadline(uncertain);
   const stale = items.find(v => v.checkId && !linkedCheck(task, v));
   if (stale) return "報告後に記録が更新 · " + stale.method;
   const gap = items.find(v => v.outcome === "unverified");
-  if (gap) return "未確認 · " + gap.method;
-  const unknown = checks.find(c => c.exitCode == null);
-  return unknown ? "終了コード不明 · " + unknown.label : null;
+  return gap ? "未確認 · " + gap.method : null;
 }
 
 export const resolutionLabel = {
@@ -352,14 +459,34 @@ export function resolutionSummary(task: Task) {
   ].filter(Boolean).join(" · ");
 }
 
+/** 二時点の内容から、その間の経緯や誰が書いたかは推定しない。 */
+export function completionFile(task: Task) {
+  const feedback = task.completedFeedback;
+  if (task.status !== "done" || !feedback?.fileName || task.executor !== "background") return;
+  const conflict = feedback.comparison === "changed" || !!feedback.unresolvedRead;
+  const label = feedback.unresolvedRead
+    ? (feedback.basis ? "報告の根拠が完了時の内容と違います" : "読み直しを確認できません")
+    : feedback.comparison === "same" ? "却下時と内容が一致"
+    : feedback.comparison === "changed" ? (feedback.reviewed ? "内容の違いを確認済み" : "却下時と内容が異なります") : "ファイルは未照合";
+  return { ...feedback, fileName: feedback.fileName, label, conflict };
+}
+
 export function verificationSummary(task: Task) {
   const checks = task.brief?.verification ?? [];
   if (!checks.length) return null;
-  const counts = { failed: 0, unverified: 0, passed: 0 };
-  for (const item of checks) counts[currentOutcome(task, item)]++;
+  const counts = { failed: 0, unverified: 0, reported: 0 };
+  // 同じ終了通知を複数の報告が引用することがある。成功した主張の数とは限らない。
+  const exited = new Set<string>();
+  for (const item of checks) {
+    const outcome = currentOutcome(task, item);
+    if (outcome !== "passed") counts[outcome]++;
+    else if (item.checkId) exited.add(item.checkId);
+    else counts.reported++;
+  }
   return [
     counts.failed && `失敗 ${counts.failed}件`,
     counts.unverified && `未確認 ${counts.unverified}件`,
-    counts.passed && `成功 ${counts.passed}件`,
+    counts.reported && `実行役の報告のみ ${counts.reported}件`,
+    exited.size && `コマンド正常終了 ${exited.size}件`,
   ].filter(Boolean).join(" · ");
 }

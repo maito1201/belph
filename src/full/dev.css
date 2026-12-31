@@ -109,7 +109,7 @@
 }
 
 .dev-row.is-attention {
-  box-shadow: inset 2px 0 0 var(--st-needs);
+  background: var(--bg-panel);
 }
 
 .dev-row-info {
@@ -117,10 +117,20 @@
 }
 
 .dev-row-info .dev-action {
-  color: var(--st-needs);
-  margin: 0 12px 10px;
+  color: var(--fg-strong);
+  margin: 0 14px 12px;
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s);
+  background: var(--bg-raised);
+  text-decoration: none;
   font-size: 12px;
   font-weight: 600;
+}
+
+.dev-row-info .dev-action:hover {
+  border-color: var(--line-focus);
 }
 
 .dev-attention {
@@ -132,9 +142,9 @@
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
-  padding: 10px 12px;
+  padding: 12px 14px 10px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -146,6 +156,17 @@
 .dev-row-main:hover,
 .dev-cell:not(:disabled):hover {
   background: var(--bg-hover);
+}
+
+.dev-row-main[aria-current=true] {
+  background: var(--bg-active);
+  box-shadow: inset 2px 0 var(--fg);
+  cursor: default;
+}
+
+.dev-row-main[aria-current=false] .dev-row-title {
+  font-weight: 500;
+  color: var(--fg);
 }
 
 .dev-row-main:focus-visible,
@@ -182,20 +203,32 @@
 }
 
 .dev-row-title {
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 600;
   color: var(--fg-strong);
   overflow-wrap: anywhere;
   text-wrap: balance;
   line-height: 1.5;
 }
 
-.dev-row-line {
-  font-size: 12px;
+.dev-row-line,
+.dev-evidence {
+  font-size: 13px;
   color: var(--fg-muted);
   overflow-wrap: anywhere;
   text-wrap: balance;
+  word-break: auto-phrase;
   line-height: 1.5;
+}
+
+.dev-evidence strong {
+  margin-right: 8px;
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.dev-evidence strong.is-failed {
+  color: var(--st-blocked);
 }
 
 .dev-row.is-attention .dev-row-line {
@@ -231,8 +264,7 @@
   top: calc(8px + 9px);
   right: calc(50% + 12px);
   left: calc(-50% + 12px);
-  height: 2px;
-  border-radius: 1px;
+  height: 1px;
   background: var(--line-strong);
 }
 
@@ -240,13 +272,28 @@
   display: none;
 }
 
-.dev-cell.is-reached::before {
-  background: color-mix(in srgb, var(--st-done) 55%, transparent);
+.dev-cell[aria-expanded=true] {
+  background: var(--bg-active);
+  box-shadow: inset 0 -2px var(--fg-muted);
+  border-radius: var(--radius-s) var(--radius-s) 0 0;
+}
+
+.dev-cell-ok .ck-cell {
+  background: transparent;
+  color: var(--st-done);
+  border: 1px solid var(--line-focus);
+}
+
+.dev-cell-ok .ck-cell.is-dim {
+  color: var(--fg-muted);
+}
+
+.dev-cell-ok .dev-cell-label {
+  color: var(--fg-muted);
 }
 
 /* 通らない段階には印も線も出さない（PR だけの行は、レビューの段階だけが出る） */
 .dev-cell-none::before,
-.dev-cell-none + .dev-cell::before,
 .dev-cell-none .ck-cell {
   display: none;
 }
@@ -274,8 +321,45 @@
 }
 
 .dev-row-detail {
-  padding: 4px 12px 12px;
-  border-top: 1px dashed var(--line);
+  padding: 6px 14px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-card);
+}
+
+.dev-row-detail .ckp-stages {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.dev-row-detail .ck-item summary {
+  padding-left: 0;
+}
+
+.dev-row-detail .ck-item dl {
+  padding-left: 26px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dev-cell,
+  .dev-row-main {
+    transition: background-color 130ms var(--ease), box-shadow 130ms var(--ease);
+  }
+
+  .dev-row-detail .ck-item details[open] > dl {
+    animation: dev-open-check 130ms var(--ease);
+  }
+}
+
+@keyframes dev-open-check {
+  from { translate: 0 -3px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ckp-chevron,
+  .dev details > summary::before {
+    transition: none;
+  }
 }
 
 .dev-sub {
@@ -464,6 +548,7 @@
 
 .ckp-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -477,9 +562,11 @@
 
 .ckp-headline {
   display: flex;
-  flex: 1;
+  flex: 1 1 200px;
   flex-direction: column;
   min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 
 .ckp-headline strong {
@@ -659,8 +746,8 @@ details[open] > summary > .ckp-chevron {
   background: var(--bg-card);
 }
 
-.ck-items.is-stale .ck-item summary {
-  opacity: 0.55;
+.ck-items.is-stale .ck-item-title {
+  color: var(--fg-muted);
 }
 
 .ck-item + .ck-item {
@@ -808,7 +895,7 @@ details[open] > summary > .ckp-chevron {
 /* 行は、その仕事が踏む段階だけを左から順に描く（並びも数も仕事ごとに違う） */
 .dev-steps {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   min-width: 0;
   margin: 0;
   padding: 0 8px;
@@ -816,9 +903,16 @@ details[open] > summary > .ckp-chevron {
   list-style: none;
 }
 
+/* 件名と工程名、理由と件数を同じ高さから読み始める。展開や折り返しで工程を下へ押さない。 */
+@container dev (min-width: 621px) {
+  .dev-row-grid .dev-steps { align-items: flex-start; }
+  .dev-row-grid .dev-row-top { min-height: 19px; }
+  .dev-row-grid .dev-cell { gap: 6px; }
+}
+
 .dev-steps > li {
   display: flex;
-  flex: 0 0 88px;
+  flex: 0 0 clamp(82px, 8cqi, 116px);
   min-width: 0;
 }
 
@@ -826,6 +920,7 @@ details[open] > summary > .ckp-chevron {
   flex: 1;
   justify-content: flex-start;
   padding-top: 12px;
+  min-height: 84px;
 }
 
 .dev-steps .dev-cell::before {

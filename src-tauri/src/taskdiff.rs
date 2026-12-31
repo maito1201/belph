@@ -12,6 +12,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod review;
+pub(crate) use review::DiffReview;
+
 /// 差分をそのまま表示するファイル数の上限。超えたらファイル一覧と行数だけにする
 const MAX_DIFF_FILES: usize = 200;
 /// 差分をそのまま表示する行数（追加＋削除）の上限
@@ -165,16 +168,21 @@ fn repo_root(cfg: &GitConfig, cwd: &Path) -> RepoRoot {
 }
 
 /// 作業ツリー全体を、リポジトリのインデックスに触らず git のツリーにする
-fn snapshot_tree(cfg: &GitConfig, root: &Path) -> Result<String> {
+fn snapshot_tree(cfg: &GitConfig, root: &Path, dedicated: bool) -> Result<String> {
     let index = TempIndex::new();
-    let has_head = run_git(cfg, root, &["rev-parse", "--verify", "--quiet", "HEAD"], Some(&index.path)).is_ok_and(|o| o.status.success());
-    if has_head {
-        git_stdout(cfg, root, &["read-tree", "HEAD"], Some(&index.path))?;
+    let options = if dedicated { crate::ticket_git::snapshot_options(cfg, root)? } else { Vec::new() };
+    let cmd = |args: &[&str]| {
+        let mut command: Vec<_> = options.iter().flat_map(|v| ["-c", v.as_str()]).collect();
+        command.extend_from_slice(args);
+        git_stdout(cfg, root, &command, Some(&index.path))
+    };
+    if dedicated || cmd(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        cmd(&["read-tree", "HEAD"])?;
     } else {
-        git_stdout(cfg, root, &["read-tree", "--empty"], Some(&index.path))?;
+        cmd(&["read-tree", "--empty"])?;
     }
-    git_stdout(cfg, root, &["add", "-A"], Some(&index.path))?;
-    let out = git_stdout(cfg, root, &["write-tree"], Some(&index.path))?;
+    cmd(&["add", "-A"])?;
+    let out = cmd(&["write-tree"])?;
     let tree = String::from_utf8_lossy(&out).trim().to_string();
     if tree.is_empty() {
         return Err(anyhow!("作業ツリーの記録（write-tree）が空でした"));
@@ -439,6 +447,7 @@ fn compute_diff(store: &Store, task_id: i64, root: &Path, base: &str, after: &st
         state,
         message,
         repo_root: Some(root.to_string_lossy().into_owned()),
+        review_version: None,
         live,
         shared_worktree: false,
         truncated,
@@ -548,7 +557,8 @@ pub fn ensure_baseline(store: &Store, task_id: i64, cwd_override: Option<&Path>)
             return Ok(());
         }
     };
-    match snapshot_tree(&cfg, &root) {
+    crate::ticket_workspace::validate_diff(store, task_id, &root)?;
+    match snapshot_tree(&cfg, &root, store.ticket_checkout(task_id)?.is_some()) {
         Ok(base) => {
             let row = TaskDiffRow {
                 task_id,
@@ -583,6 +593,7 @@ fn capture_final(store: &Store, task_id: i64) -> Result<()> {
     let Some(base) = row.base_tree.clone() else { return Ok(()) };
     let Some(repo_root) = row.repo_root.clone() else { return Ok(()) };
     let root = PathBuf::from(&repo_root);
+    crate::ticket_workspace::validate_diff(store, task_id, &root)?;
     let now = now_rfc3339();
     if !root.is_dir() {
         if row.diff_json.is_none() {
@@ -595,7 +606,7 @@ fn capture_final(store: &Store, task_id: i64) -> Result<()> {
         return Ok(());
     }
     let cfg = store.git_config();
-    let after = match snapshot_tree(&cfg, &root) {
+    let after = match snapshot_tree(&cfg, &root, store.ticket_checkout(task_id)?.is_some()) {
         Ok(tree) => tree,
         Err(e) => {
             if row.diff_json.is_none() {
@@ -658,6 +669,7 @@ fn plain_diff_with(
         state,
         message: Some(message.into()),
         repo_root,
+        review_version: None,
         live,
         shared_worktree: false,
         truncated: false,
@@ -679,6 +691,7 @@ fn diff_from_row(task_id: i64, row: &TaskDiffRow, live: bool) -> TaskDiff {
         state: row.state,
         message: row.message.clone(),
         repo_root: row.repo_root.clone(),
+        review_version: None,
         live,
         shared_worktree: false,
         truncated: false,
@@ -690,13 +703,35 @@ fn diff_from_row(task_id: i64, row: &TaskDiffRow, live: bool) -> TaskDiff {
     }
 }
 
+fn save_live(store: &Store, mut row: TaskDiffRow, after: &str, diff: &TaskDiff) -> Result<bool> {
+    let previous_head = row.head_tree.replace(after.to_owned());
+    let previous_at = row.updated_at;
+    row.state = diff.state;
+    row.message = diff.message.clone();
+    row.diff_json = Some(serde_json::to_string(diff)?);
+    row.updated_at = diff.updated_at.clone().unwrap_or_else(now_rfc3339);
+    store.save_live_task_diff_row(&row, &previous_at, previous_head.as_deref())
+}
+
 /// チケットのコード差分を返す。実行中なら着手時から今の作業ツリーまでの差を計算して記録も更新する。
 /// 実行中でなければ、実行終了時に記録した差分を返す
 pub fn get_task_diff(store: &Store, task_id: i64) -> Result<TaskDiff> {
     let task = store.get_task(task_id)?.ok_or_else(|| anyhow!("タスク #{task_id} が見つかりません"))?;
     let row = store.get_task_diff_row(task_id)?;
 
-    if task.status == TaskStatus::Running || (task.status == TaskStatus::NeedsYou && store.waiting_for_approval(task_id)?) {
+    let live = task.status == TaskStatus::Running
+        || (task.status == TaskStatus::NeedsYou && store.waiting_for_approval(task_id)?);
+    // 旧版で親フォルダーを記録した仕事。許可履歴と Git の作成履歴が揃った時だけ
+    // 元の起点から現状を読む。表示操作では紐付けを確定せず、停止時の記録にも書き込まない。
+    if row.as_ref().is_none_or(|r| r.base_tree.is_none())
+        && let Some(c) = crate::ticket_workspace::preview(store, &task)? {
+        let cfg = store.git_config();
+        let base = crate::ticket_git::tree(&cfg, &c)?;
+        let after = snapshot_tree(&cfg, &c.root, true)?;
+        return compute_diff(store, task_id, &c.root, &base, &after, live, None);
+    }
+
+    if live {
         let Some(row) = row else {
             // 着手時の状態が残っていないので、今の作業ツリーを後から差分にしない
             return Ok(plain_diff(task_id, DiffState::Unavailable, "この仕事の変更の記録がありません（着手時の状態を残せませんでした）。"));
@@ -724,28 +759,27 @@ pub fn get_task_diff(store: &Store, task_id: i64) -> Result<TaskDiff> {
             return Ok(diff);
         }
         let cfg = store.git_config();
-        let after = match snapshot_tree(&cfg, &root) {
+        crate::ticket_workspace::validate_diff(store, task_id, &root)?;
+        let after = match snapshot_tree(&cfg, &root, store.ticket_checkout(task_id)?.is_some()) {
             Ok(tree) => tree,
             Err(e) => {
                 let repo = Some(root.to_string_lossy().into_owned());
                 return Ok(plain_diff_with(task_id, DiffState::Error, format!("変更を取得できませんでした: {e:#}"), repo, row.captured_at.clone(), true));
             }
         };
-        let diff = match compute_diff(store, task_id, &root, &base, &after, true, row.captured_at.clone()) {
+        let mut diff = match compute_diff(store, task_id, &root, &base, &after, true, row.captured_at.clone()) {
             Ok(diff) => diff,
             Err(e) => {
                 let repo = Some(root.to_string_lossy().into_owned());
                 return Ok(plain_diff_with(task_id, DiffState::Error, format!("差分を計算できませんでした: {e:#}"), repo, row.captured_at.clone(), true));
             }
         };
-        let mut next = row;
-        next.head_tree = Some(after);
-        next.state = diff.state;
-        next.message = diff.message.clone();
-        next.diff_json = Some(serde_json::to_string(&diff)?);
-        next.updated_at = diff.updated_at.clone().unwrap_or_else(now_rfc3339);
-        if let Err(e) = store.save_task_diff_row(&next) {
+        if let Err(e) = save_live(store, row, &after, &diff) {
             log::warn!("#{task_id} の差分の記録を更新できません: {e:#}");
+        }
+        if task.status == TaskStatus::Running && task.executor == Executor::Background
+            && task.source != crate::gate::SOURCE_GATE && !store.has_pending_approval(task_id)? {
+            diff.review_version = review::version(&diff, &base, &after);
         }
         return Ok(diff);
     }
@@ -763,6 +797,7 @@ pub fn get_task_diff(store: &Store, task_id: i64) -> Result<TaskDiff> {
             Ok(mut diff) => {
                 diff.task_id = task_id;
                 diff.live = false;
+                diff.review_version = None;
                 if diff.captured_at.is_none() {
                     diff.captured_at = row.captured_at.clone();
                 }
@@ -787,7 +822,8 @@ pub fn get_task_diff(store: &Store, task_id: i64) -> Result<TaskDiff> {
     {
         let cfg = store.git_config();
         let captured = row.captured_at.clone();
-        let computed = snapshot_tree(&cfg, &root).and_then(|after| {
+        crate::ticket_workspace::validate_diff(store, task_id, &root)?;
+        let computed = snapshot_tree(&cfg, &root, store.ticket_checkout(task_id)?.is_some()).and_then(|after| {
             compute_diff(store, task_id, &root, &base, &after, false, captured.clone()).map(|diff| (after, diff))
         });
         match computed {
@@ -822,6 +858,8 @@ pub fn get_task_diff(store: &Store, task_id: i64) -> Result<TaskDiff> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod review_send;
 
     struct TempDir(PathBuf);
 
@@ -860,7 +898,7 @@ mod tests {
         }
     }
 
-    fn git_ok(dir: &Path, args: &[&str]) -> Vec<u8> {
+    fn test_git(dir: &Path, args: &[&str]) -> Output {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(dir);
         for arg in args {
@@ -868,10 +906,19 @@ mod tests {
         }
         cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .quiet();
-        let out = cmd.output().unwrap();
+        cmd.output().unwrap()
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let out = test_git(dir, args);
         assert!(out.status.success(), "git {args:?} に失敗: {}", String::from_utf8_lossy(&out.stderr));
         out.stdout
     }
@@ -1068,6 +1115,78 @@ mod tests {
             let diff = get_task_diff(&store, task.id).unwrap();
             assert_eq!(diff.state, DiffState::Ready);
             assert!(!diff.shared_worktree, "{}", task.title);
+        }
+    }
+
+    #[test]
+    fn linked_worktree_keeps_its_own_head_index_and_task_diff() {
+        let tmp = TempDir::new();
+        let shop = tmp.path().join("shop");
+        let orders = tmp.path().join("orders");
+        init_repo(&shop);
+        write_file(&shop, "catalog/books.txt", b"book A\n");
+        commit_all(&shop, "books");
+        let store = test_store();
+        let original = start_task(&store, "書店の書籍確認", Some(&shop));
+        let branch = git_ok(&shop, &["symbolic-ref", "HEAD"]);
+        git_ok(&shop, &["worktree", "add", "-b", "book-orders", "../orders"]);
+        assert!(orders.join(".git").is_file());
+        assert_eq!(git_ok(&orders, &["symbolic-ref", "HEAD"]), b"refs/heads/book-orders\n");
+        assert_eq!(git_ok(&shop, &["symbolic-ref", "HEAD"]), branch);
+        // -b は既存ブランチや既に使っているディレクトリを上書きしない。
+        for (name, path) in [("book-orders", "../other"), ("stock", "../orders")] {
+            let collision = test_git(&shop, &["worktree", "add", "-b", name, path]);
+            assert!(!collision.status.success());
+        }
+        assert!(!tmp.path().join("other").exists());
+
+        let linked = start_task(&store, "注文書籍の追加", Some(&orders.join("catalog")));
+        write_file(&orders, "catalog/books.txt", b"book A\nbook B\n");
+        git_ok(&orders, &["add", "catalog/books.txt"]);
+        assert_eq!(git_ok(&orders, &["show", ":catalog/books.txt"]), b"book A\nbook B\n");
+        assert_eq!(git_ok(&shop, &["show", ":catalog/books.txt"]), b"book A\n");
+
+        // 着手後に別の作業ツリーを作っても元のチケットの観測先は切り替わらない。
+        ensure_baseline(&store, original.id, Some(&orders)).unwrap();
+        for live in [true, false] {
+            if !live {
+                for id in [original.id, linked.id] {
+                    store.update_task(id, TaskPatch { status: Some(TaskStatus::Done), ..Default::default() }).unwrap();
+                }
+            }
+            let main = get_task_diff(&store, original.id).unwrap();
+            assert_eq!((main.state, main.live), (DiffState::Empty, live));
+            assert!(main.files.is_empty());
+            let delta = get_task_diff(&store, linked.id).unwrap();
+            assert_eq!((delta.state, delta.live), (DiffState::Ready, live));
+            assert!(!delta.shared_worktree);
+            assert_eq!(delta.files.len(), 1);
+            assert_eq!(delta.files[0].path, "catalog/books.txt");
+            assert_eq!((delta.files[0].additions, delta.files[0].deletions), (1, 0));
+        }
+    }
+
+    #[test]
+    fn codex_worktree_check_is_limited_to_the_recorded_git_workspace() {
+        let tmp = TempDir::new();
+        let shop = tmp.path().join("shop");
+        init_repo(&shop);
+        let store = test_store();
+        let books = start_task(&store, "書店の注文処理", Some(&shop));
+        let other = start_task(&store, "書籍のお知らせ", Some(tmp.path()));
+        let root = PathBuf::from(store.get_task_diff_row(books.id).unwrap().unwrap().repo_root.unwrap());
+        let prompt = |id, provider, cwd: &Path| {
+            let mut text = "注文の確認".to_string();
+            crate::orchestrator::append_worktree_check(&store, provider, id, cwd, &mut text);
+            text
+        };
+        let advice = prompt(books.id, AgentProvider::Codex, &root);
+        assert!(advice.contains("単独の git worktree add -b"));
+        assert!(advice.contains("終了コード0") && advice.contains("必要な承認"));
+        assert_eq!(prompt(other.id, AgentProvider::Codex, &root), "注文の確認");
+        assert_eq!(prompt(books.id, AgentProvider::Codex, tmp.path()), "注文の確認");
+        for provider in [AgentProvider::OpenCode, AgentProvider::ClaudeCode] {
+            assert_eq!(prompt(books.id, provider, &root), "注文の確認");
         }
     }
 

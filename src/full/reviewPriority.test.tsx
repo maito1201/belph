@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMockClient, demoChecks, demoFactoryTasks, demoSnapshot } from "../api/mockClient";
 import PhaseView from "./PhaseView";
 import PrView from "./PrView";
+import { PR_CLOSED } from "./dev";
 
 afterEach(cleanup);
 
@@ -11,6 +12,126 @@ function fixture() {
   snapshot.tasks.push(...demoFactoryTasks());
   return { snapshot, checks: demoChecks(), client: createMockClient(snapshot), onOpenTask: vi.fn(), onConsult: vi.fn() };
 }
+
+it("PR は人が決めることと不具合を先に示し、通過項目はまとめて1回で開ける", () => {
+  const props = fixture();
+  render(<PrView {...props} />);
+  const region = screen.getByRole("region", { name: "api#110 のレビュー結果" });
+  const detail = within(region);
+  const findings = region.querySelectorAll(".prv-items > .prv-item");
+  expect(findings[0]).toHaveTextContent("強制アップデートの時期は人が決める");
+  expect(findings[1]).toHaveTextContent("空で返すと落ちる");
+  expect(detail.getByText(/3回直しても/)).not.toBeVisible();
+  expect(detail.getByText("完了条件を満たす")).not.toBeVisible();
+  fireEvent.click(detail.getByText("条件を満たした 3 項目"));
+  expect(detail.getByText("完了条件を満たす")).toBeVisible();
+  expect(detail.getByText(/CI 13件 success/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "api#120 のレビュー結果を見る" }));
+  expect(screen.getByText(/本番の Remote Config/)).toBeVisible();
+  expect(screen.getByText(/CI 13件 success/)).not.toBeVisible();
+});
+
+it("マージ前の確認事項から対象の PR だけを開き、判定・相談・同じリンクは増やさない", async () => {
+  const props = fixture();
+  render(<PrView {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "api#120 のレビュー結果を見る" }));
+  const detail = within(screen.getByRole("region", { name: "api#120 のレビュー結果" }));
+  expect(detail.getByText(/本番の Remote Config/)).toBeVisible();
+  expect(detail.queryByRole("button", { name: "api#120" })).toBeNull();
+  const external = vi.spyOn(window, "open").mockReturnValue(null);
+  try {
+    await act(async () => { fireEvent.click(detail.getByRole("button", { name: "PR を開く" })); });
+  } finally {
+    external.mockRestore();
+  }
+  expect(props.client.calls).toEqual([{ method: "openUrl", args: ["https://github.com/example/api/pull/120"] }]);
+  expect(props.onConsult).not.toHaveBeenCalled();
+  expect(props.onOpenTask).not.toHaveBeenCalled();
+  fireEvent.click(detail.getByRole("button", { name: "レビュー #31" }));
+  expect(props.onOpenTask).toHaveBeenCalledWith(31);
+});
+
+it("終了した PR に過去の確認を要求せず、必要なときだけ以前の根拠を読める", () => {
+  const props = fixture();
+  props.snapshot.tasks.find(t => t.id === 31)!.result = PR_CLOSED;
+  render(<PrView {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "api#120 のレビュー結果を見る" }));
+  expect(screen.queryByRole("button", { name: "PR を開く" })).toBeNull();
+  expect(screen.getByText("この PR はマージまたはクローズされました")).toBeVisible();
+  expect(screen.getByText(/本番の Remote Config/)).not.toBeVisible();
+  fireEvent.click(screen.getByText("終了前のレビュー結果を見る"));
+  expect(screen.getByText(/本番の Remote Config/)).toBeVisible();
+});
+
+it.each(["別PR", "別head", "head未記録", "結果の再取得中", "古い判定"] as const)("マージ前の確認事項を現行のものとして表示しない · %s", (cause) => {
+  const props = fixture();
+  const gate = props.checks.gates.find(g => g.taskId === 31)!;
+  if (cause === "別PR") gate.prUrl = "https://github.com/example/api/pull/118";
+  if (cause === "別head") gate.head = "aaa2222";
+  if (cause === "head未記録") props.checks.checks.find(c => c.taskId === 31 && c.status === "human")!.head = null;
+  if (cause === "結果の再取得中") gate.checkId = null;
+  if (cause === "古い判定") props.checks.checks.find(c => c.taskId === 31 && c.status === "human")!.stale = true;
+  render(<PrView {...props} />);
+  const row = screen.getByRole("button", { name: "api#120 のレビュー結果を見る" });
+  expect(row).toHaveTextContent("レビュー完了");
+  expect(row).not.toHaveTextContent("マージ可");
+  fireEvent.click(row);
+  expect(screen.queryByRole("button", { name: "PR を開く" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /api#120 .*要確認$/ })).toBeNull();
+  if (cause === "古い判定") expect(screen.getByText(/本番の Remote Config/)).not.toBeVisible();
+  else expect(screen.queryByText(/本番の Remote Config/)).toBeNull();
+});
+
+it("個別の依頼は回数と指摘があっても初期表示から隠さない", () => {
+  const props = fixture();
+  const gate = props.snapshot.tasks.find(t => t.id === 35)!;
+  gate.needs = "3回直してもレビューが通りません。旧版への提供を一旦止めてよいですか？";
+  render(<PrView {...props} />);
+  expect(screen.getByText(gate.needs)).toBeVisible();
+});
+
+it("開発で失敗の根拠と承認操作は展開後も同じ場所に1件だけ残る", () => {
+  const props = fixture();
+  render(<PhaseView {...props} />);
+  const evidence = screen.getByText(/e2e \(chromium\) が 1件 fail/);
+  const action = screen.getByRole("button", { name: "操作を確認 #12" });
+  const qa = screen.getByRole("button", { name: /^#12 QA:/ });
+  fireEvent.click(screen.getByRole("button", { name: /^#12 .*の受け入れ要件を見る/ }));
+  expect(qa).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText(/e2e \(chromium\) が 1件 fail/)).toBe(evidence);
+  expect(screen.getByRole("button", { name: "操作を確認 #12" })).toBe(action);
+  expect(screen.queryByRole("button", { name: "タスク #12" })).toBeNull();
+  fireEvent.click(action);
+  expect(props.onOpenTask).toHaveBeenCalledWith(12);
+  fireEvent.click(qa);
+  expect(qa).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("region", { name: "#12 の受け入れ要件" })).toBeNull();
+});
+
+it("詳細を開いた後の開発一覧は選択元と仕事の切り替えだけを残す", () => {
+  const props = fixture();
+  const { rerender } = render(<PhaseView {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: /^#12 QA:/ }));
+  rerender(<PhaseView {...props} selectedId={12} />);
+  expect(screen.getByRole("button", { current: true })).toHaveTextContent("#12");
+  expect(screen.queryByRole("button", { name: "操作を確認 #12" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "#12 の受け入れ要件" })).toBeNull();
+  expect(screen.queryByRole("list", { name: "#12 が踏む段階" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /依存ライブラリの更新/ }));
+  expect(props.onOpenTask).toHaveBeenCalledWith(9);
+});
+
+it("相談中は同じ相談ボタンを隠し、レビューの詳細を開いたら左に同じ指摘を残さない", () => {
+  const props = fixture();
+  const { rerender } = render(<PrView {...props} consultId={35} />);
+  expect(screen.queryByRole("button", { name: "対応方針を相談" })).toBeNull();
+  expect(screen.getByText(/空で返すと落ちる/)).toBeVisible();
+  rerender(<PrView {...props} selectedId={35} />);
+  expect(screen.queryByText(/空で返すと落ちる/)).toBeNull();
+  expect(screen.getByRole("button", { current: true })).toHaveTextContent("api#110");
+  fireEvent.click(screen.getByRole("button", { name: /api#120/ }));
+  expect(props.onOpenTask).toHaveBeenCalledWith(31);
+});
 
 it("レビューが待つ修正担当の質問から、その修正のチケットを開く", () => {
   const props = fixture();

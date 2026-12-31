@@ -369,19 +369,34 @@ pub fn resolve_plan(types: &[PhaseRule], current: &[PhaseRule], specs: Vec<Stage
 /// - id が残る段階の結果は残し、無くなった段階の結果は消す
 pub fn set_plan(core: &Core, task_id: i64, plan: Vec<PhaseRule>, phase: Option<DevPhase>, who: &str) -> Result<Task> {
     let before = core.store.get_task(task_id)?.ok_or_else(|| anyhow::anyhow!("タスク #{task_id} が見つかりません"))?;
+    apply_plan(core, &before, plan, phase, who, TaskPatch::default())
+}
+
+/// 新着の再通知で実行役がすぐ起動しても、段階とアウトカムが一緒に届くようにする。
+pub(crate) fn plan_new_task(core: &Core, before: &Task, plan: Vec<PhaseRule>, phase: Option<DevPhase>, detail: String) -> Result<Task> {
+    apply_plan(core, before, plan, phase, "計画役", TaskPatch {
+        planning_from: Some(before.updated_at.clone()), detail: Some(detail), ..Default::default()
+    })
+}
+
+fn apply_plan(core: &Core, before: &Task, plan: Vec<PhaseRule>, phase: Option<DevPhase>, who: &str, mut patch: TaskPatch) -> Result<Task> {
+    let task_id = before.id;
     let plan = validate_plan(plan)?;
     if let Some(p) = phase.filter(|p| index_of(&plan, *p).is_none()) {
         bail!("今の段階に指定した {} は、決めた段階の並びにありません（{}）", p.as_str(), plan.iter().map(|r| r.phase.as_str()).collect::<Vec<_>>().join(" / "));
     }
     let now = phase.or(before.phase.filter(|p| index_of(&plan, *p).is_some())).or(plan.first().map(|r| r.phase));
-    core.store.keep_task_checks(task_id, &plan.iter().map(|r| r.phase).collect::<Vec<_>>())?;
+    if patch.planning_from.is_none() {
+        core.store.keep_task_checks(task_id, &plan.iter().map(|r| r.phase).collect::<Vec<_>>())?;
+    }
     let text = if plan.is_empty() {
         format!("{who}が段階を決めた: 段階を踏まない仕事")
     } else {
         let flow: Vec<&str> = plan.iter().map(|r| r.label.as_str()).collect();
         format!("{who}が段階を決めた: {}（今は{}）", flow.join(" → "), now.map_or_else(String::new, |p| label_of(&plan, p)))
     };
-    let mut patch = TaskPatch { plan: Some(plan), phase: Some(now), ..Default::default() };
+    patch.plan = Some(plan);
+    patch.phase = Some(now);
     // 段階が決まらずに人に回っていたチケットは、決まったので新着に戻す（自動で着手へ流れる）
     if before.status == crate::models::TaskStatus::NeedsYou && before.needs.as_deref().is_some_and(|n| n.starts_with(crate::prompts::PLAN_NEEDS_PREFIX)) {
         patch.status = Some(crate::models::TaskStatus::Todo);

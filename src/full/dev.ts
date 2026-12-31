@@ -1,10 +1,11 @@
+import { scheduledResume } from "../lib/rateLimit";
 // 開発ビューの集計。仕事（チケット）ごとに、その仕事が踏む段階の並び（チケットが持つ plan）と受け入れ要件の結果から、1行を作る。
 // 段階の並びは仕事ごとに違う。PR のレビュー（検品のチケット）は、別のレビュアーが確かめる段階として同じ行に載せる。
 // PR ビューは同じ行から、PR を持つ行だけを PR 1本＝1行として並べる。画面から切り離してテストする。
 
 import type { ExpectedReview } from "../api/client";
 import type { ChecksView, CheckStatus, PhaseRule, Task, TaskCheck } from "../api/types";
-import { compareOpen } from "./board";
+import { compareOpen, isPreviousDecision } from "./board";
 
 /** レビューの型の id。仕事に結べない PR はこの型でレビューするので、型からは消せず、確かめる役も変えられない（phases.rs の PR_REVIEW） */
 export const REVIEW_TYPE = "review";
@@ -12,6 +13,8 @@ export const SOURCE_GATE = "pr_gate";
 export const SOURCE_FIX = "pr_fix";
 /** gate.rs が PR の終わりに書く結果（同じ文言） */
 export const PR_CLOSED = "PR はマージかクローズされました";
+/** 人が判定済みの head は再度確認を求めない（gate.rs の MANUAL_OK）。 */
+export const MANUAL_OK = "マージ可（人が判断）。手動で完了にしました";
 /** gate.rs が修正待ちの時に書く blocker の書き出し。これ以外の blocked は人が保留にしたもの */
 const FIX_WAIT_PREFIX = "修正待ち: ";
 /** マージ済みの PR だけの行を出しておく期間 */
@@ -60,6 +63,9 @@ export interface StageCell {
 }
 
 export interface PrInfo {
+  preMerge: TaskCheck[];
+  /** レビューは完了したが、報告と今回の変更の照合ができない。 */
+  unconfirmed?: boolean;
   /** 画面で確認した判定対象。表示用の短い head や、過去のチェックからは補わない。 */
   expectedReview?: ExpectedReview;
   url: string | null;
@@ -121,7 +127,7 @@ export function verdictOf(result: string | null): "ok" | "fix" | "unknown" {
 }
 
 /** 修正役が人の返事待ち・ブロックで止まっている */
-const fixWaitsForYou = (fix: Task | null) => fix != null && (fix.status === "needs_you" || fix.status === "blocked");
+const fixWaitsForYou = (fix: Task | null) => fix != null && !scheduledResume(fix) && (fix.status === "needs_you" || fix.status === "blocked");
 
 /** 人が保留にしたレビュー（gate.rs の is_held と同じ判定） */
 const isHeld = (gate: Task) => gate.status === "blocked" && !(gate.blocker ?? "").startsWith(FIX_WAIT_PREFIX);
@@ -153,7 +159,46 @@ export function reviewStateOf(gate: Task, openFix: Task | null): ReviewState {
 
 /** 「マージ可（head abc1234）。根拠…」から head を読む */
 const verdictHead = (result: string): string | null =>
-  /^(?:マージ可|要修正)（head ([0-9a-f]{7,40})）/.exec(result.trimStart())?.[1].slice(0, 7) ?? null;
+  /^(?:マージ可|要修正)（head ([0-9a-fA-F]{7,40})）/.exec(result.trimStart())?.[1] ?? null;
+
+// submit_pr_check は16進7桁以上。gate.rs の is_current と同様に短縮 SHA と完全 SHA を照合する。
+const validHead = (head: string) => /^[0-9a-fA-F]{7,40}$/.test(head);
+const sameHead = (a: string, b: string) => a.startsWith(b) || b.startsWith(a);
+
+/** レビューの報告と同じ PR・同じ変更に残っている確認事項。報告文の表現からは推測しない。 */
+function preMergeReview(task: Task, view: ChecksView | null): Pick<PrInfo, "preMerge" | "unconfirmed"> {
+  if (task.source !== SOURCE_GATE || task.status !== "done" || task.result === MANUAL_OK || verdictOf(task.result) !== "ok") return { preMerge: [] };
+  const gate = view?.gates.find(g => g.taskId === task.id && g.prUrl === task.sourceUrl);
+  const unknown = { preMerge: [], unconfirmed: true };
+  if (!view || !gate?.head || !validHead(gate.head) || gate.checkId == null) return unknown;
+  const head = verdictHead(task.result ?? "");
+  const current = gate.head;
+  if (!head || !sameHead(current, head)) return unknown;
+  const checks = view.checks.filter(c => c.taskId === task.id);
+  if (!checks.length || checks.some(c => c.stale || c.status === "ng" || !c.head || !validHead(c.head)
+    || !sameHead(current, c.head) || !sameHead(head, c.head))) return unknown;
+  return { preMerge: checks.filter(c => c.status === "human") };
+}
+
+/** レビューの仕事が完了した範囲。過去の報告の「マージ可」を現在の PR の状態として抜粋しない。 */
+export interface ReviewCompletion {
+  text: string;
+  beforeMerge?: boolean;
+}
+
+export function reviewCompletion(task: Task, view: ChecksView | null, location: "board" | "effort" = "board"): ReviewCompletion | null {
+  if (task.source !== SOURCE_GATE || task.status !== "done") return null;
+  if (task.result === PR_CLOSED) return { text: PR_CLOSED };
+  const scope = location === "effort" ? " · マージは集計外" : "";
+  if (task.result === MANUAL_OK) return { text: "人がレビューを完了" + scope };
+  switch (verdictOf(task.result)) {
+    case "ok": return preMergeReview(task, view).preMerge.length
+      ? { text: "レビュー完了 · マージ前に人の確認あり", beforeMerge: true }
+      : { text: "レビュー完了" + scope };
+    case "fix": return { text: "レビュー完了 · 要修正" };
+    default: return null;
+  }
+}
 
 const isOpen = (t: Task) => t.status !== "done" && t.status !== "dropped";
 const planOf = (t: Task): PhaseRule[] => t.plan ?? [];
@@ -206,7 +251,10 @@ function cell(stage: PhaseRule, state: CellState, checks: TaskCheck[]): StageCel
  * library は段階の型（設定）。並びを持たない古いレビューのチケットの段階を補うのに使う。取りやめたチケットは出さない
  */
 export function buildPipeline(tasks: Task[], library: PhaseRule[], view: ChecksView | null, now: number = Date.now()): Pipeline {
-  const checksOf = (taskId: number, phase: string) => (view?.checks ?? []).filter((c) => c.taskId === taskId && c.phase === phase);
+  // 回答済みの判断は再確認まで保留する。元の仕事と PR はそれぞれの実行役の回答時刻で比べる。
+  const checksOf = (task: Task, phase: string) => (view?.checks ?? []).filter((c) =>
+    c.taskId === task.id && c.phase === phase && !(c.status === "human" && isPreviousDecision(task, c.at))
+  );
   const gates = tasks.filter((t) => t.source === SOURCE_GATE && t.status !== "dropped");
   /** レビューのチケットが確かめる段階（チケットが持つ。無ければレビューの型から） */
   const reviewStageOf = (gate: Task) => planOf(gate).find((s) => s.verifier === "reviewer") ?? library.find((s) => s.phase === REVIEW_TYPE) ?? null;
@@ -220,9 +268,10 @@ export function buildPipeline(tasks: Task[], library: PhaseRule[], view: ChecksV
     const manual = gate.status === "needs_you" ||
       (gate.status === "blocked" && gate.blocker?.startsWith(FIX_WAIT_PREFIX) && info?.fixTaskId != null);
     const [label, ...title] = gate.title.replace(/^(?:レビュー|検品) /, "").split(" ");
-    const head = info?.head?.slice(0, 7) ?? verdictHead(gate.result ?? "") ?? /head ([0-9a-f]{7})/.exec(gate.statusLine)?.[1] ?? null;
+    const head = info?.head?.slice(0, 7) ?? verdictHead(gate.result ?? "")?.slice(0, 7) ?? /head ([0-9a-f]{7})/.exec(gate.statusLine)?.[1] ?? null;
     return {
       pr: {
+        ...preMergeReview(gate, view),
         url, label, title: title.join(" ") || null, head, rounds: info?.rounds ?? fixes.length, summary: info?.summary ?? null,
         expectedReview: manual && info?.head && info.checkId != null && info.prUrl === url
           ? { head: info.head, checkId: info.checkId, updatedAt: gate.updatedAt, status: gate.status }
@@ -237,7 +286,7 @@ export function buildPipeline(tasks: Task[], library: PhaseRule[], view: ChecksV
     const linked = gate ? prOf(gate) : null;
     // レビューの結果は、レビューのチケットが持つ段階の id で届く
     const reviewPhase = gate ? reviewStageOf(gate)?.phase : undefined;
-    const cells = stages.map((s, i) => cell(s, state(i), s.verifier === "reviewer" ? (gate ? checksOf(gate.id, reviewPhase ?? s.phase) : []) : checksOf(task.id, s.phase)));
+    const cells = stages.map((s, i) => cell(s, state(i), s.verifier === "reviewer" ? (gate ? checksOf(gate, reviewPhase ?? s.phase) : []) : checksOf(task, s.phase)));
     const shown = cells.filter((c) => c.state !== "skipped" && c.state !== "upcoming");
     const here = cells[at];
     return {
@@ -249,7 +298,7 @@ export function buildPipeline(tasks: Task[], library: PhaseRule[], view: ChecksV
       cells,
       at,
       closed,
-      attention: !closed && (task.status === "needs_you" || linked?.review === "needsYou" || (here?.state === "active" && here.human > 0)),
+      attention: !closed && ((task.status === "needs_you" && !scheduledResume(task)) || linked?.review === "needsYou" || (here?.state === "active" && here.human > 0)),
       ok: shown.reduce((n, c) => n + c.ok, 0),
       total: shown.reduce((n, c) => n + c.items.length, 0),
     };

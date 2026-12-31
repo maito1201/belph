@@ -40,6 +40,23 @@ const run = (over: Partial<AutomationRun> = {}): AutomationRun => ({
 });
 
 describe("runsOf", () => {
+  it("新しい記録が増えても、開いた実行の記録を通った階層に残す", () => {
+    const many = Array.from({ length: 35 }, (_, i) => run({ id: i + 1 }));
+    const showing = runsOf(many, "", 1);
+    expect(showing).toHaveLength(30);
+    expect(showing[0].id).toBe(35);
+    expect(showing[29].id).toBe(1);
+    expect(runsOf(many, "execute", 1)).toEqual([]);
+    expect(runsOf(many, "", null).map((r) => r.id)).not.toContain(1);
+  });
+
+  it("途中で止まった実行は最後の対象と理由を保ち、成功を示す語を補わない", () => {
+    const aborted = run({ state: "stopped", result: "応答待ちで中断" });
+    expect(lineOf(aborted, aborted.steps)).toMatchObject({ text: "応答待ちで中断", items: ["注文の Issue"] });
+    expect(lineOf({ ...aborted, source: "work", result: "" }, aborted.steps).text).toBe("中断");
+    expect(lineOf({ ...aborted, source: "agent", state: "error", result: "" }, aborted.steps).text).toBe("エラー");
+  });
+
   it("その階層を通った記録だけを、実行中を先頭に、新しい順で30件まで出す", () => {
     const many = Array.from({ length: 40 }, (_, i) => run({ id: i + 1, lastAt: new Date(Date.UTC(2026, 0, 5, 10, i)).toISOString() }));
     const list = runsOf([...many, run({ id: 100, state: "running", endedAt: null, lastAt: "2026-01-05T09:00:00Z" }), run({ id: 101, functions: ["", "execute"], lastAt: "2026-01-06T00:00:00Z" })], "collect");

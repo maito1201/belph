@@ -1,6 +1,7 @@
 //! Codex App Server と OpenCode ACP の標準入出力を Belph の実行イベントに変換する。
 
 use crate::agent_models::{self, AgentModel};
+use crate::approvals::OpenCodeIntent;
 use crate::models::AgentProvider;
 use crate::runner::{self, ProcessMsg, RunControl, RunKind, RunMsg, RunSpec, Running, SessionMode};
 use crate::state::SharedCore;
@@ -15,6 +16,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod read_witness;
+
+const ACP_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) fn spawn(
@@ -117,12 +121,19 @@ pub(crate) async fn codex_model_catalog(
 
 #[derive(Default)]
 struct Turn {
+    // 追加指示を送れなくなっても、出力・完了の照合には開始応答の ID を使い続ける。
+    codex_id: Option<String>,
+    before_codex_start: Vec<(String, Value)>,
     // タイムアウト後も同じターンの間だけ、返ってきた Codex の受理応答を照合する。
     late_steer: Option<Steer>,
     // report で返答まで届き、ACP の終了応答だけが残る prompt。
     answered_prompts: HashSet<u64>,
-    pending_reads: HashSet<String>,
+    acp_cleanup: Option<tokio::time::Instant>,
+    acp_pending: HashMap<String, AcpTool>,
+    acp_seen: HashSet<String>,
     read_grants: Arc<runner::ReadGrants>,
+    read_witnesses: HashMap<String, read_witness::Call>,
+    held_reads: std::collections::VecDeque<HeldRead>,
     running_tools: HashMap<String, bool>,
     acp_commands: HashMap<String, (String, String)>,
     acp_edits: HashSet<String>,
@@ -136,7 +147,46 @@ struct Turn {
     opencode_rate_errors: u8,
 }
 
+struct ApprovalRequest {
+    id: Value,
+    tool: String,
+    input: Value,
+    source: crate::approvals::Source,
+    planned_reason: Option<crate::approvals::PlannedReason>,
+    repeat_path: Option<String>,
+    read_input: read_witness::Input,
+    denials_at_start: usize,
+    allow: Value,
+    deny: Value,
+}
+
+/// 到着時に既に許可を持つ再読だけ。別の判断を待つ間、応答も使用回数の加算もしない。
+struct HeldRead {
+    request: ApprovalRequest,
+    grant_id: String,
+    invalid: bool,
+}
+
 impl Turn {
+    /// コマンドの承認などは待たせない。ファイル申請の表示には同じ会話・ターン・操作だけを使う。
+    fn codex_changes(&mut self, params: &Value) -> Option<Value> {
+        let item = params["itemId"].as_str()?;
+        let turn = params["turnId"].as_str()?;
+        if params["threadId"].as_str() != Some(&self.session) || turn.is_empty() || item.is_empty() {
+            return None;
+        }
+        if let Some(current) = &self.codex_id {
+            return (turn == current).then(|| self.file_changes.remove(item)).flatten();
+        }
+        // 開始応答より前に申請が届いた場合も、終了済みの変更や同じ ID の別操作を流用しない。
+        let (method, event) = self.before_codex_start.iter().rev().find(|(method, event)| {
+            matches!(method.as_str(), "item/started" | "item/completed")
+                && event["turnId"] == turn && event["item"]["id"] == item
+        })?;
+        if method != "item/started" || event["item"]["type"] != "fileChange" { return None; }
+        event["item"].get("changes").cloned()
+    }
+
     // 終了時だけでは、並行していた検証がどの版を読んだか分からない。
     fn tool_started(&mut self, id: &str) {
         if !id.is_empty() && self.running_tools.len() < 128 {
@@ -155,16 +205,6 @@ impl Turn {
         }
         let id = update["toolCallId"].as_str().filter(|id| !id.is_empty())?;
         self.tool_started(id);
-        if update["sessionUpdate"] == "tool_call" {
-            self.pending_reads.remove(id);
-            if update["kind"]=="read" && update["title"]=="read" && update["status"]=="pending"
-                && self.pending_reads.len() < 128 {
-                self.pending_reads.insert(id.into());
-            }
-        } else if update["kind"].as_str().is_some_and(|kind| kind != "read")
-            || matches!(update["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
-            self.pending_reads.remove(id);
-        }
         if matches!(update["kind"].as_str(), Some("edit" | "delete" | "move")) && self.acp_edits.len() < 128 {
             self.acp_edits.insert(id.into());
         }
@@ -187,6 +227,139 @@ impl Turn {
         let output = &update["rawOutput"];
         let exit_code = output["exitCode"].as_i64().or_else(|| output["metadata"]["exit"].as_i64());
         Some(StreamEvent::CommandEnd { overlapped_edit, command, cwd, exit_code, failed: status == "failed" })
+    }
+
+    // 外部パス申請の kind は other になる。操作名は親セッションの開始通知だけから取得する。
+    // 終了、重複、矛盾した更新が一度でもあれば、このターン中に同じ ID が来ても復活させない。
+    fn observe_acp_tool(&mut self, params: &Value) {
+        let update = &params["update"];
+        let Some(id) = self.acp_call_id(params, update) else { return };
+        if let Some(call) = self.read_witnesses.get_mut(id) {
+            call.observe(params);
+            return;
+        }
+        if let Some(read) = self.held_reads.iter_mut().find(|r| r.request.input["toolCallId"] == id) {
+            // 判断を待つ間に終了した呼び出しや、対象・操作が変わった呼び出しは通さない。
+            if !read.request.read_input.observe_progress(params, read.request.repeat_path.as_deref()) {
+                read.invalid = true;
+            }
+            return;
+        }
+        let previous = self.acp_pending.remove(id);
+        let first = self.first_acp_event(id);
+        if params.as_object().is_none_or(|obj| obj.len() != 2)
+            || self.acp_pending.len() >= 128 {
+            return;
+        }
+        let tool = match (update["sessionUpdate"].as_str(), first, previous) {
+            (Some("tool_call"), true, None) if update["status"] == "pending" => AcpTool::parse(update, self.denials),
+            (Some("tool_call_update"), false, Some(previous)) if update["status"] == "in_progress" => {
+                AcpTool::parse(update, previous.denials_at_start)
+                    .filter(|next| next.intent == previous.intent && next.path.is_some()
+                        && (previous.path.is_none() || previous.path == next.path))
+                    .map(|mut next| {
+                        next.read_input = previous.read_input.then(next.read_input);
+                        next
+                    })
+            }
+            _ => None,
+        };
+        if let Some(tool) = tool {
+            self.acp_pending.insert(id.into(), tool);
+        }
+    }
+
+    fn first_acp_event(&mut self, id: &str) -> bool {
+        // 長いターンでも照合履歴を無制限に保持しない。上限を超えた新規 ID は未確認扱い。
+        self.acp_seen.len() < 4096 && self.acp_seen.insert(id.into())
+    }
+
+    fn acp_call_id<'a>(&self, params: &Value, tool: &'a Value) -> Option<&'a str> {
+        if self.session.is_empty() || params["sessionId"].as_str() != Some(&self.session) {
+            return None;
+        }
+        tool["toolCallId"].as_str().filter(|id| !id.is_empty() && id.len() <= 512
+            && !id.chars().any(|c| c.is_control() || c.is_whitespace()))
+    }
+
+    fn take_acp_intent(&mut self, params: &Value) -> Option<OpenCodeIntent> {
+        let call = &params["toolCall"];
+        let id = self.acp_call_id(params, call)?;
+        if let Some(read) = self.read_witnesses.remove(id) {
+            read.invalidate();
+        }
+        if let Some(read) = self.held_reads.iter_mut().find(|r| r.request.input["toolCallId"] == id) {
+            read.request.read_input = read_witness::Input::Invalid;
+        }
+        self.first_acp_event(id);
+        let tool = self.acp_pending.remove(id)?;
+        if params.as_object()?.keys().any(|k| !matches!(k.as_str(), "sessionId" | "toolCall" | "options")) {
+            return None;
+        }
+        let (path, same_parent) = crate::approvals::external_path(call)?;
+        if tool.path.as_deref().is_some_and(|previous| previous != path) {
+            return None;
+        }
+        match tool.intent {
+            OpenCodeIntent::Edit | OpenCodeIntent::Write if same_parent => None,
+            OpenCodeIntent::Glob if !same_parent => None,
+            intent => Some(intent),
+        }
+    }
+}
+
+struct AcpTool {
+    intent: OpenCodeIntent,
+    path: Option<String>,
+    read_input: read_witness::Input,
+    denials_at_start: usize,
+}
+
+impl AcpTool {
+    fn parse(update: &Value, denials_at_start: usize) -> Option<Self> {
+        if update.as_object()?.keys().any(|k| !matches!(k.as_str(),
+            "sessionUpdate" | "toolCallId" | "status" | "kind" | "title" | "locations" | "rawInput")) {
+            return None;
+        }
+        let intent = match (update["kind"].as_str()?, update["title"].as_str()?) {
+            ("read", "read") => OpenCodeIntent::Read,
+            ("edit", "edit") => OpenCodeIntent::Edit,
+            ("edit", "write") => OpenCodeIntent::Write,
+            ("search", "glob") => OpenCodeIntent::Glob,
+            ("search", "grep") => OpenCodeIntent::Grep,
+            _ => return None,
+        };
+        // 開始通知ではまだ引数が空の場合がある。届いていれば操作ごとの型・対象を照合し、
+        // 原稿、置換内容、検索式などは照合用の状態に残さない。
+        let mut path = None;
+        if let Some(raw) = update.get("rawInput") {
+            let fields = raw.as_object()?;
+            if !fields.is_empty() {
+                if fields.iter().any(|(key, value)| !match (intent, key.as_str()) {
+                    (OpenCodeIntent::Read | OpenCodeIntent::Edit | OpenCodeIntent::Write, "filePath")
+                    | (OpenCodeIntent::Edit, "oldString" | "newString")
+                    | (OpenCodeIntent::Write, "content")
+                    | (OpenCodeIntent::Glob | OpenCodeIntent::Grep, "path" | "pattern")
+                    | (OpenCodeIntent::Grep, "include") => value.is_string(),
+                    (OpenCodeIntent::Read, "offset" | "limit") => value.is_u64(),
+                    (OpenCodeIntent::Edit, "replaceAll") => value.is_boolean(),
+                    _ => false,
+                }) {
+                    return None;
+                }
+                let key = if matches!(intent, OpenCodeIntent::Glob | OpenCodeIntent::Grep) { "path" } else { "filePath" };
+                path = Some(raw[key].as_str()?);
+            }
+        }
+        if let Some(locations) = update.get("locations") {
+            match locations.as_array()?.as_slice() {
+                [] if path.is_none() => (),
+                [location] if location.as_object()?.len() == 1 && path.is_some() && location["path"].as_str() == path => (),
+                _ => return None,
+            }
+        }
+        let read_input = read_witness::Input::from_raw(&update["rawInput"]);
+        Some(Self { intent, path: path.map(String::from), read_input, denials_at_start })
     }
 }
 
@@ -307,6 +480,7 @@ impl CodexModels {
 struct Steer {
     task: i64,
     event: i64,
+    feedback: bool,
     request: u64,
     turn: String,
     deadline: Option<tokio::time::Instant>,
@@ -314,6 +488,9 @@ struct Steer {
 
 impl Steer {
     fn receipt(&self, provider: AgentProvider, message: &Value) -> Option<bool> {
+        if message.get("error").is_some_and(Value::is_object) && message.get("result").is_some_and(Value::is_object) {
+            return None;
+        }
         if provider == AgentProvider::OpenCode {
             // ACP は処理を終えるまで応答しない。その他のエラーは受理後にも起こる。
             return if message["result"]["stopReason"] == "end_turn" {
@@ -521,14 +698,7 @@ impl Rpc {
                 error
             }
         })?;
-        let id = session
-            .pointer("/thread/id")
-            .or_else(|| session.get("sessionId"))
-            .and_then(Value::as_str)
-            .or(resume.map(String::as_str))
-            .filter(|id| !id.is_empty())
-            .context("会話 ID を取得できません")?
-            .to_string();
+        let id = opened_session_id(&session, resume.map(String::as_str), &self.control)?;
         let model = if self.provider == AgentProvider::OpenCode {
             let (fixed, follow_recents) = if let Some(model) = &spec.model {
                 (Some(model.clone()), false)
@@ -668,9 +838,14 @@ impl Rpc {
             params["model"] = json!(model);
         }
         let started = self.call("turn/start", params).await?;
+        self.turn.codex_id = Some(started.pointer("/turn/id").and_then(Value::as_str)
+            .filter(|id| !id.is_empty()).context("Codex の開始応答にターン ID がありません")?.to_string());
+        // 最初の出力が turn/start の応答を追い越していても、取りこぼさず到着順に処理する。
+        for (method, params) in std::mem::take(&mut self.turn.before_codex_start) {
+            self.notification(&method, &params);
+        }
         if matches!(self.kind, RunKind::Worker(_)) {
-            self.active_turn = started.pointer("/turn/id").and_then(Value::as_str)
-                .filter(|id| !id.is_empty()).map(str::to_string);
+            self.active_turn.clone_from(&self.turn.codex_id);
         }
         loop {
             if self.steer.is_none() && let Some(turn) = self.turn.completed.take() {
@@ -693,7 +868,8 @@ impl Rpc {
         {
             return Ok(());
         }
-        let Some((event, text)) = self.core.store.claim_steer(*task, &session)? else { return Ok(()) };
+        let Some((event, message)) = self.core.claim_steer(*task, &session, self.control.generation())?
+            else { return Ok(()) };
         if let Some(previous) = self.steer.take() {
             self.turn.answered_prompts.insert(previous.request);
         }
@@ -701,25 +877,47 @@ impl Rpc {
         self.next_id += 1;
         let request = self.next_id;
         self.steer = Some(Steer {
-            task: *task, event, request, turn: turn.clone(),
+            task: *task, event, feedback: message.is_approval_feedback, request, turn: turn.clone(),
             deadline: (self.provider == AgentProvider::Codex)
                 .then(|| tokio::time::Instant::now() + Duration::from_secs(10)),
         });
-        if self.provider == AgentProvider::OpenCode {
-            let content = format!("利用者の追加指示です。次の report で received_instruction_id に {event} を指定し、reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}");
+        let text = message.text;
+        let acp = self.provider == AgentProvider::OpenCode;
+        let cite = if message.is_approval_feedback && acp && self.core.runs.can_cite(*task, self.control.generation(), &session, event) {
+            "却下したファイルの本文を根拠にする場合のみ、許可の範囲内で read で全文を読み、get_task の sourceRead があれば、done の source_read に instruction_id（この伝言の受信番号）、read_id（sourceRead.readId）、根拠の行番号 line を指定してください。"
+        } else { "" };
+        let content = match (message.is_approval_feedback, acp) {
+            (true, true) => format!("却下に添えた本人の伝言です。次の report で received_instruction_id に {event} を指定してください。この伝言への返信は不要です。{cite}\n{text}"),
+            (true, false) => format!("却下に添えた本人の伝言です。この伝言への返信は不要です。\n{text}"),
+            (false, true) => format!("利用者の追加指示です。次の report で received_instruction_id に {event} を指定し、reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}"),
+            (false, false) => format!("利用者からの追加指示です。report の reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}"),
+        };
+        if acp {
             return self.send(json!({"method":"session/prompt","id":request,"params":{
                 "sessionId":self.turn.session,"prompt":[{"type":"text","text":content}]
             }})).await;
         }
         self.send(json!({"method":"turn/steer", "id":request, "params":{
             "threadId":self.turn.session, "expectedTurnId":turn,
-            "input":[{"type":"text","text":format!("利用者からの追加指示です。report の reply_to_ids に [{event}] を指定してください。途中経過や対応方針は running の reply_progress に、最終回答・反映結果は reply に書いてください。\n{text}")}]
+            "input":[{"type":"text","text":content}]
         }})).await
+    }
+
+    fn confirm_steer(&self, sent: &Steer) -> Result<bool> {
+        let session = self.provider.session_id(&self.turn.session);
+        let generation = Some(self.control.generation());
+        self.core.runs.with_worker_request(sent.task, generation, || {
+            self.core.confirm_steer_receipt(sent.task, sent.event, &session, generation)
+        })
     }
 
     fn finish_steer(&mut self, receipt: Option<bool>) -> Result<()> {
         if let Some(sent) = self.steer.take() {
-            self.core.store.finish_steer(sent.task, sent.event, receipt)?;
+            if sent.feedback && receipt == Some(true) {
+                self.confirm_steer(&sent)?;
+            } else {
+                self.core.store.finish_steer(sent.task, sent.event, receipt)?;
+            }
             self.core.emit_tasks();
             if receipt == Some(true) {
                 // Notify は複数の送信をまとめるため、残りをもう一度確認する。
@@ -736,26 +934,21 @@ impl Rpc {
         if matches!(self.kind, RunKind::Worker(_)) {
             self.active_turn = Some(id.into());
         }
-        let primary = self.call("session/prompt",
-            json!({"sessionId": id, "prompt": [{"type": "text", "text": content}]})).await;
+        let result = self.acp_exchange(id, content).await;
         self.active_turn = None;
-        let result = primary?;
-        // 同じ会話の複数の prompt は終了時に順不同で応答する。先に元の応答が
-        // 来ても、追加分の応答を読み取るまではプロセスを片付けない。
-        let until = tokio::time::Instant::now() + Duration::from_secs(30);
-        if let Some(sent) = &mut self.steer {
-            sent.deadline = Some(until);
-            while self.steer.is_some() {
-                self.next().await?;
-            }
+        result
+    }
+
+    async fn acp_exchange(&mut self, id: &str, content: &str) -> Result<Value> {
+        let result = self.call("session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": content}]})).await?;
+        // ACP の追加指示も独立した実行。元の応答が先に返っても、再読中や
+        // 承認待ちの担当を止めない。別の指示も同じ会話で受け取れる。
+        self.turn.acp_cleanup = Some(tokio::time::Instant::now() + ACP_CLEANUP_INTERVAL);
+        while self.steer.is_some() || !self.turn.answered_prompts.is_empty() {
+            self.next().await?;
         }
-        while !self.turn.answered_prompts.is_empty() {
-            match tokio::time::timeout_at(until, self.next()).await {
-                Ok(result) => { result?; }
-                Err(_) => break,
-            }
-        }
-        self.turn.answered_prompts.clear();
+        self.turn.acp_cleanup = None;
         Ok(result)
     }
 
@@ -862,7 +1055,7 @@ impl Rpc {
 
     async fn next(&mut self) -> Result<Value> {
         loop {
-            let deadline = self.steer.as_ref().and_then(|s| s.deadline);
+            let deadline = self.steer.as_ref().and_then(|s| s.deadline).or(self.turn.acp_cleanup);
             tokio::select! {
                 _ = self.control.instruction.notified(), if self.active_turn.is_some() && self.approvals.is_empty() => {
                     self.send_steer().await?;
@@ -870,6 +1063,16 @@ impl Rpc {
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
                     if self.provider == AgentProvider::Codex {
                         self.turn.late_steer = self.steer.clone();
+                    } else if let RunKind::Worker(task) = self.kind {
+                        // 作業中は通常の prompt と同じく停止・切断も監視し続ける。
+                        // 最終報告後に終了応答だけが欠けた場合は実行枠を解放する。
+                        if !self.approvals.is_empty() || self.core.store.get_task(task)?
+                            .is_some_and(|t| t.status == crate::models::TaskStatus::Running)
+                        {
+                            self.turn.acp_cleanup = Some(tokio::time::Instant::now() + ACP_CLEANUP_INTERVAL);
+                            continue;
+                        }
+                        self.turn.answered_prompts.clear();
                     }
                     self.finish_steer(None)?;
                     return Ok(Value::Null);
@@ -878,10 +1081,20 @@ impl Rpc {
                     if let Some(Ok((id, result, denied))) = reply {
                         self.turn.denials += usize::from(denied);
                         self.send(json!({"id": id, "result": result})).await?;
-                        // 判断応答を先に書く。並行承認では最後の許可で running に戻った時にも却下理由を拾う。
-                        if self.approvals.is_empty() && self.active_turn.is_some() {
-                            self.send_steer().await?;
+                    } else if !self.turn.held_reads.is_empty() {
+                        self.turn.denials += 1;
+                    }
+                    // 判断応答を先に書く。最後の申請が解決してから同じ実行・許可・ファイルかを再確認する。
+                    while self.approvals.is_empty() && let Some(read) = self.turn.held_reads.pop_front() {
+                        if read.invalid {
+                            self.turn.denials += 1;
+                            self.send(json!({"id":read.request.id,"result":read.request.deny})).await?;
+                        } else {
+                            self.decide_or_ask(read.request, Some(read.grant_id)).await?;
                         }
+                    }
+                    if self.approvals.is_empty() && self.active_turn.is_some() {
+                        self.send_steer().await?;
                     }
                 }
                 msg = self.output.recv() => match msg {
@@ -899,7 +1112,7 @@ impl Rpc {
                         if message.get("method").is_none() && let Some(sent) = &self.turn.late_steer
                             && message["id"].as_u64() == Some(sent.request) {
                             if !self.control.is_killed() && sent.receipt(self.provider, &message) == Some(true)
-                                && self.core.store.confirm_steer_receipt(sent.task, sent.event, &self.provider.session_id(&self.turn.session))? {
+                                && self.confirm_steer(sent)? {
                                 self.core.emit_tasks();
                             }
                             self.turn.late_steer = None;
@@ -929,7 +1142,12 @@ impl Rpc {
     }
 
     async fn server_request(&mut self, method: &str, id: &Value, params: &Value) -> Result<()> {
+        use crate::approvals::Source;
         let mut repeat_path = None;
+        let mut read_input = read_witness::Input::Invalid;
+        let mut denials_at_start = self.turn.denials;
+        let mut planned_reason = None;
+        let mut source = Source::CodexUnknown;
         let (tool, input, allow, deny) = match method {
             "item/commandExecution/requestApproval" if params["command"].is_string() && params["networkApprovalContext"].is_null() =>
                 ("Bash", params.clone(), json!({"decision":"accept"}), json!({"decision":"decline"})),
@@ -939,7 +1157,8 @@ impl Rpc {
             }
             "item/fileChange/requestApproval" => {
                 let mut input = params.clone();
-                if let Some(changes) = params["itemId"].as_str().and_then(|id| self.turn.file_changes.remove(id)) {
+                if let Some(changes) = self.turn.codex_changes(params) {
+                    source = Source::CodexChange;
                     input["file_path"] = changes.pointer("/0/path").cloned().unwrap_or(Value::Null);
                     input["changes"] = changes;
                 }
@@ -948,7 +1167,23 @@ impl Rpc {
             "item/permissions/requestApproval" => ("Codex", params.clone(),
                 json!({"permissions":params["permissions"], "scope":"turn"}), json!({"permissions":{}, "scope":"turn"})),
             "session/request_permission" => {
+                let intent = if self.provider == AgentProvider::OpenCode && self.prompting {
+                    // 開始は並行でも申請は1件ずつ届く。先の申請を却下した後は同時に始まった再読も確認する。
+                    if let Some(tool) = self.turn.acp_call_id(params, &params["toolCall"])
+                        .and_then(|id| self.turn.acp_pending.get(id)) {
+                        denials_at_start = tool.denials_at_start;
+                        read_input = tool.read_input;
+                    }
+                    self.turn.take_acp_intent(params)
+                } else { None };
+                if self.provider == AgentProvider::OpenCode { source = Source::OpenCode(intent); }
                 let call = &params["toolCall"];
+                // 並列の承認待ちに分ける前に受信順で消費。自動再読や無効な申請を挟んでも再利用しない。
+                if self.provider == AgentProvider::OpenCode && let RunKind::Worker(task) = self.kind {
+                    planned_reason = crate::approvals::take_planned_reason(
+                        &self.core, task, self.control.generation(), intent, call, &self.cwd,
+                    );
+                }
                 let tool = call["title"].as_str().unwrap_or("OpenCode");
                 let cancelled = json!({"outcome":{"outcome":"cancelled"}});
                 let Some(once) = permission_option(params, "allow_once") else {
@@ -958,28 +1193,10 @@ impl Rpc {
                 let deny = permission_option(params, "reject_once").map_or(cancelled, |reject| json!({"outcome":{"outcome":"selected", "optionId":reject}}));
                 let mut input = acp_input(call, &self.cwd);
                 if self.can_ask && self.provider == AgentProvider::OpenCode && self.prompting
-                    && let RunKind::Worker(task) = self.kind
-                    && !self.turn.session.is_empty() && params["sessionId"].as_str() == Some(&self.turn.session)
-                    && params.get("_meta").is_none()
-                    && let Some(call_id) = call["toolCallId"].as_str()
-                    && self.turn.pending_reads.remove(call_id)
+                    && matches!(self.kind, RunKind::Worker(_))
+                    && intent == Some(OpenCodeIntent::Read)
                     && let Some(path) = repeatable_read(call)
                 {
-                    if self.turn.read_grants.contains(path) {
-                        if self.core.runs.accepts_worker(task, self.control.generation())
-                            && self.core.store.get_task(task)?.is_some_and(|t| t.status == crate::models::TaskStatus::Running
-                                && t.executor == crate::models::Executor::Background
-                                && t.session_id.as_deref().and_then(|s| s.strip_prefix("opencode:")) == Some(&self.turn.session))
-                            && self.turn.read_grants.authorize(path, resolve_read(path))
-                        {
-                            self.send(json!({"id":id, "result":allow})).await?;
-                            self.core.store.add_event(task, "repeat_read", &format!("許可範囲内の再読み込み · {path}"))?;
-                            self.core.emit_tasks();
-                            return Ok(());
-                        }
-                        self.turn.read_grants.forget(path);
-                        self.core.emit_tasks();
-                    }
                     input["belphRepeatRead"] = json!(path);
                     repeat_path = Some(path.to_string());
                 }
@@ -991,24 +1208,65 @@ impl Rpc {
             self.turn.denials += 1;
             return self.send(json!({"id":id, "result":deny})).await;
         }
+        let source = match (self.provider, method) {
+            (AgentProvider::Codex, "item/commandExecution/requestApproval") => Source::CodexCommand,
+            (AgentProvider::Codex, "item/permissions/requestApproval") => Source::CodexPermissions,
+            _ => source,
+        };
+        self.decide_or_ask(ApprovalRequest {
+            id: id.clone(), tool: tool.to_string(), input, source, planned_reason, repeat_path, read_input, denials_at_start, allow, deny,
+        }, None).await
+    }
+
+    async fn decide_or_ask(&mut self, request: ApprovalRequest, held: Option<String>) -> Result<()> {
+        use crate::models::{Executor, TaskStatus};
+        if let RunKind::Worker(task) = self.kind && let Some(path) = request.repeat_path.as_deref()
+            && let Some((grant_id, target)) = self.turn.read_grants.target(path) {
+            let live = self.core.runs.accepts_worker(task, self.control.generation()) && self.prompting;
+            let status = self.core.store.get_task(task)?.filter(|t| live && t.executor == Executor::Background
+                && t.session_id.as_deref().and_then(|s| s.strip_prefix("opencode:")) == Some(&self.turn.session))
+                .map(|t| t.status);
+            // 並行中の RPC だけを待つ。質問や停止で要対応になった仕事には適用しない。
+            if held.is_none() && !self.approvals.is_empty() && self.turn.held_reads.len() < 128
+                && request.denials_at_start == self.turn.denials
+                && (status == Some(TaskStatus::Running)
+                    || status == Some(TaskStatus::NeedsYou) && self.core.store.waiting_for_approval(task)?)
+                && resolve_read(path).as_ref() == Some(&target) {
+                self.turn.held_reads.push_back(HeldRead { request, grant_id, invalid: false });
+                return Ok(());
+            }
+            if self.approvals.is_empty() && status == Some(TaskStatus::Running)
+                && request.denials_at_start == self.turn.denials && held.as_ref().is_none_or(|id| *id == grant_id)
+                && self.turn.read_grants.authorize(path, &grant_id, resolve_read(path)) {
+                self.send(json!({"id":request.id, "result":request.allow})).await?;
+                self.turn.begin_read_witness(request.input["toolCallId"].as_str(), request.read_input, path, &grant_id);
+                self.core.store.add_event(task, "repeat_read", &format!("許可範囲内の再読み込み · {path}"))?;
+                self.core.emit_tasks();
+                return Ok(());
+            }
+            if held.is_none_or(|id| id == grant_id) {
+                self.turn.read_grants.forget(path);
+                self.core.emit_tasks();
+            }
+        }
+        let ApprovalRequest { id, tool, input, source, planned_reason, repeat_path, allow, deny, .. } = request;
         let (requester, task_id) = match self.kind {
             RunKind::Worker(id) => ("worker", Some(id)),
             RunKind::Agent(_) => ("agent", None),
             RunKind::Secretary => ("secretary", None),
         };
         let core = self.core.clone();
-        let id = id.clone();
-        let tool = tool.to_string();
         let grants = self.turn.read_grants.clone();
+        let grant_session = self.provider.session_id(&self.turn.session);
         let control = self.control.clone();
         self.approvals.spawn(async move {
             let generation = task_id.map(|_| control.generation());
-            let decision = core.approvals.request_rpc(&core, requester, task_id, &tool, input, generation).await;
+            let decision = core.approvals.request_rpc(&core, requester, task_id, &tool, (source, input, planned_reason), generation).await;
             let allowed = decision.as_ref().is_ok_and(|d| d.allow)
                 && task_id.is_none_or(|task| core.runs.accepts_worker(task, control.generation()));
             if let Some(path) = repeat_path {
                 if allowed && decision.is_ok_and(|d| d.repeat_read) && let Some(resolved) = resolve_read(&path) {
-                    grants.set(path, resolved);
+                    grants.set_for_session(path, resolved, grant_session);
                     *control.reads.lock().unwrap() = Arc::downgrade(&grants);
                 } else {
                     grants.forget(&path);
@@ -1024,8 +1282,20 @@ impl Rpc {
         if !self.prompting && method != "account/rateLimits/updated" {
             return;
         }
+        if matches!(method, "turn/completed" | "turn/plan/updated" | "item/agentMessage/delta" | "item/started" | "item/completed") {
+            if self.provider != AgentProvider::Codex || params["threadId"].as_str() != Some(&self.turn.session) {
+                return;
+            }
+            let id = if method == "turn/completed" { &params["turn"]["id"] } else { &params["turnId"] };
+            let Some(id) = id.as_str().filter(|s| !s.is_empty()) else { return };
+            let Some(current) = &self.turn.codex_id else {
+                self.turn.before_codex_start.push((method.into(), params.clone()));
+                return;
+            };
+            if id != current { return; }
+        }
         match method {
-            "turn/plan/updated" if params["threadId"].as_str() == Some(&self.turn.session) => {
+            "turn/plan/updated" => {
                 self.emit(StreamEvent::WorkerPlan(crate::stream::worker_steps(&params["plan"], "step")));
             }
             "turn/completed" => self.turn.completed = params.get("turn").cloned(),
@@ -1039,8 +1309,7 @@ impl Rpc {
                 }
                 self.complete_message();
             }
-            "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
-                && params["item"]["type"] == "commandExecution" => {
+            "item/completed" if params["item"]["type"] == "commandExecution" => {
                 let item = &params["item"];
                 let overlapped_edit = item["id"].as_str()
                     .and_then(|id| self.turn.running_tools.remove(id)).unwrap_or_default();
@@ -1053,8 +1322,7 @@ impl Rpc {
                     });
                 }
             }
-            "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
-                && params["item"]["type"] == "fileChange" => {
+            "item/completed" if params["item"]["type"] == "fileChange" => {
                 let item = &params["item"];
                 if let Some(id) = item["id"].as_str() {
                     self.turn.file_changes.remove(id);
@@ -1064,7 +1332,7 @@ impl Rpc {
                     self.emit(event);
                 }
             }
-            "item/started" if params["threadId"].as_str() == Some(&self.turn.session) => {
+            "item/started" => {
                 let item = &params["item"];
                 let (name, input) = match item["type"].as_str() {
                     Some("mcpToolCall") => (
@@ -1076,8 +1344,7 @@ impl Rpc {
                         item["arguments"].clone(),
                     ),
                     Some("commandExecution") => {
-                        if params["threadId"].as_str() == Some(&self.turn.session)
-                            && let Some(id) = item["id"].as_str() {
+                        if let Some(id) = item["id"].as_str() {
                             self.turn.tool_started(id);
                         }
                         ("Bash".into(), item.clone())
@@ -1112,6 +1379,9 @@ impl Rpc {
             }
             "session/update" => {
                 let update = &params["update"];
+                if self.provider == AgentProvider::OpenCode {
+                    self.turn.observe_acp_tool(params);
+                }
                 if params["sessionId"].as_str() == Some(&self.turn.session)
                     && update.pointer("/_meta/opencode~1child-session").is_none()
                     && let Some(event) = self.turn.acp_command(update) {
@@ -1150,8 +1420,7 @@ impl Rpc {
         if matches!(self.kind, RunKind::Worker(_)) {
             let update = &params["update"];
             let finished = match method {
-                "item/completed" if params["threadId"].as_str() == Some(&self.turn.session)
-                    && matches!(params["item"]["type"].as_str(),Some("commandExecution" | "fileChange" | "mcpToolCall"))
+                "item/completed" if matches!(params["item"]["type"].as_str(),Some("commandExecution" | "fileChange" | "mcpToolCall"))
                     => params["item"]["id"].as_str(),
                 "session/update" if params["sessionId"].as_str() == Some(&self.turn.session)
                     && update.pointer("/_meta/opencode~1child-session").is_none()
@@ -1198,6 +1467,21 @@ impl Rpc {
     }
 }
 
+fn opened_session_id(session: &Value, resume: Option<&str>, control: &RunControl) -> Result<String> {
+    let id = session
+        .pointer("/thread/id")
+        .or_else(|| session.get("sessionId"))
+        .and_then(Value::as_str)
+        .or(resume)
+        .filter(|id| !id.is_empty())
+        .context("会話 ID を取得できません")?;
+    // Init で保存先を変えたり、別の会話へ照合指示を送ったりする前に止める。
+    if control.review.is_some() && resume != Some(id) {
+        bail!("再開先が完了報告を差し戻した会話と異なるため、照合を中止しました");
+    }
+    Ok(id.to_owned())
+}
+
 fn provider_error(value: &str) -> Option<Value> {
     let start = value.find('{')?;
     serde_json::Deserializer::from_str(&value[start..])
@@ -1222,6 +1506,9 @@ fn unavailable_codex_model(message: &str) -> bool {
     }) || message.contains("model is not supported when using Codex with a ChatGPT account")
 }
 
+pub(crate) const OPENCODE_TEMPORARY_LIMIT: &str =
+    "OpenCode のモデル提供元が現在利用を制限しています。時間をおいて再試行するか、設定で利用可能なモデルを選んでください。";
+
 fn opencode_terminal_error(line: &str, rate_errors: &mut u8) -> Option<&'static str> {
     // 一部の ACP 版はモデル側の利用制限を stderr に記録したまま応答を返さない。
     if !line.contains("stream error") {
@@ -1235,9 +1522,7 @@ fn opencode_terminal_error(line: &str, rate_errors: &mut u8) -> Option<&'static 
     if line.contains("temporarily rate-limited upstream") {
         *rate_errors += 1;
         if *rate_errors >= 3 {
-            return Some(
-                "OpenCode のモデル提供元が現在利用を制限しています。時間をおいて再試行するか、設定で利用可能なモデルを選んでください。",
-            );
+            return Some(OPENCODE_TEMPORARY_LIMIT);
         }
     }
     None
@@ -1281,6 +1566,7 @@ fn acp_input(call: &Value, cwd: &std::path::Path) -> Value {
     let Some(object) = input.as_object_mut() else { return input };
     object.remove("belphWorkspace");
     object.remove("belphRepeatRead");
+    object.remove("belphApproval");
     let raw = &call["rawInput"];
     let mut paths = Vec::new();
     for key in ["filepath", "parentDir"] {
@@ -1288,10 +1574,12 @@ fn acp_input(call: &Value, cwd: &std::path::Path) -> Value {
             paths.push(path);
         }
     }
-    if let Some(dirs) = raw.get("directories") {
-        match dirs.as_array() {
-            Some(items) => paths.extend(items),
-            None => paths.push(dirs),
+    for key in ["directories", "patterns"] {
+        if let Some(list) = raw.get(key) {
+            match list.as_array() {
+                Some(items) => paths.extend(items),
+                None => paths.push(list),
+            }
         }
     }
     if let Some(locations) = call["locations"].as_array() {
@@ -1355,13 +1643,32 @@ mod codex_test;
 mod opencode_test;
 
 #[cfg(test)]
+mod parallel_read_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    mod acp_followup;
+    mod completed_feedback;
     use crate::models::{ChatRole, NewTask, SettingsPatch, Task, TaskStatus};
     use crate::{
         assistant, env::ClaudeEnv, events::RecordingSink, mcp, orchestrator, state::Core,
         store::Store,
     };
+
+    #[test]
+    fn completion_review_only_opens_the_requested_session() {
+        let control = RunControl::for_review(runner::ReviewKind::Plan);
+        let open = |response: Value| opened_session_id(&response, Some("orders"), &control);
+        assert_eq!(open(json!({"thread":{"id":"orders"}})).unwrap(), "orders");
+        assert_eq!(open(json!({"sessionId":"orders"})).unwrap(), "orders");
+        assert_eq!(open(json!({})).unwrap(), "orders", "ACP は再開先の ID を省略できる");
+        for response in [json!({"thread":{"id":"stock"}}), json!({"sessionId":"stock"})] {
+            assert!(open(response.clone()).is_err(), "別の会話を照合先に選んだ {response}");
+            assert!(opened_session_id(&response, None, &control).is_err());
+            assert_eq!(opened_session_id(&response, None, &RunControl::new()).unwrap(), "stock");
+        }
+    }
 
     #[test]
     fn acp_marks_only_completed_edits_as_changes() {
@@ -1439,13 +1746,16 @@ mod tests {
         assert_eq!(steer["method"], if acp { "session/prompt" } else { "turn/steer" });
         let text = steer["params"][if acp { "prompt" } else { "input" }][0]["text"].as_str().unwrap();
         assert!(text.contains("git push") && text.ends_with("差分だけ確認"));
+        assert!(!text.contains("reply_to_ids") && !text.contains("reply_progress"));
+        assert_eq!(text.contains("received_instruction_id"), acp);
         if acp {
             println!("{}",json!({"id":steer["id"],"result":{"stopReason":"end_turn"}}));
             println!("{}",json!({"id":start["id"],"result":{"stopReason":"end_turn"}}));
         } else {
             println!("{}",json!({"id":steer["id"],"result":{"turnId":"active"}}));
-            println!("{}",json!({"method":"turn/completed","params":{"turn":{"id":"active","status":"completed"}}}));
+            println!("{}",json!({"method":"turn/completed","params":{"threadId":"books","turn":{"id":"active","status":"completed"}}}));
         }
+        assert_eq!(read()["method"], "release");
     }
 
     #[tokio::test]
@@ -1453,7 +1763,9 @@ mod tests {
         for provider in [AgentProvider::OpenCode, AgentProvider::Codex] {
             let (core, _) = crate::state::testing::core_with_sink();
             let id = core.store.create_task(NewTask { title: "注文".into(), ..Default::default() }).unwrap().id;
-            core.store.update_task(id, crate::models::TaskPatch {status: Some(TaskStatus::Running), ..Default::default()}).unwrap();
+            core.store.update_task(id, crate::models::TaskPatch {
+                status: Some(TaskStatus::Running), session_id: Some(provider.session_id("books")), ..Default::default()
+            }).unwrap();
             let spec = RunSpec {
                 kind: RunKind::Worker(id), cwd: std::env::current_dir().unwrap(), session: SessionMode::Ephemeral,
                 scope: mcp::McpScope::Task(id), name: None, append_system_prompt: None, prompt: None,
@@ -1491,6 +1803,10 @@ mod tests {
             assert_eq!(core.store.awaiting_replies(id).unwrap(), 0);
             let row = core.store.task_effort().unwrap().remove(0);
             assert_eq!((row.decisions, row.replies), (2, 0));
+            let event = core.store.display_events(id, 20).unwrap().into_iter().find(|e| e.is_approval_feedback).unwrap();
+            assert_eq!(json!(core.board_cards().unwrap()[0])["sentFeedbackId"], event.id);
+            assert_eq!(json!(event)["feedbackSent"], true);
+            rpc.send(json!({"method": "release"})).await.unwrap();
         }
     }
 
@@ -1518,7 +1834,7 @@ mod tests {
             assert_eq!(request["params"]["threadId"], "books");
             assert_eq!(request["params"]["expectedTurnId"], "active");
             assert!(request["params"]["input"][0]["text"].as_str().unwrap().ends_with(text));
-            println!("{}", json!({"method":"turn/plan/updated","params":{"threadId":"books",
+            println!("{}", json!({"method":"turn/plan/updated","params":{"threadId":"books","turnId":"active",
                 "plan":[{"step":"集計","status":"inProgress"}]}}));
             let reply = if index == 0 {
                 json!({"id":request["id"],"result":{"turnId":"active"}})
@@ -1527,7 +1843,7 @@ mod tests {
             };
             println!("{reply}");
         }
-        println!("{}", json!({"method":"turn/completed","params":{"turn":{"id":"active","status":"completed"}}}));
+        println!("{}", json!({"method":"turn/completed","params":{"threadId":"books","turn":{"id":"active","status":"completed"}}}));
     }
 
     #[tokio::test]
@@ -1545,6 +1861,7 @@ mod tests {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact","agent_rpc::tests::codex_steer_peer","--nocapture"]).env("BELPH_TEST_STEER_PEER","late");
         let control = RunControl::new();
+        core.runs.try_register_task(id, control.clone()).unwrap();
         let (mut rpc, _events) = start_rpc(&core, cmd, AgentProvider::Codex, &spec, control).unwrap();
         rpc.turn.session = "books".into();
         rpc.active_turn = Some("active".into());
@@ -1584,20 +1901,20 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(15),rpc.codex_turn("books","集計")).await.unwrap().unwrap();
         assert_eq!(result["id"], "active");
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::WorkerPlan(steps))) if steps.len() == 1));
-        rpc.notification("item/completed", &json!({"threadId":"books","item":{
+        rpc.notification("item/completed", &json!({"threadId":"books","turnId":"active","item":{
             "type":"commandExecution","command":"cargo test","status":"failed","exitCode":101}}));
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::WorkerPlan(_)))));
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::CommandEnd {failed:true,exit_code:Some(101),..}))));
-        rpc.notification("item/started", &json!({"threadId":"books","item":{
+        rpc.notification("item/started", &json!({"threadId":"books","turnId":"active","item":{
             "id":"test","type":"commandExecution","command":"cargo test"}}));
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::ToolUse {..}))));
         for (thread, status) in [("other","completed"), ("books","failed"), ("books","completed")] {
-            rpc.notification("item/completed", &json!({"threadId":thread,"item":{
+            rpc.notification("item/completed", &json!({"threadId":thread,"turnId":"active","item":{
                 "type":"fileChange","changes":[{"path":"orders.rs"}],"status":status}}));
             assert_eq!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::FilesChanged))),
                 thread == "books" && status == "completed");
         }
-        rpc.notification("item/completed", &json!({"threadId":"books","item":{
+        rpc.notification("item/completed", &json!({"threadId":"books","turnId":"active","item":{
             "id":"test","type":"commandExecution","command":"cargo test","status":"completed","exitCode":0}}));
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::CommandEnd {overlapped_edit:true,..}))));
         assert!(matches!(events.try_recv(), Ok(RunMsg::Event(StreamEvent::ToolFinished {id, outcome:crate::stream::ToolOutcome::Ended})) if id=="test"));
@@ -1619,8 +1936,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("books.txt");
         std::fs::write(&file,"books").unwrap();
-        let mut turn = Turn::default();
-        let request = json!({"kind":"other","status":"pending","toolCallId":"a",
+        let mut turn = Turn { session: "books".into(), ..Turn::default() };
+        let request = json!({"kind":"other","status":"pending","toolCallId":"a","title":dir.path(),
             "rawInput":{"filepath":file,"parentDir":dir.path()},"locations":[{"path":file}]});
         assert_eq!(repeatable_read(&request),file.to_str());
         assert!(resolve_read(file.to_str().unwrap()).is_some());
@@ -1634,15 +1951,168 @@ mod tests {
         let mut command = request.clone();
         command["rawInput"]["command"]=json!("test");
         assert!(repeatable_read(&command).is_none());
-        let mut call = json!({"toolCallId":"a","kind":"read","title":"read","status":"pending","sessionUpdate":"tool_call"});
-        turn.acp_command(&call);
-        assert!(turn.pending_reads.contains("a"));
-        call["kind"]=json!("edit");
-        turn.acp_command(&call);
-        assert!(!turn.pending_reads.contains("a"));
+        let mut call = json!({"sessionId":"books","update":{
+            "toolCallId":"a","kind":"read","title":"read","status":"pending","sessionUpdate":"tool_call"}});
+        turn.observe_acp_tool(&call);
+        assert!(turn.acp_pending.contains_key("a"));
+        call["update"]["kind"]=json!("edit");
+        turn.observe_acp_tool(&call);
+        assert!(turn.take_acp_intent(&json!({"sessionId":"books","toolCall":request})).is_none());
         let mut forged = request;
         forged["belphRepeatRead"]=json!("forged");
         assert!(acp_input(&forged,dir.path()).get("belphRepeatRead").is_none());
+    }
+
+    fn acp_external_request(path: &std::path::Path, directory: bool) -> Value {
+        let parent = if directory { path } else { path.parent().unwrap() };
+        let mut locations = vec![json!({"path":path})];
+        if !directory { locations.push(json!({"path":parent})); }
+        json!({"sessionId":"books","toolCall":{"kind":"other","title":parent,"status":"pending","toolCallId":"a",
+            "rawInput":{"filepath":path,"parentDir":parent},"locations":locations}})
+    }
+
+    fn acp_start(kind: &str, title: &str) -> Value {
+        json!({"sessionId":"books","update":{"sessionUpdate":"tool_call","kind":kind,"title":title,
+            "status":"pending","toolCallId":"a","rawInput":{},"locations":[]}})
+    }
+
+    #[test]
+    fn acp_external_permission_matches_only_the_live_tool_before_or_after_input() {
+        use OpenCodeIntent::*;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("books.txt");
+        for (kind, title, intent, folder, raw) in [
+            ("read","read",Read,false,json!({"filePath":file,"offset":0,"limit":12})),
+            ("read","read",Read,true,json!({"filePath":dir.path()})),
+            ("edit","edit",Edit,false,json!({"filePath":file,"oldString":"1","newString":"2","replaceAll":true})),
+            ("edit","write",Write,false,json!({"filePath":file,"content":"冊数"})),
+            ("search","glob",Glob,true,json!({"path":dir.path(),"pattern":"*.txt"})),
+            ("search","grep",Grep,true,json!({"path":dir.path(),"pattern":"冊数","include":"*.txt"})),
+            ("search","grep",Grep,false,json!({"path":file,"pattern":"冊数"})),
+        ] {
+            let path = if folder { dir.path() } else { &file };
+            let request = acp_external_request(path, folder);
+            for early in [false,true] {
+                let mut turn = Turn { session:"books".into(), ..Turn::default() };
+                let mut notice = acp_start(kind,title);
+                turn.observe_acp_tool(&notice);
+                notice["update"]["sessionUpdate"] = json!("tool_call_update");
+                notice["update"]["status"] = json!("in_progress");
+                notice["update"]["rawInput"] = raw.clone();
+                notice["update"]["locations"] = json!([{"path":path}]);
+                if early { turn.observe_acp_tool(&notice); }
+                assert_eq!(turn.take_acp_intent(&request),Some(intent),"{title} early={early}");
+                if folder { assert!(repeatable_read(&request["toolCall"]).is_none()); }
+                turn.observe_acp_tool(&notice);
+                turn.observe_acp_tool(&acp_start("read","read"));
+                assert!(turn.take_acp_intent(&request).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn acp_parallel_read_and_write_of_the_same_file_use_their_own_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("books.txt");
+        let mut turn = Turn { session:"books".into(), ..Turn::default() };
+        let mut write = acp_start("edit","write");
+        write["update"]["toolCallId"] = json!("b");
+        turn.observe_acp_tool(&acp_start("read","read"));
+        turn.observe_acp_tool(&write);
+        let mut permission = acp_external_request(&file,false);
+        permission["toolCall"]["toolCallId"] = json!("b");
+        assert_eq!(turn.take_acp_intent(&permission),Some(OpenCodeIntent::Write));
+        permission["toolCall"]["toolCallId"] = json!("a");
+        assert_eq!(turn.take_acp_intent(&permission),Some(OpenCodeIntent::Read));
+    }
+
+    #[test]
+    fn acp_conflicting_progress_or_reused_id_never_recovers_a_pending_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("books.txt");
+        let other = dir.path().join("orders.txt");
+        let request = acp_external_request(&file,false);
+        let start = acp_start("read","read");
+        let progress = json!({"sessionId":"books","update":{"toolCallId":"a","kind":"read","title":"read",
+            "sessionUpdate":"tool_call_update","status":"in_progress","rawInput":{"filePath":file}}});
+        for (field,value) in [
+            ("kind",json!("edit")), ("kind",Value::Null), ("title",json!("write")),
+            ("status",json!("failed")), ("status",json!("completed")), ("status",json!("cancelled")),
+            ("status",json!("unknown")), ("_meta",json!({"opencode/child-session":"child"})),
+            ("rawInput",json!({"filePath":other})), ("locations",json!([{"path":other}])),
+            ("rawInput",json!({"filePath":file,"command":"pwd"})), ("rawInput",json!({"filePath":file,"content":"x"})),
+            ("rawInput",json!({"filePath":file,"limit":"1"})), ("rawInput",Value::Null),
+            ("belphApproval",json!({"intent":"read"})),
+        ] {
+            let mut turn = Turn { session:"books".into(), ..Turn::default() };
+            turn.observe_acp_tool(&start);
+            turn.observe_acp_tool(&progress);
+            let mut conflict = progress.clone();
+            conflict["update"][field] = value;
+            turn.observe_acp_tool(&conflict);
+            assert!(turn.acp_pending.is_empty(),"{conflict}");
+            turn.observe_acp_tool(&progress);
+            turn.observe_acp_tool(&start);
+            assert!(turn.take_acp_intent(&request).is_none(),"{conflict}");
+        }
+        let mut turn = Turn { session:"books".into(), ..Turn::default() };
+        turn.observe_acp_tool(&start);
+        turn.observe_acp_tool(&progress);
+        assert!(turn.take_acp_intent(&acp_external_request(&other,false)).is_none());
+        assert!(turn.take_acp_intent(&request).is_none());
+    }
+
+    #[test]
+    fn acp_external_permission_rejects_unknown_child_stale_or_forged_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("books.txt");
+        let request = acp_external_request(&file,false);
+        let start = acp_start("read","read");
+        let matches = |update:&Value, permission:&Value| {
+            let mut turn = Turn { session:"books".into(), ..Turn::default() };
+            turn.observe_acp_tool(update);
+            turn.take_acp_intent(permission)
+        };
+        for (key,value) in [
+            ("sessionId",json!("other")), ("_meta",json!({"opencode/child-session":"child"})),
+        ] {
+            let mut notice = start.clone();
+            notice[key] = value.clone();
+            assert!(matches(&notice,&request).is_none());
+            let mut permission = request.clone();
+            permission[key] = value;
+            assert!(matches(&start,&permission).is_none());
+        }
+        for (key,value) in [
+            ("toolCallId",json!("b")), ("kind",json!("edit")), ("title",json!("Read")), ("status",json!("completed")),
+            ("_meta",json!({"opencode/child-session":"child"})), ("rawInput",json!({"command":"pwd"})),
+            ("rawInput",json!({"filePath":dir.path().join("prices.txt")})),
+        ] {
+            let mut notice = start.clone();
+            notice["update"][key] = value;
+            assert!(matches(&notice,&request).is_none(),"{notice}");
+        }
+        for (key,value) in [
+            ("_meta",json!({})), ("kind",json!("read")), ("title",json!("read")), ("status",json!("completed")),
+            ("belphApproval",json!({"intent":"read"})), ("belphRepeatRead",json!(file)),
+            ("locations",json!([{"path":file},{"path":file}])), ("locations",json!([{"path":dir.path()}])),
+            ("locations",json!([{"path":file,"command":"pwd"}])),
+            ("rawInput",json!({"filepath":file,"parentDir":dir.path(),"command":"pwd"})),
+        ] {
+            let mut permission = request.clone();
+            permission["toolCall"][key] = value;
+            assert!(matches(&start,&permission).is_none(),"{permission}");
+        }
+        let folder = acp_external_request(dir.path(),true);
+        assert!(matches(&acp_start("edit","edit"),&folder).is_none());
+        assert!(matches(&acp_start("edit","write"),&folder).is_none());
+        assert!(matches(&acp_start("search","glob"),&request).is_none());
+        let mut turn = Turn { session:"books".into(), ..Turn::default() };
+        turn.observe_acp_tool(&start);
+        let mut next = Turn { session:turn.session, ..Turn::default() };
+        assert!(next.take_acp_intent(&request).is_none());
+        next.observe_acp_tool(&start);
+        assert!(next.take_acp_intent(&request).is_none());
     }
 
     #[test]
@@ -1656,6 +2126,7 @@ mod tests {
         for raw in [
             json!({"filepath": book,"parentDir": sibling}),
             json!({"directories":[cwd,sibling],"command":"list"}),
+            json!({"directories":[cwd],"patterns":[sibling.join("*")],"command":"list"}),
         ] {
             let input = acp_input(&json!({"rawInput":raw,"belphWorkspace":{"relation":"inside"}}), &cwd);
             assert_eq!(input["belphWorkspace"]["relation"], "outside");
@@ -1717,12 +2188,17 @@ mod tests {
     fn opencode_free_limit_finishes_a_stalled_acp_turn() {
         let line = r#"level=ERROR message="stream error" error.error="AI_APICallError: Free usage limit reached.""#;
         let mut rate_errors = 0;
-        assert!(opencode_terminal_error(line, &mut rate_errors).is_some());
+        let free = opencode_terminal_error(line, &mut rate_errors).unwrap();
+        assert!(!crate::orchestrator::provider_throttled(free));
+        assert!(!crate::orchestrator::is_transient(free));
         assert!(opencode_terminal_error("Free usage limit reached", &mut rate_errors).is_none());
         let retry = r#"message="stream error" error.error="This model is temporarily rate-limited upstream.""#;
         assert!(opencode_terminal_error(retry, &mut rate_errors).is_none());
         assert!(opencode_terminal_error(retry, &mut rate_errors).is_none());
-        assert!(opencode_terminal_error(retry, &mut rate_errors).is_some());
+        let limit = opencode_terminal_error(retry, &mut rate_errors).unwrap();
+        assert!(crate::orchestrator::provider_throttled(limit));
+        assert!(crate::orchestrator::is_transient(limit));
+        assert!(!crate::orchestrator::provider_throttled(&format!("billing: {limit}")));
     }
 
     async fn wait_until_idle(core: &SharedCore, task_id: Option<i64>) {

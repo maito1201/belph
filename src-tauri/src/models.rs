@@ -335,12 +335,49 @@ pub struct NewTask {
     pub plan: Option<Vec<PhaseRule>>,
 }
 
+/// 推進役からの指示は、判断した時点の版と一緒に渡す。先着した別の指示を上書きしない。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkPush {
+    pub version: String,
+    pub worker: &'static str,
+    pub instructions: String,
+}
+
+/// 本人が入力欄に戻した指示と、返信先に選んだ返答。本文からは推測しない。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageOrigin {
+    pub restored_from: Option<i64>,
+    pub quoted_reply_id: Option<i64>,
+}
+
+/// 改善点を選ぶ依頼の進行。報告の受理と同じ取引で記録・照合する。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImprovementReview {
+    Requested(i64),
+    Selected(String),
+    RuledOut(String),
+    Verified(i64),
+}
+
+/// 提供元からの実測。更新時刻が不明な場合も、推定の有効期限とは区別する。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProviderLimit {
+    pub provider: AgentProvider,
+    pub usage: f64,
+    pub reset_at: Option<i64>,
+}
+
 /// タスク更新の入力。None は変更しない。
 /// 文字列の Option フィールド（blocker / needs / result / sourceUrl / cwd / sessionId / due）は
 /// Some("") を渡すと NULL に戻す。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskPatch {
+    #[serde(skip)]
+    pub improvement: Option<ImprovementReview>,
+    #[serde(skip)]
+    pub message_origin: MessageOrigin,
     /// 人が画面で確認した検品の版。手動のマージ可判定と同じ取引で照合する。
     #[serde(skip)]
     pub expected_review: Option<ExpectedReview>,
@@ -348,17 +385,45 @@ pub struct TaskPatch {
     #[serde(skip)]
     pub handoff_from: Option<String>,
     #[serde(skip)]
+    pub push_work: Option<WorkPush>,
+    /// 計画役が読んだ新着の版。計画の確定・本人への質問の直前に照合する。
+    #[serde(skip)]
+    pub planning_from: Option<String>,
+    #[serde(skip)]
     pub reset_worker_steps: bool,
+    /// 予約から始めた1回だけの実行。通常の進捗報告では書き換えない。
+    #[serde(skip)]
+    pub resume_once: bool,
+    /// 差し戻された完了報告の照合中。予約からの再開とは別に扱う。
+    #[serde(skip)]
+    pub(crate) running_review: bool,
+    /// この実行で観測した利用枠。停止の記録と同時に保存する。
+    #[serde(skip)]
+    pub(crate) stopped_limit: Option<ProviderLimit>,
+    /// 本人が停止中の仕事を追加文なしで再開したときだけ、開始と同時に1操作を記録する。
+    #[serde(skip)]
+    pub manual_resume: bool,
+    /// 実行中の自動再開だけ、差し戻された質問と本人の回答の対応を保持する。
+    #[serde(skip)]
+    pub keep_pending_answer: bool,
     #[serde(skip)]
     pub pstack_active: Option<bool>,
     #[serde(skip)]
     pub pstack_via_mcp: bool,
     #[serde(skip)]
     pub worker_report: bool,
+    /// 完了報告を受け付ける実行側だけが指定する。入力や履歴からは補わない。
+    #[serde(skip)]
+    pub(crate) completed_feedback: Option<CompletedFeedback>,
     #[serde(skip)]
     pub brief_history: Option<(String, Option<serde_json::Value>)>,
     #[serde(skip)]
     pub continued_answer_id: Option<i64>,
+    #[serde(skip)]
+    pub received_answer_id: Option<i64>,
+    /// 画面で確認した質問・本人の返事・その時点の判断材料を、実行再開と同時に保存する。
+    #[serde(skip)]
+    pub direct_answer: Option<(String, String, Option<String>)>,
     #[serde(skip)]
     pub reviewed_operation_ids: Vec<i64>,
     #[serde(skip)]
@@ -393,6 +458,22 @@ pub struct TaskPatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectDecision {
+    pub answer_id: i64,
+    pub at: String,
+    pub question: String,
+    pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_report: Option<serde_json::Value>,
+    /// 回答後の最初の報告と、実行役が回答番号を明示した受信確認は別の事実。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_report_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewedAnswer {
     pub id: i64,
     pub at: String,
@@ -407,6 +488,18 @@ pub struct ReviewedAnswer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskEvent {
+    /// チケットの履歴画面にだけ添える申請。入力は表示対象を識別する項目に絞る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+    /// false は受付、true は本人の判断（実行結果とは別）。旧版では対応が不明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_decision: Option<bool>,
+    /// 却下は確定済み。実行役への伝言だけが送達確認の対象。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_approval_feedback: bool,
+    /// 送信の成功応答か、同じ実行から当該番号の受領報告があった伝言だけ。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feedback_sent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_progress: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -931,6 +1024,24 @@ pub struct StartupWait {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResumeWaitCause {
+    Capacity,
+    Limit,
+    Setup,
+    Workspace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeWait {
+    pub at: String,
+    pub cause: ResumeWaitCause,
+    /// 再起動前の観測は予約単位。現在の提供元全体の使用率には復元しない。
+    #[serde(default, rename = "resetAt", skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<i64>,
+}
+
 /// 秘書・収集の実行状態（ミニ表示の吹き出しに使う）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -948,10 +1059,25 @@ pub struct EngineState {
     /// 次の一手を判断中のノード → 渡したチケットとその時点の更新日時。判断後・改訂後の質問には適用しない。
     #[serde(default)]
     pub assessing: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
-    /// Claude の5時間枠の使用率 0.0-1.0（不明なら None）
+    /// 選択中の提供元の5時間枠の使用率 0.0-1.0（不明なら None）
     pub rate_limit_utilization: Option<f64>,
-    /// 5時間枠の観測値の有効期限（Unix 秒）
+    /// 使用率の観測値の有効期限（Unix 秒）。提供元の通知がなければ観測から5時間。
     pub rate_limit_expires_at: Option<i64>,
+    /// 推定した有効期限を、提供元が知らせた更新時刻と取り違えない。
+    #[serde(skip)]
+    pub(crate) rate_limit_reset_known: bool,
+    /// 設定を切り替える直前の利用枠を、別の提供元でまとめて予約しない。
+    #[serde(skip)]
+    pub(crate) rate_limit_provider: Option<AgentProvider>,
+    /// 再開の上限に達し、提供元から更新時刻が届いているときの再判定時刻（Unix 秒）。
+    #[serde(default)]
+    pub resume_at_limit: Option<i64>,
+    /// 上限に達しているが更新時刻が不明のため、予約を案内できない。
+    #[serde(default)]
+    pub resume_at_limit_unknown: bool,
+    /// 本人の予約時刻に達したが、直近の判定ではまだ起動できなかった理由。
+    #[serde(default)]
+    pub resume_waits: std::collections::BTreeMap<i64, ResumeWait>,
     /// 直近の実行条件の判定で、着手できなかったチケットとその理由
     #[serde(default)]
     pub worker_waits: std::collections::BTreeMap<i64, String>,
@@ -989,6 +1115,9 @@ pub struct TaskEffort {
     pub repeat_reads: i64,
     pub revoked_reads: i64,
     pub manual: i64,
+    pub manual_resumes: i64,
+    pub resume_schedules: i64,
+    pub resume_cancellations: i64,
     pub unsent: i64,
     pub handoffs: i64,
     pub retries: i64,
@@ -1325,6 +1454,7 @@ pub enum StepStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnreadReplies {
+    pub ids: Vec<i64>,
     pub first_id: i64,
     pub last_id: i64,
     pub count: i64,
@@ -1395,10 +1525,74 @@ pub struct OperationIssue {
     pub outcome: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImprovementFinding {
+    pub id: i64,
+    pub selected: bool,
+    pub candidate: String,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BasisVersion {
+    Denial,
+    Report,
+    Both,
+    Neither,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportBasis {
+    pub line: u32,
+    pub version: BasisVersion,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rechecked: bool,
+}
+
+impl CompletedFeedback {
+    pub(crate) fn needs_review(&self) -> bool {
+        self.comparison == FileComparison::Changed || self.unresolved_read
+    }
+}
+
+/// 却下時と完了報告時の比較。同じ内容でも途中の操作は保証しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileComparison {
+    Same,
+    Changed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedFeedback {
+    /// 実行役が根拠に挙げた読み取りと本文が一致した時点。数値や解釈の検証ではない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<ReportBasis>,
+    /// 読み直しを返したが、再提出時の本文との一致が確認できなかった。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved_read: bool,
+    pub id: i64,
+    pub comparison: FileComparison,
+    /// 本人がこの不一致を確認した。通知の既読や修正済みとは別。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
+    /// 最初に内容が異なる物理行。表計算上のレコード番号ではない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_difference: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
 /// 実行役への内部プロンプトを含めず、待機の根拠だけをボードに渡す。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardTask {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub improvement_finding: Option<ImprovementFinding>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_progress: std::collections::BTreeMap<i64, i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1436,12 +1630,28 @@ pub struct BoardTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_answer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_answered_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_decision: Option<DirectDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_context: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_replies: Option<UnreadReplies>,
     pub awaiting_replies: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instruction_queue: Vec<InstructionStatus>,
+    /// 通常の指示も含めて一番新しい指示が、送信済みの却下時の伝言だった場合だけ。
+    #[serde(skip)]
+    pub(crate) latest_feedback: Option<i64>,
+    /// 直近の却下時の伝言が現在の実行で送信済みとなり、その後の進捗がまだない場合。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_feedback_id: Option<i64>,
+    /// 送信後の報告を受理した後はこちらだけを履歴への手掛かりとして返す。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_feedback_id: Option<i64>,
+    /// 受理した完了報告と同じ実行で送信を確認した指示だけ。MCP の Task には含めない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) completed_feedback: Option<CompletedFeedback>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub observed_checks: Vec<crate::observed::Check>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1452,6 +1662,22 @@ pub struct BoardTask {
     pub task: Task,
     pub queued: bool,
     pub retry_at: Option<String>,
+    /// 本人が指定した1回限りの再開。自走の再試行とは別に扱う。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_once_at: Option<String>,
+    /// 予約前の停止時に確認した利用枠。現在の観測がない時だけ個別の判断に使う。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_limit_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resume_limit_at_unknown: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_schedule_resume: bool,
+    /// 一括で新規予約できる案件。自動実行と提供元の最新の更新時刻は別途照合する。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_schedule_resumes_once: bool,
+    /// アプリ終了で中断した1回限りの実行。再開には本人の操作が必要。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted_once: bool,
     pub watch: Option<Watch>,
     pub watch_sample: Option<WatchSample>,
 }
@@ -1591,6 +1817,9 @@ pub struct TaskDiff {
     pub state: DiffState,
     pub message: Option<String>,
     pub repo_root: Option<String>,
+    /// コメント送信時に着手時・現在のツリーと記録先を再照合する。保存済みの差分は対象外。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_version: Option<String>,
     /// 実行中のチケットで、今の作業ツリーとの差を返したもの
     pub live: bool,
     /// 同じ作業ツリーを別のチケットも記録していて、変更の帰属を区別できない
