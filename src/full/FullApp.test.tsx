@@ -3983,6 +3983,8 @@ describe("アシスタントのチャット", () => {
       ...demoSnapshot().engine,
       secretaryBusy: true,
     });
+    await waitFor(() => expect(document.querySelector(".has-composer")).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "アシスタント" }));
     expect(await screen.findByLabelText("アシスタントが入力中")).toBeInTheDocument();
     client.emit("chat-stream", { text: "確認してみますね" });
     expect(await screen.findByText("確認してみますね")).toBeInTheDocument();

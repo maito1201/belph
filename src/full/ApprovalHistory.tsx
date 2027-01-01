@@ -24,6 +24,17 @@ export function revealHistory(panel: HTMLDetailsElement) {
   if (preview.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom) {
     panel.scrollIntoView?.({ block: "start", inline: "nearest" });
   }
+  // 末尾では移動が止まり、ひとつ上の見出しが途中で切れることがある。
+  // 開いた内容が収まる範囲だけ戻し、見出しの先頭に揃える。
+  const frame = body.getBoundingClientRect();
+  for (const summary of body.querySelectorAll(".drawer-more > summary")) {
+    const rect = summary.getBoundingClientRect();
+    if (rect.top < frame.top && rect.bottom > frame.top) {
+      const shift = Math.ceil(frame.top - rect.top);
+      if (preview.getBoundingClientRect().bottom + shift <= frame.bottom) body.scrollTop -= shift;
+      break;
+    }
+  }
 }
 
 export function ApprovalHistory({ approval, decision, text }: { approval: Approval; decision: boolean; text: string }) {

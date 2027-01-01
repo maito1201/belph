@@ -10,8 +10,8 @@ function position(left: number, top = 0, height = 60) {
   };
 }
 
-function board(mode = "has-composer") {
-  render(<div className={mode}>
+function board(mode = "has-composer", view = "board") {
+  render(<div className={mode} data-view={view}>
     <div className="board-content" onKeyDown={moveAcrossBoard}>
       <div className="attention-list">
         <div className="bcol" ref={position(0)}>
@@ -71,8 +71,16 @@ it("上下キー、修飾キー、変換中、選択欄の操作を奪わない"
   expect(checkbox).toHaveFocus();
 });
 
-it("詳細を開いた後の左側の一覧では列を横断しない", () => {
+it("詳細を開いたままでも隣の状態のカードへ移れる", () => {
   board("has-ticket");
+  const ticket = screen.getByText("発注");
+  ticket.focus();
+  expect(fireEvent.keyDown(ticket, {key:"ArrowLeft"})).toBe(false);
+  expect(screen.getByText("返品の扱い")).toHaveFocus();
+});
+
+it("他画面の詳細では列を横断しない", () => {
+  board("has-ticket", "dev");
   const ticket = screen.getByText("発注");
   ticket.focus();
   expect(fireEvent.keyDown(ticket, {key:"ArrowLeft"})).toBe(true);

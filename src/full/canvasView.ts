@@ -17,11 +17,36 @@ export const ZOOM_MAX = 2;
 const clampZoom = (z: number) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
 /** 全体を出す時に、図の周りに空ける幅（画面の px） */
 const PAD = 32;
+export const FIT_PAD = 8;
+// 自動表示で文字を補正できる範囲。手動ズームの下限とは別。
+export const MIN_AUTO_ZOOM = 0.76;
 
 /** 図の全体が枠の中央に収まる見え方。小さい図を等倍より大きくはしない */
-export function fitView(box: Rect, area: Size): View {
-  const z = clampZoom(Math.min(1, (area.w - PAD * 2) / box.w, (area.h - PAD * 2) / box.h));
+export function fitView(box: Rect, area: Size, padding = PAD): View {
+  const z = clampZoom(Math.min(1, (area.w - padding * 2) / box.w, (area.h - padding * 2) / box.h));
   return { x: (area.w - box.w * z) / 2 - box.x * z, y: (area.h - box.h * z) / 2 - box.y * z, z };
+}
+
+// 全体表示では、文字を縮める前に列内の縦の余白を使う。保存座標・順序は変えない。
+export function fitRows(rows: (Rect & { id: string })[], height: number) {
+  const offsets = new Map<string, number>();
+  const top = Math.min(...rows.map(r => r.y));
+  const span = Math.max(...rows.map(r => r.y + r.h)) - top;
+  if (span <= height) return offsets;
+
+  const placed: Rect[] = [];
+  const sorted = [...rows].sort((a, b) => a.y - b.y);
+  for (const row of sorted) {
+    const below = placed.filter(p => p.x < row.x + row.w && p.x + p.w > row.x);
+    const y = Math.max(top, ...below.map(p => p.y + p.h + 10));
+    placed.push({ ...row, y });
+  }
+  const packed = Math.max(...placed.map(p => p.y + p.h)) - top;
+  if (packed >= span) return offsets;
+  // 元の余白を収まる範囲で均等に残す。
+  const fraction = Math.min(1, (span - height) / (span - packed));
+  sorted.forEach((row, i) => offsets.set(row.id, (placed[i].y - row.y) * fraction));
+  return offsets;
 }
 
 /** 枠の中の点 at に見えている所を動かさずに、factor 倍する */
@@ -84,13 +109,21 @@ export function useCanvasView(areaRef: RefObject<HTMLElement | null>) {
 
   /** box の全体を出す。出した見え方を返す（枠の大きさがまだ無ければ null） */
   const fit = useCallback(
-    (box: Rect, readable = false): View | null => {
+    (box: Rect, readable = false, focus?: Rect, explicit = false): View | null => {
       const el = areaRef.current;
       if (!el?.clientWidth) return null;
-      const all = fitView(box, sizeOf(el));
-      // 階層内の長い工程名を縮小しない。図が大きい時は通常倍率でスクロールできるようにする。
-      const v = readable && all.z < 1 ? { x: PAD, y: PAD, z: 1, scrollable: true } : all;
-      if (!v.scrollable) el.scrollLeft = el.scrollTop = 0;
+      const area = sizeOf(el);
+      const all = fitView(box, area);
+      const fitted = all.z >= 0.85 ? all : fitView(box, area, FIT_PAD);
+      const v: View = readable || (!explicit && fitted.z + 1e-6 < MIN_AUTO_ZOOM)
+        ? { x: PAD, y: PAD, z: 1, scrollable: true }
+        : fitted;
+      el.scrollLeft = el.scrollTop = 0;
+      if (v.scrollable && focus) {
+        const offset = revealView(v, focus, area);
+        el.scrollLeft = v.x - offset.x;
+        el.scrollTop = v.y - offset.y;
+      }
       setView(v);
       return v;
     },

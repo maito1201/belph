@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, CornerDownRight } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { AutomationRun, Workflow } from "../api/types";
 import { elapsed, formatElapsed, lineOf, RUN_LABEL, shortName, stepText, stopsOf, type Line, type Stop } from "./runs";
 import { reducedMotion } from "./onboarding/viewTransition";
@@ -65,6 +65,7 @@ export default function RunLog({ list, wf, specs, level, name, autopilot, error,
           <ChevronDown width={14} height={14} aria-hidden="true" />
           実行ログ
         </button>
+        <span key={level} className="rl-scope">{name}</span>
         {list.length > 0 && <span className="rl-cap num">{list.length}件</span>}
         <span className="rl-sum" role="status">
           {running > 0 ? (
@@ -77,7 +78,7 @@ export default function RunLog({ list, wf, specs, level, name, autopilot, error,
       </header>
       {open && (
         <ol className="rl-list" key={level} onPointerLeave={() => onHover(null)}>
-          {list.map((run) => {
+          {list.map((run, index) => {
             const stops = stopsOf(run, wf, specs, level);
             const line = lineOf(run, stops.flatMap((s) => s.steps));
             const isOpen = selected === run.id;
@@ -88,7 +89,7 @@ export default function RunLog({ list, wf, specs, level, name, autopilot, error,
             const inHistory = isOpen && run.acts.length > 0 && run.acts[run.acts.length - 1].text === line.text;
             const summary = !inHistory && line.text !== RUN_LABEL[state] && line.text !== line.title ? line.text : "";
             return (
-              <li key={run.id} className={`rl-item is-${state}${isOpen ? " is-open" : ""}`} onPointerMove={() => onHover(run)}>
+              <li key={run.id} style={{ "--i": Math.min(index, 12) } as CSSProperties} className={`rl-item is-${state}${isOpen ? " is-open" : ""}`} onPointerMove={() => onHover(run)}>
                 <div className="rl-grow">
                   <button type="button" className="rl-row" aria-expanded={isOpen} onClick={() => onSelect(isOpen ? null : run)}>
                     <span className="rl-mark">
@@ -97,7 +98,7 @@ export default function RunLog({ list, wf, specs, level, name, autopilot, error,
                     </span>
                     <span className="rl-what">
                       <b>{line.title}</b>
-                      {summary && <span className="rl-text">{summary}</span>}
+                      {summary && <span key={state === "running" ? summary : ""} className="rl-text">{summary}</span>}
                       {line.items.length > 0 && <span className="rl-items">{line.items.join("、")}</span>}
                     </span>
                     <time className="rl-time num" dateTime={run.lastAt}>

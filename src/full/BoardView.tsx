@@ -70,7 +70,7 @@ interface PendingOrder {
 /** タスクボード。左端は本人の判断。他の列は進行状況別。列の中はタスクをドラッグで並べ替えられる */
 export default function BoardView({ selectedId, snapshot, checks, client, onOpenTask, boardActions }: BoardViewProps) {
   const [closedView, setClosedView] = useState<"all" | "collapsed">();
-  const [last, setLast] = useState<{ selected?: number; closed?: number; nearby?: boolean }>({});
+  const [lastClosedId, setLastClosedId] = useState<number>();
   const content = useRef<HTMLDivElement>(null);
   useBoardViewport(content);
   const resuming = useRef<{id:number; ids:number[]; button:HTMLButtonElement; from:ReturnType<typeof resumeOrigins>} | null>(null);
@@ -119,20 +119,15 @@ export default function BoardView({ selectedId, snapshot, checks, client, onOpen
   const attentionCount = standalone.length + requests.length + delivery.length + actionable.length + reviews.length;
   const activeCount = snapshot.tasks.length - board.closed.length;
   const compact = activeCount <= 3 && requests.length + standalone.length <= 3;
-  // 詳細を開いたまま完了欄へ移った一件は、残る要対応のすぐ下に置く。
-  // 既に完了欄を開いていた場合は元の並びを守り、詳細を閉じても戻り先は残す。
-  const selectedClosed = board.closed.find(t => t.id === (selectedId ?? last.closed));
-  const nearby = selectedClosed?.status === "done" && selectedId != null && last.selected === selectedId &&
-    (last.closed == null ? closedView !== "all" : last.nearby);
-  if (last.selected !== selectedId || last.closed !== selectedClosed?.id)
-    setLast({ selected: selectedId, closed: selectedClosed?.id, nearby });
+  // 詳細を開閉しても完了列の場所と、直前に選んだ一枚を保つ。
+  const selectedClosed = board.closed.find(t => t.id === (selectedId ?? lastClosedId));
+  if (lastClosedId !== selectedClosed?.id) setLastClosedId(selectedClosed?.id);
   const preview = !closedView && compact;
-  const showClosed = closedView === "all" || !!selectedClosed || (preview && !selectedId && board.closed.length > 0);
-  // 「残り」を展開しても、今確認した行の上に別の完了を挿入しない。
-  const completed = nearby ? [selectedClosed, ...board.closed.filter(t => t !== selectedClosed)] : board.closed;
-  const first = completed.slice(0, preview ? 3 : 1);
-  const closed = closedView === "all" ? completed :
+  const showClosed = closedView === "all" || !!selectedClosed || (preview && board.closed.length > 0);
+  const first = board.closed.slice(0, preview ? 3 : 1);
+  const closed = closedView === "all" ? board.closed :
     selectedClosed && !first.includes(selectedClosed) ? [...first.slice(0, -1), selectedClosed] : first;
+  const hasWork = !!(snapshot.tasks.length || attentionCount);
   // 一覧から直接再開した時も、他の行へ移った利用者のフォーカスは奪わない。
   useLayoutEffect(() => {
     const origin = resuming.current;
@@ -226,7 +221,7 @@ export default function BoardView({ selectedId, snapshot, checks, client, onOpen
       title="完了"
       count={board.closed.length}
       onToggle={selectedClosed && selectedId ? undefined : () => {
-        setLast({});
+        setLastClosedId(undefined);
         setClosedView("collapsed");
       }}
       expanded
@@ -267,12 +262,17 @@ export default function BoardView({ selectedId, snapshot, checks, client, onOpen
           並べ替えに失敗しました: {moveError}
         </p>
       )}
-      <div className="board-content" ref={content} data-work={!!(snapshot.tasks.length || attentionCount) || undefined}
+      <div className="board-content" ref={content} data-work={hasWork || undefined}
         onKeyDown={(e) => {
           moveAcrossBoard(e);
+          if (e.key === "Home" && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey &&
+              (e.target as HTMLElement).matches("[data-ticket]")) {
+            e.preventDefault();
+            e.currentTarget.querySelector<HTMLButtonElement>(".bcol [data-ticket]")?.focus();
+            return;
+          }
           if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
               (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
-          // 詳細を開くと縦一列になる。並べ替え・更新後も目の前の仕事の順を使う。
           const rows = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(".bcol [data-ticket]"));
           const index = rows.findIndex(row => row === e.target);
           if (index < 0) return;
@@ -312,10 +312,11 @@ export default function BoardView({ selectedId, snapshot, checks, client, onOpen
         }>
           {!snapshot.tasks.length && !attentionCount && <p className="board-empty">現在のチケットはありません。</p>}
           <div className="bcols">
-            {nearby && done}
-            {!!snapshot.tasks.length && !board.todo.length && <EmptyLane status="todo" title="新着" />}
-            {!!snapshot.tasks.length && !board.running.length && !handling.length && <EmptyLane status="running" title="実行中" />}
-            {!!snapshot.tasks.length && !board.closed.length && <EmptyLane status="done" title="完了" />}
+            {hasWork && !attentionCount && <EmptyLane status="needs_you" title="要対応" />}
+            {hasWork && !columns.blocked.length && <EmptyLane status="blocked" title="ブロック" />}
+            {hasWork && !board.todo.length && <EmptyLane status="todo" title="新着" />}
+            {hasWork && !board.running.length && !handling.length && <EmptyLane status="running" title="実行中" />}
+            {hasWork && !board.closed.length && <EmptyLane status="done" title="完了" />}
             <Column status="blocked" title="ブロック" count={columns.blocked.length}>
               {sortable("blocked")}
             </Column>
@@ -330,7 +331,7 @@ export default function BoardView({ selectedId, snapshot, checks, client, onOpen
             <Column status="todo" title="新着" count={board.todo.length}>
               {sortable("todo")}
             </Column>
-            {!nearby && done}
+            {done}
           </div>
         </StatusDigest>
       </div>
@@ -437,7 +438,7 @@ function PausedTicket({resume, ...props}: TicketProps & Required<Pick<SortableNo
   </div>;
 }
 
-// 空の工程も位置を保つ。詳細の隣の切り替え欄と通知の絞り込みには出さない。
+// カードが最後の一枚まで移動しても工程は消さない。
 function EmptyLane({status,title}: {status: TaskStatus; title: string}) {
   return <div className={`lane-empty bcol-${status}`}>
     <h2 className="bcol-head"><StatusIcon status={status} size={14} />

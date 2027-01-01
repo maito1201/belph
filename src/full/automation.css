@@ -686,13 +686,18 @@ button.wf-crumb:hover {
   cursor: default;
 }
 
+/* ファンクションは中に図を持つので、カードを重ねた見た目にする */
 .wf-node.wf-kind-function {
-  border-width: 1px;
-  border-color: var(--line-focus);
+  border-color: color-mix(in srgb, var(--wf-structure) 45%, transparent);
+  border-left-color: var(--wf-structure);
+  box-shadow:
+    var(--shadow-card),
+    4px 4px 0 -1px var(--bg-card),
+    4px 4px 0 0 var(--line-strong);
 }
 
 .wf-node.wf-kind-function.is-selected {
-  border-color: var(--fg-muted);
+  border-color: var(--line-focus);
 }
 
 .wf-node.wf-kind-function .wf-node-title {
@@ -719,26 +724,26 @@ button.wf-crumb:hover {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 2px;
-  padding: 3px 6px;
-  border: 0;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--fg-muted);
+  background: var(--bg-raised);
+  color: var(--fg);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
 
 .wf-enter:hover {
-  background: var(--bg-active);
+  border-color: var(--fg-muted);
   color: var(--fg-strong);
 }
 
 /* ファンクションの入口・出口の名前は、カードの中の点の横に出す */
 .wf-kind-function .wf-port-in-label {
   right: auto;
-  left: 16px;
+  left: 12px;
   max-width: 96px;
   overflow: hidden;
   color: var(--fg-muted);
@@ -749,7 +754,7 @@ button.wf-crumb:hover {
 .wf-port-out-label {
   position: absolute;
   top: 50%;
-  right: 16px;
+  right: 12px;
   max-width: 96px;
   overflow: hidden;
   color: var(--fg-muted);
@@ -804,8 +809,13 @@ button.wf-crumb:hover {
   border-color: var(--fg-muted);
 }
 
+.has-trace .wf-node:not(.on-trace,.is-running) {
+  background-color: var(--bg-app);
+  box-shadow: none;
+}
+
 .has-trace .wf-edge:not(.on-trace) .wf-edge-line {
-  opacity: 0.5;
+  opacity: 0.25;
 }
 
 .has-trace .wf-edge.on-trace .wf-edge-line {
@@ -958,8 +968,71 @@ button.wf-crumb:hover {
   background: currentColor;
 }
 
+/* 動いているノード: 枠を光が回り続ける */
+@property --wf-beam {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.wf-canvas:not(.has-trace) .wf-node.is-running {
+  border-color: rgb(255 255 255 / 0.28);
+}
+
+.wf-node.is-running::before {
+  position: absolute;
+  inset: -2px;
+  border-radius: 9px;
+  padding: 2px;
+  background: conic-gradient(from var(--wf-beam), transparent 0 58%, rgb(255 255 255 / 0.3) 80%, #fff 97%, transparent);
+  content: "";
+  pointer-events: none;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  animation: wf-beam 2.6s linear infinite;
+}
+
+.wf-node.is-running::after {
+  position: absolute;
+  z-index: -1;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow: 0 0 30px 1px rgb(255 255 255 / 0.14);
+  content: "";
+  pointer-events: none;
+  animation: wf-breathe 2.6s ease-in-out infinite;
+}
+
+@keyframes wf-beam {
+  to {
+    --wf-beam: 360deg;
+  }
+}
+
+@keyframes wf-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.wf-node.is-running .wf-live {
+  color: var(--st-running);
+}
+
+/* 今している事の文: 左から右へ光が通る */
+.wf-doing,
 .rl-item.is-running .rl-text {
-  color: var(--fg);
+  background: linear-gradient(100deg, transparent 40%, #fff 50%, transparent 60%) 100% 0 / 250% 100%;
+  background-clip: text;
+  color: rgb(255 255 255 / 0.62);
+  animation: wf-shimmer 2.4s linear infinite;
+}
+
+@keyframes wf-shimmer {
+  to {
+    background-position: -25% 0;
+  }
 }
 
 /* 定期のノード: 次に動くまでの、過ぎた分 */
@@ -1002,81 +1075,18 @@ button.wf-crumb:hover {
     display: none;
   }
 
+  .wf-node.is-running::before,
+  .wf-node.is-running::after,
+  .wf-doing,
+  .rl-item.is-running .rl-text {
+    animation: none;
+  }
   .wf-node, .wf-edge-line, .wf-clock {
     transition: none;
   }
 }
 
-/* 全体図では名前と稼働状態を優先。各ポートの名前は接続先の設定とホバーで読める。 */
-.wf-canvas .wf-port-in-label,
-.wf-canvas .wf-port-out-label,
-.ob-flow .wf-canvas .wf-node-sub {
-  display: none;
-}
-
-.wf-node .wf-enter {
-  margin-left: auto;
-}
-
-.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: calc(3px * var(--inv));
-  padding: 4px 12px;
-}
-
-.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node-title {
-  font-size: calc(14px * var(--inv));
-  margin: 0;
-}
-
-.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-node-head {
-  order: 1;
-}
-
-.wf-canvas[data-zoom]:not([data-zoom="normal"]) :is(.wf-kind, .wf-chip, .wf-node-sub > span),
-.wf-canvas[data-zoom="small"] :is(.wf-node-sub, .wf-node-head) {
-  display: none;
-}
-
-.wf-canvas[data-zoom]:not([data-zoom="normal"]) .wf-live {
-  margin-left: 0;
-  font-size: calc(12px * var(--inv));
-}
-
-.wf-canvas[data-zoom="compact"] .wf-enter {
-  position: absolute;
-  top: 50%;
-  right: 12px;
-  transform: translateY(-50%);
-  font-size: calc(12px * var(--inv));
-  padding: 3px 7px;
-}
-
-.wf-canvas[data-zoom="compact"] .wf-enter svg {
-  display: none;
-}
-
-.wf-canvas[data-zoom="compact"] .wf-node:has(.wf-enter) .wf-node-title {
-  margin-right: calc(36px * var(--inv));
-}
-
-/* 低い倍率で名前が2行になる場合、停止・実行中の表示は残して、通常の時刻を詳細に譲る。 */
-.wf-canvas[data-zoom="compact"] .wf-node[data-long-title]:not(.is-running):not(:has(.wf-log-link)) .wf-node-head {
-  display: none;
-}
-.wf-canvas[data-zoom="compact"] .wf-node[data-long-title] .wf-node-title {
-  font-size: calc(13px * var(--inv));
-  line-height: 1.3;
-}
-.wf-canvas[data-zoom="compact"] .wf-node[data-long-title]:has(.wf-enter) .wf-node-title {
-  margin-right: 0;
-}
-.wf-canvas[data-zoom="compact"] .wf-node[data-long-title] .wf-enter {
-  position: static;
-  transform: none;
-}
+.wf-node .wf-enter { margin-left: auto; }
 
 .wf-close {
   float: right;
@@ -1102,46 +1112,75 @@ button.wf-crumb:hover {
   display: none;
 }
 
-.wf-area .wf-canvas[data-zoom="small"] .wf-node-title {
-  font-size: calc(12px * var(--inv));
-  text-align: center;
+/* ズームでは図を一枚のまま拡大縮小する。ノードの内容と操作は常に同じ。 */
+.wf-canvas[data-level] .wf-node { padding: 5px 7px; }
+.wf-canvas[data-level] .wf-node-head { gap: 3px; letter-spacing: -0.04em; }
+.wf-canvas[data-level] .wf-node-head .wf-kind { min-width: 0; }
+.wf-canvas[data-level] .wf-live { flex: none; white-space: nowrap; gap: 3px; }
+.wf-canvas[data-level] .wf-log-link { padding: 0; }
+.wf-canvas[data-level] :is(.wf-node-sub,.wf-chip,.wf-live,.wf-kind,.wf-port-in-label,.wf-port-out-label,.wf-edge-label) {
+  font-size: max(12px, 11px * var(--read-scale));
 }
-
-/* 全体の工程名を先に読み、その下に時刻か実行結果を置く。 */
-.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 4px;
-  padding-inline: 14px;
+.wf-canvas[data-level] :is(.wf-enter,.wf-log-link) {
+  font-size: calc(12px * var(--read-scale));
+  line-height: 1.2;
 }
-
-.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-node-title {
-  margin: 0;
-  order: -1;
+.wf-canvas[data-level] .wf-chip { padding: 0 3px; line-height: 1.24; }
+.wf-canvas[data-level] .wf-enter { padding: 1px 4px; }
+.wf-canvas[data-level] .wf-node-title {
+  font-size: max(13px, 12px * var(--read-scale));
+  line-height: 1.2;
+  margin-top: 2px;
 }
-
-.wf-canvas[data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-live {
-  margin-left: 0;
+.wf-canvas[data-level] .wf-node-sub { line-height: 1.25; margin-top: 3px; }
+.wf-canvas[data-level=""] .wf-node { padding-block: 7px; }
+.wf-canvas[data-level=""] .wf-kind-function .wf-node-title {
+  margin-right: 59px;
+  line-height: 20px;
 }
-
-.wf-node-head:empty { display: none; }
-
-.wf-canvas[data-level=""][data-zoom="normal"] :is(.wf-kind-schedule, .wf-kind-function) .wf-node-title {
-  font-size: 16px;
-}
-
-.wf-canvas[data-level=""][data-zoom="normal"] .wf-kind-function .wf-node-title {
-  margin-right: 46px;
-}
-
-.wf-canvas[data-level=""][data-zoom="normal"] .wf-kind-function .wf-enter {
+.wf-canvas[data-level=""] .wf-kind-function .wf-enter {
   position: absolute;
-  top: 50%;
-  right: 10px;
-  transform: translateY(-50%);
+  right: 9px;
+  top: 28px;
+}
+.wf-canvas[data-level=""] .wf-node-sub { margin-top: 5px; }
+/* 対向する端子がなければ一行を使う。三つ以上の入口に対する単独の出口は複数行を使える。 */
+.wf-canvas .wf-kind-function .wf-port :is(.wf-port-in-label,.wf-port-out-label)[data-wide] {
+  max-width: 190px;
+  letter-spacing: -0.055em;
+}
+.wf-port-out-label[data-wrap] {
+  width: 86px;
+  white-space: normal;
+  text-align: right;
+  text-wrap: balance;
+  line-height: 1.25;
+  transform: translateY(-8px);
 }
 
-.wf-canvas[data-level=""][data-zoom="compact"] .wf-kind-function .wf-enter {
-  top: 34%;
+/* 階層と操作を一段に置き、縦長の図にも高さを残す。 */
+.wf-main:has(> .wf-crumbs):not(:has(.wf-conflict,.wf-error,.wf-crumbs > :nth-child(4))) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
+.wf-main > .wf-crumbs { grid-area: 1 / 1; padding: 0 6px; }
+.wf-main:has(> .wf-crumbs) > .wf-toolbar { grid-area: 1 / 2 / 2 / -1; }
+.wf-main:has(> .wf-crumbs) > .wf-area { grid-area: 2 / 1 / 3 / -1; }
+/* 閉じていないログは最低二行。図の高さを先に確保し、余りをログに回す。 */
+.wf-main:has(> .wf-crumbs) > .runlog { grid-area: 3 / 1 / 4 / -1; height: clamp(114px, 100vh - 560px, min(29vh, 360px)); }
+.wf-main:has(> .wf-crumbs) > .runlog.is-closed { grid-area: 1 / 3; height: auto; border-bottom: 1px solid var(--line); }
+.wf-main:has(> .wf-crumbs):has(.runlog.is-closed) > .wf-toolbar { grid-column-end: 3; }
+.wf-main:has(> .wf-crumbs) .runlog.is-closed .rl-head { padding-inline: 6px; height: 100%; }
+.wf-canvas[data-level] .wf-kind-stages .wf-node-title { -webkit-line-clamp: 3; line-height: 1.07; }
+.wf-canvas[data-level] .wf-kind-stages { padding-block: 2px; }
+.wf-canvas[data-level] .wf-kind-stages .wf-node-sub { margin-top: 0; }
+.wf-canvas[data-level] .wf-kind-function :is(.wf-port-in-label,.wf-port-out-label):not([data-wide]) {
+  letter-spacing: -0.072em;
+}
+
+.wf-main:has(.wf-crumbs) > .wf-toolbar { gap: 4px; padding-inline: 4px; }
+.wf-main:has(.wf-crumbs) > .wf-toolbar .btn svg { margin-right: 2px; }
+.wf-canvas[data-level]:not([data-level=""]) .wf-kind-function { padding-block: 4px; }
+.wf-canvas[data-level]:not([data-level=""]) .wf-kind-function .wf-node-title { line-height: 1.12; }
+.wf-canvas[data-level]:not([data-level=""]) .wf-kind-function .wf-node-sub { margin-top: 2px; }

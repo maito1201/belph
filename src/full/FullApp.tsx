@@ -53,8 +53,6 @@ export default function FullApp({ client }: { client: BelphClient }) {
   // 設定の onboardingDone で出し分けると、完了の保存が届いた時に、画面の入れ替え（leaveDialogue）を待たずにボードに替わる
   const [firstRun, setFirstRun] = useState<boolean | null>(null);
   if (snapshot && firstRun === null) setFirstRun(!snapshot.settings.onboardingDone);
-  // 応答が始まれば会話を表示し、終わっても読めるよう残す。明示的に閉じた時は開き直さない。
-  if (chatOpen === null && !selectedId && view === "board" && snapshot?.engine.secretaryBusy) setChatOpen(true);
   // パーソナライズ設定の対話に入った時の設定。対話の間だけ持ち、出る時にここから変わった物があるかを見る
   const [personalizing, setPersonalizing] = useState<Personalization | null>(null);
   // 対話が最後の拍（ふだんの画面を見せる拍）にいる間、トップバーに表示の切り替えを出す
@@ -76,20 +74,40 @@ export default function FullApp({ client }: { client: BelphClient }) {
   const returnTo = useRef<number | null>(null);
   const selectedRowElement = useRef<HTMLElement | null>(null);
   const previousView = useRef(view);
+  const laneOffsets = useRef(new Map<HTMLElement, number>());
+  // 列の高さが変わるとブラウザーがスクロール量を丸める。開く操作の時点で保存する。
+  const rememberBoard = useCallback(() => {
+    const main = workspace.current;
+    if (!main?.classList.contains("has-composer")) return;
+    for (const lane of main.querySelectorAll<HTMLElement>(".bcol-body")) {
+      laneOffsets.current.set(lane, lane.scrollTop);
+    }
+  }, []);
+  const wasOverview = useRef(false);
   const closeDrawer = useCallback(() => {
     returnTo.current = selectedId;
     setSelectedId(null);
   }, [selectedId]);
   const openTask = useCallback((id: number) => {
+    rememberBoard();
     origin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setAbsent(null);
     setSelectedId(id);
-  }, []);
+  }, [rememberBoard]);
   useLayoutEffect(() => {
     const main = workspace.current;
     const last = previousView.current;
     previousView.current = view;
     if (!main) return;
+    const lanes = laneOffsets.current;
+    if (last !== view) lanes.clear();
+    if (main.classList.contains("has-composer") && lanes.size) {
+      for (const lane of main.querySelectorAll<HTMLElement>(".bcol-body")) {
+        const top = lanes.get(lane);
+        if (top !== undefined) lane.scrollTop = top;
+      }
+      lanes.clear();
+    }
     if (last !== view) {
       main.querySelector(".board")?.scrollTo?.(0, 0);
       if (!reducedMotion()) {
@@ -101,7 +119,18 @@ export default function FullApp({ client }: { client: BelphClient }) {
         );
       }
     }
-    // 詳細を開くと一覧の行高が変わる。前のスクロール量のままでは先頭行が欠ける。
+    // 狭い併用時は、固定した要対応の隣にも実際の仕事を残す。手で移動した後は追い直さない。
+    const overview = view === "board" && main.classList.contains("has-composer");
+    if (wasOverview.current && !overview && view === "board") {
+      const strip = main.querySelector<HTMLElement>(".bcols");
+      if (strip && strip.scrollWidth > strip.clientWidth) {
+        const first = [...strip.children].filter(col => !col.classList.contains("lane-empty"))
+          .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)[0];
+        if (first) strip.scrollLeft += first.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+      }
+    }
+    wasOverview.current = overview;
+    // 詳細を開いても同じ列の中で選択した一枚を追う。
     if (selectedId != null && view === "board") {
       const board = main.querySelector<HTMLElement>(".board");
       const selected = board?.querySelector<HTMLElement>(`[data-ticket="${selectedId}"]`);
@@ -121,10 +150,12 @@ export default function FullApp({ client }: { client: BelphClient }) {
           { duration:650, easing:"ease-out", id:"ticket-moved" });
       }
       if (!board || !selected || !board.clientHeight) return;
+      if (selected.closest(".bcol-body")) {
+        selected.scrollIntoView?.({block:"nearest", inline:"nearest"});
+        return;
+      }
       const frame = board.getBoundingClientRect();
       const bounds = selected.getBoundingClientRect();
-      // 完了先が見えていれば、読みかけの要対応の位置を保つ。
-      if (moved && selected.closest(".bcol-done") && bounds.top >= frame.top && bounds.bottom <= frame.bottom) return;
       const originY = frame.top - board.scrollTop;
       const minTop = bounds.bottom - originY - board.clientHeight + 8;
       const maxTop = bounds.top - originY;
@@ -176,7 +207,7 @@ export default function FullApp({ client }: { client: BelphClient }) {
         {},
       ], { id:"return-to-ticket", duration:850, easing:"ease-out" });
     }
-  }, [view, selectedId, snapshot?.tasks, snapshot?.approvals, arrival]);
+  }, [view, selectedId, snapshot?.tasks, snapshot?.approvals, arrival, chatOpen]);
   const checks = useChecks(client, snapshot);
   useTicketRequest(client, !!snapshot && !firstRun && !personalizing, id => {
     // 別件の承認、更新フィルター、スクロール位置を引き継がない。下書きは ReplyDrafts に残る。
@@ -213,7 +244,7 @@ export default function FullApp({ client }: { client: BelphClient }) {
       })() ?? null)
     : null;
 
-  const showChat = !selected && (chatOpen ?? (view === "board" && !snapshot.tasks.length));
+  const showChat = !selected && (chatOpen ?? (view === "board" && !snapshot.tasks.length && !snapshot.approvals.some(a => a.status === "pending")));
   const composerOnly = !showChat && !selected && view === "board";
   const draft = drafts.get(consultId) ?? { text: "" };
   const setDraft = (id: number | null, value?: ChatDraft) => {
@@ -227,7 +258,10 @@ export default function FullApp({ client }: { client: BelphClient }) {
   const submitDraft = async () => {
     const text = draft.text.trim();
     if (!text || draft.sending) return;
-    if (composerOnly) setChatOpen(true);
+    if (composerOnly) {
+      rememberBoard();
+      setChatOpen(true);
+    }
     const prefix = consultId === null ? "" : `#${consultId} について: `;
     setDraft(consultId, { text: "", sending: true });
     try {
@@ -276,10 +310,16 @@ export default function FullApp({ client }: { client: BelphClient }) {
         view={view}
         chatOpen={showChat}
         toggleChat={selected ? undefined : () => {
+          if (!showChat) rememberBoard();
           setChatOpen(!showChat);
           if (!showChat) setFocusTick(n => n + 1);
         }}
         onViewChange={next => {
+          if (view === "board" && next === "board" && (selected || showChat)) {
+            if (selected) closeDrawer();
+            setChatOpen(null);
+            return;
+          }
           if (view !== next) {
             setSelectedId(null);
             setChatOpen(null);

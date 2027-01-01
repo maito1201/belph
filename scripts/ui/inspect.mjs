@@ -177,7 +177,7 @@ export function inspect() {
         if (outsideY && clipsY && !scrollY) report("縦欠け@" + id(p));
         // 列自身のスクロールと看板全体の両方で、実際に描かれる境界を検査する。
         const development = p.matches("[data-view=dev] .board");
-        if ((development || p.matches("[data-view=board] .board, .has-composer .board-content .bcol-body")) && r.height > 0) {
+        if ((development || p.matches("[data-view=board] .board, :is(.has-composer,[data-view=board]) .board-content .bcol-body")) && r.height > 0) {
           const view = development ? "開発一覧" : "仕事一覧";
           const inset = c.clipPath.match(/^inset\(([^)]+)\)$/)?.[1].split(" ").map(parseFloat);
           const y1 = r.top + (inset?.[0] ?? 0);

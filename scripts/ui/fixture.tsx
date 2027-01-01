@@ -189,6 +189,14 @@ if (scene === "review-reported" || scene === "review-unconfirmed") {
   s.tasks = [gate, s.tasks.find(t => t.id === 8)!];
   s.approvals = [];
 }
+if (scene === "few-active" || scene === "few-busy" || scene === "no-intervention") {
+  s.engine.secretaryBusy = scene === "few-busy";
+  const sample = s.tasks.find(t => t.id === 8)!;
+  s.tasks = [s.tasks.find(t => t.id === 9)!, ...["返品の受付", "週報の作成", "在庫の照合", "検品", "送料の確認", "伝票の整理", "棚卸し", "出荷"].map((title,i) =>
+    ({...sample, id: 101+i, title, status: "done" as const, result: title + "を終えました"}))];
+  if (scene === "no-intervention") s.tasks[0] = {...s.tasks[0], status:"running", needs:null};
+  s.approvals = [];
+}
 if (scene === "empty") {
   s.tasks = [];
   s.approvals = [];

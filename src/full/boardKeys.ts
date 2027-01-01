@@ -8,7 +8,7 @@ export function moveAcrossBoard(e: KeyboardEvent<HTMLDivElement>) {
       (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
   const card = e.target;
   if (!(card instanceof HTMLButtonElement) || !card.hasAttribute("data-ticket") ||
-      !e.currentTarget.matches(".has-composer .board-content")) return;
+      !e.currentTarget.matches(":is(.has-composer,[data-view=board]) .board-content")) return;
   const current = card.closest(lane);
   if (!current) return;
 

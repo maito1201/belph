@@ -1,10 +1,10 @@
-import { ChevronRight, CircleHelp, Maximize, Milestone, Plus, X } from "lucide-react";
+import { ChevronRight, CircleHelp, FolderOpen, Maximize, Milestone, Plus, X } from "lucide-react";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { BelphClient } from "../api/client";
 import type { AutomationRun, ChecksView, NodeKind, Snapshot, Workflow, WorkflowEdge, WorkflowNode } from "../api/types";
 import { buildPipeline } from "./dev";
 import { formatTime } from "./board";
-import { useCanvasView, type Rect, type View } from "./canvasView";
+import { FIT_PAD, MIN_AUTO_ZOOM, fitRows, useCanvasView, type Rect, type View } from "./canvasView";
 import { canDive, ghostOf, playDive } from "./dive";
 import NodeInspector from "./NodeInspector";
 import RunLight, { useRunLight } from "./RunLight";
@@ -13,7 +13,6 @@ import { lineOf, nodeAt, playbackOf, RUN_LABEL, runsOf, useRuns } from "./runs";
 import { useAction } from "./useAction";
 import {
   CATEGORIES,
-  compactName,
   CATEGORY_LABEL,
   childrenOf,
   curve,
@@ -54,6 +53,24 @@ function ancestors(wf: Workflow, id: string | undefined): string[] {
     at = wf.nodes.find((n) => n.id === up);
   }
   return path;
+}
+
+// 左右の端子が同じ行に並ぶ。図では受け渡すものを短く書き、正式名は端子と設定に残す。
+function portCaption(label: string, wide: boolean) {
+  if (wide) return label === "チケットのある PR・Issue の変化" ? "起票済みPR・Issueの変化" : label;
+  return label.replace("5分ごとの見回り", "5分毎の見回り")
+    .replace("実行役にレビュー・修正させる", "レビュー修正")
+    .replace(/^実行役に(.+)させるチケット$/, "$1チケット")
+    .replace("実行役に直させる", "修正を依頼")
+    .replace("実行役に続きをさせる", "続きを依頼")
+    .replace("実行役にレビューし直させる", "再レビュー")
+    .replace(/^実行役に(.+)させる$/, "$1を依頼")
+    .replace("推進役に判断させる", "推進役の判断")
+    .replace("担当が人・監視条件が崩れた（次の一手を決める）", "人担当・監視外")
+    .replace("チケットのある PR・Issue の変化", "既存PR・Issue")
+    .replace("監視結果から進め方を見直す", "監視結果の確認")
+    .replace("変化があった（数え直す）", "変化あり・再計数")
+    .replace("止まったチケット", "停止中の仕事");
 }
 
 /** 定期のノードが次に動くまでの残り。間隔のうち過ぎた分を、カードの下の線の長さでも見せる */
@@ -167,7 +184,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const gone = path.findIndex((id) => node(id)?.kind !== "function");
   const open = gone < 0 ? path : path.slice(0, gone);
   const level = open[open.length - 1] ?? "";
-  const here = useMemo(() => childrenOf(draft, level), [draft, level]);
+  const positions = useMemo(() => childrenOf(draft, level), [draft, level]);
+  const [{ offsets, textScale }, setLayout] = useState({ offsets: new Map<string, number>(), textScale: 1 });
+  const here = positions.map(n => ({ ...n, y: n.y + (offsets.get(n.id) ?? 0) }));
   const flat = useMemo(() => {
     try {
       return flatten(draft);
@@ -201,41 +220,53 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     if (at && !latest.has(at.id)) latest.set(at.id, r);
   }
   /** 今動いている AI。この階層で見えるノードごとに、今していること */
-  const working = new Map<string, string[]>();
+  const working = new Map<string, { id: number; title: string; action: string }[]>();
   for (const r of runs) {
     if (r.state !== "running") continue;
     const at = nodeAt(draft, r.steps[r.steps.length - 1].node, level);
     if (!at) continue;
     const line = lineOf(r, r.steps);
-    working.set(at.id, [...(working.get(at.id) ?? []), r.source === "flow" ? line.text : `${line.title} · ${line.text}`]);
+    const title = r.source === "flow" ? line.text : line.title;
+    const action = r.source === "flow" ? line.text : `${line.title} · ${line.text}`;
+    working.set(at.id, [...(working.get(at.id) ?? []), { id: r.id, title, action }]);
   }
 
   const leaving = useRef<Leaving | null>(null);
   const endDive = useRef<(() => void) | null>(null);
 
   const overviewMode = useRef(false);
-  const fitAll = (): View | null => {
-    if (!here.length) return null;
-    const x = Math.min(...here.map((n) => n.x));
-    const y = Math.min(...here.map((n) => n.y));
-    return fit({ x, y, w: Math.max(...here.map((n) => n.x + NODE_W)) - x, h: Math.max(...here.map((n) => n.y + heightOf(n))) - y }, !overviewMode.current && !!level);
+  const fitAll = (explicit = false) => {
+    const area = areaRef.current;
+    if (!positions.length || !area) return null;
+    const original = !overviewMode.current && !!level;
+    const rows = positions.map(n => ({ id: n.id, ...rectOf(n) }));
+    const gaps = original ? new Map<string, number>() : fitRows(rows, (area.clientHeight - FIT_PAD * 2) / MIN_AUTO_ZOOM);
+    const layout = rows.map(r => ({ ...r, y: r.y + (gaps.get(r.id) ?? 0) }));
+    const x = Math.min(...layout.map(r => r.x));
+    const y = Math.min(...layout.map(r => r.y));
+    const w = Math.max(...layout.map(r => r.x + r.w)) - x;
+    const h = Math.max(...layout.map(r => r.y + r.h)) - y;
+    const focusNode = selected?.type === "node" ? layout.find(r => r.id === selected.id) : undefined;
+    const next = fit({ x, y, w, h }, original, focusNode, explicit);
+    // 手動ズームでは文字・改行・端子の配置を再計算しない。
+    if (!next) return null;
+    setLayout({ offsets: gaps, textScale: 1 / Math.max(MIN_AUTO_ZOOM, next.z) });
+    return { view: next, layout };
   };
   // 階層を開いた時は工程名の読める倍率で表示する。ノードを動かす間は倍率を保つ。
   // ファンクションを出入りした時は、そのノードの中へ潜る・外へ戻る動きでつなぐ
   useLayoutEffect(() => {
     if (areaRef.current) areaRef.current.scrollTop = areaRef.current.scrollLeft = 0;
     overviewMode.current = !!level && !focus;
-    const to = fitAll();
+    const fitted = fitAll();
     const from = leaving.current;
     leaving.current = null;
     clear();
     const area = areaRef.current;
     const canvas = canvasRef.current;
-    if (!from || !to || !area || !canvas) return;
-    const door = from.into ?? (() => {
-      const n = here.find((x) => x.id === from.outOf);
-      return n ? rectOf(n) : null;
-    })();
+    if (!from || !fitted || !area || !canvas) return;
+    const { view: to, layout } = fitted;
+    const door = from.into ?? layout.find(n => n.id === from.outOf);
     if (!door) return;
     const outer = from.into ? from.view : to;
     const node = { x: outer.x + door.x * outer.z, y: outer.y + door.y * outer.z, w: door.w * outer.z, h: door.h * outer.z };
@@ -279,7 +310,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
     if (canvasRef.current && canDive()) leaving.current = { ghost: ghostOf(canvasRef.current), view, into, outOf };
   };
   const enter = (id: string) => {
-    const n = node(id);
+    const n = here.find(item => item.id === id);
     if (n) leave(rectOf(n), null);
     setHoveredId(null);
     const keepRun = pickedId !== null && traced?.functions.includes(id);
@@ -368,7 +399,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
   const onNodePointerDown = (e: ReactPointerEvent, n: WorkflowNode) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest(".wf-port, button")) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    dragRef.current = { id: n.id, sx: e.clientX, sy: e.clientY, x0: n.x, y0: n.y, moved: false };
+    dragRef.current = { id: n.id, sx: e.clientX, sy: e.clientY, x0: n.x, y0: node(n.id)!.y, moved: false };
   };
   const onNodePointerMove = (e: ReactPointerEvent) => {
     const d = dragRef.current;
@@ -512,7 +543,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           <button type="button" className="btn btn-ghost btn-s" onClick={() => {
             overviewMode.current = !level || view.z >= 0.85;
             if (level && overviewMode.current && window.innerHeight < 680 && pickedId === null) setLogOpen(false);
-            fitAll();
+            fitAll(true);
           }}>
             <Maximize width={14} height={14} aria-hidden="true" />
             {level && view.z < 0.85 ? "原寸で表示" : "全体を表示"}
@@ -565,7 +596,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
           onPointerDownCapture={() => { endDive.current?.(); setMenuOpen(false); }}
           onWheelCapture={() => endDive.current?.()}
         >
-          <div data-level={level} data-zoom={(level && view.z < 0.85) || view.z < 0.47 ? "small" : view.z < 1 ? "compact" : "normal"} className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z } as CSSProperties}>
+          <div data-level={level} className={`wf-canvas${trace ? " has-trace" : ""}`} ref={canvasRef} style={{ width, height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})`, "--inv": 1 / view.z, "--read-scale": textScale } as CSSProperties}>
             <svg className="wf-edges" width={width} height={height} aria-hidden="true">
               {draft.edges.map((e, edgeIndex) => {
                 const a = here.find((n) => n.id === e.from);
@@ -576,7 +607,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                 const d = curve(p.x, p.y, q.x, q.y);
                 // 同じ出口から分岐する線には出口名を一度だけ描く。
                 const outs = outPorts(draft, a, specs);
-                const showLabel = view.z >= 1 && outs.length > 1 && a.kind !== "function"
+                const showLabel = outs.length > 1 && a.kind !== "function"
                   && draft.edges.findIndex(edge => edge.from === e.from && edge.port === e.port) === edgeIndex;
                 const isSel = selected?.type === "edge" && sameEdge(selected.edge, e);
                 const off = !a.enabled || !b.enabled;
@@ -595,7 +626,7 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               })}
               {linking &&
                 (() => {
-                  const a = node(linking.from);
+                  const a = here.find(n => n.id === linking.from);
                   if (!a) return null;
                   const p = outPoint(a, linking.port);
                   return <path className="wf-edge-line wf-edge-draft" d={curve(p.x, p.y, linking.x, linking.y)} />;
@@ -604,12 +635,12 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
             {here.map((n) => {
               const s = spec(n.kind);
               const live = lastWorked(n);
-              const doing = working.get(n.id);
               const clock = clockOf(n);
               const isSel = selected?.type === "node" && selected.id === n.id;
               const ins = inPorts(draft, n, specs);
               const outs = outPorts(draft, n, specs);
               const h = heightOf(n);
+              const wrapOutput = outs.length === 1 && ins.length >= 3;
               const name = nameOf(n, s);
               const endpoint = trace?.end === n.id ? traced : undefined;
               const recent = latest.get(n.id);
@@ -617,18 +648,27 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
               const active = recent?.state === "running" || (interrupted && !live?.running);
               const target = editingOnly ? undefined : endpoint ?? (!trace && active ? recent : undefined);
               const task = target && (target.taskId !== null ? `#${target.taskId}` : target.steps[target.steps.length - 1].items[0]?.match(/^#\d+/)?.[0]);
+              // 過去の記録を選んだとき、その工程で今動く別件の件名や光を重ねない。
+              const jobs = working.get(n.id);
+              const running = target ? target.state === "running" : live?.running;
+              const doing = running ? jobs : undefined;
+              const selectedJob = target ? doing?.find(item => item.id === target.id) : doing?.[0];
+              const activity = endpoint ? selectedJob?.action : doing?.map(item => item.action).join("\n");
+              const subject = selectedJob?.title ?? (target && task ? lineOf(target, target.steps).title : undefined);
               const hint = target && target.state !== "running" ? target.result || RUN_LABEL[target.state] :
-                doing?.join("\n") ?? (n.kind === "stages" ? "段階を踏んでいる仕事 " + staged + "件" : summarize(draft, n, s, workflowCatalog));
-              const overview = !!level && view.z < 0.85;
+                activity ?? (n.kind === "stages" ? "段階を踏んでいる仕事 " + staged + "件" : summarize(draft, n, s, workflowCatalog));
+              const category = n.kind === "function" ? s.label : CATEGORY_LABEL[s.category];
+              const detail = subject ? subject.replace(/^#\d+ /, "")
+                : n.kind === "stages" ? `段階を進行中 ${staged}件`
+                : summarize(draft, n, s, workflowCatalog, "card");
               return (
                 <div
                   key={n.id}
                   data-node-id={n.id}
-                  data-long-title={Array.from(name).length > 4 || undefined}
                   data-state={target?.state}
                   title={name + "\n" + hint}
                   aria-description={hint}
-                  className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}${live?.running ? " is-running" : ""}${trace?.nodes.has(n.id) ? " on-trace" : ""}`}
+                  className={`wf-node wf-${s.category} wf-kind-${n.kind}${isSel ? " is-selected" : ""}${n.enabled ? "" : " is-off"}${running ? " is-running" : ""}${trace?.nodes.has(n.id) ? " on-trace" : ""}`}
                   style={{ left: n.x, top: n.y, width: NODE_W, height: h }}
                   role="button"
                   tabIndex={0}
@@ -642,8 +682,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                   onKeyDown={(e) => e.target === e.currentTarget && (e.key === "Enter" || e.key === " ") && setSelected({ type: "node", id: n.id })}
                 >
                   <div className="wf-node-head">
-                    {n.kind !== "function" && n.kind !== "schedule" && !target && <span className={`wf-chip c-${s.category}`}>{CATEGORY_LABEL[s.category]}</span>}
-                    {n.kind !== "function" && n.kind !== "schedule" && !target && !live && s.label !== name && s.label !== CATEGORY_LABEL[s.category] && workflowCatalog.kinds.filter((k) => k.category === s.category).length > 1 && <span className="wf-kind">{s.label}</span>}
+                    <span className={`wf-chip c-${s.category}`}>{category}</span>
+                    {n.kind !== "function" && s.label !== category && s.label !== name && workflowCatalog.kinds.some(k => k.category === s.category && k.kind !== s.kind) &&
+                      <span className="wf-kind" title={s.label}>{s.label}</span>}
                     {target ? (
                       <button
                         type="button"
@@ -653,8 +694,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                         title={hint}
                         onClick={() => onPick(pickedId === target.id ? null : target)}
                       >
-                        <span className="wf-dot" aria-hidden="true" />
-                        {task && task.length <= 7 ? task + " " : ""}{RUN_LABEL[target.state]}
+                        <span className={`wf-dot${target.state === "running" ? " is-running" : ""}`} aria-hidden="true" />
+                        {!endpoint && target.state === "running" && doing && doing.length > 1 ? `${doing.length}件 ` :
+                          task && task.length <= 7 ? task + " " : ""}{RUN_LABEL[target.state]}
                       </button>
                     ) : clock && !live?.running ? <NextTick {...clock} /> : live && (
                       <span className="wf-live num">
@@ -663,9 +705,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                       </span>
                     )}
                   </div>
-                  <div className="wf-node-title">{overview ? compactName(name, s) : name}</div>
+                  <div className="wf-node-title">{name}</div>
                   <div className="wf-node-sub">
-                    {n.kind === "stages" && <span>対象 {staged}件</span>}
+                    {detail && detail !== name && <span className={doing ? "wf-doing" : undefined} title={activity ?? hint}>{detail}</span>}
                     {n.kind === "stages" && (
                       <button type="button" className="wf-enter" aria-label="開発ビューで段階と仕事を見る" title="段階の並びは仕事ごとに決まります。開発ビューで仕事ごとの段階と受け入れ要件を見ます" onClick={onOpenDev}>
                         <Milestone width={12} height={12} aria-hidden="true" />
@@ -674,14 +716,16 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                     )}
                     {n.kind === "function" && (
                       <button type="button" className="wf-enter" aria-label={`${name}の中を開く`} title="中を開く（ダブルクリックでも開く）" onClick={() => enter(n.id)}>
+                        <FolderOpen width={12} height={12} aria-hidden="true" />
                         開く
-                        <ChevronRight width={13} height={13} aria-hidden="true" />
                       </button>
                     )}
                   </div>
                   {ins.map((p, i) => (
                     <span key={p.id} data-in-port={p.id} className="wf-port wf-port-in" style={{ top: portY(n.kind, i, ins.length) }} title={p.label} aria-hidden="true">
-                      {(ins.length > 1 || n.kind === "function") && <span className="wf-port-in-label">{p.label}</span>}
+                      {(ins.length > 1 || n.kind === "function") && <span className="wf-port-in-label" data-wide={i >= outs.length || undefined}>
+                        {portCaption(p.label, i >= outs.length)}
+                      </span>}
                     </span>
                   ))}
                   {outs.map((p, i) => (
@@ -693,7 +737,9 @@ export default function AutomationView({ snapshot, client, checks, onOpenDev, fo
                       aria-hidden="true"
                       onPointerDown={(e) => startLink(e, n.id, p.id)}
                     >
-                      {n.kind === "function" && <span className="wf-port-out-label">{p.label}</span>}
+                      {n.kind === "function" && <span className="wf-port-out-label" data-wrap={wrapOutput || undefined} data-wide={!ins.length || undefined}>
+                        {portCaption(p.label, wrapOutput || !ins.length)}
+                      </span>}
                     </span>
                   ))}
                 </div>

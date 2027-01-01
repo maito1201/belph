@@ -20,16 +20,21 @@ export function BoardReturn({ slot, count }: { slot: HTMLElement; count: number 
     const root = marker.current?.closest(".board");
     const head = marker.current?.parentElement?.querySelector(".bcol-head");
     if (!head || !root || !window.ResizeObserver) return;
+    const column = marker.current?.parentElement?.querySelector(".bcol-body");
     const update = () => {
       const rect = head.getBoundingClientRect();
-      setAbove(!!rect.height && rect.top < root.getBoundingClientRect().top - 1);
+      const first = column?.firstElementChild;
+      const away = root.closest(".has-ticket") && column && first &&
+        first.getBoundingClientRect().bottom <= column.getBoundingClientRect().top;
+      setAbove(!!rect.height && (!!away || rect.top < root.getBoundingClientRect().top - 1));
     };
     const observer = new ResizeObserver(update);
     observer.observe(root);
     observer.observe(head);
-    root.addEventListener("scroll", update, {passive:true});
+    if (column) observer.observe(column);
+    root.addEventListener("scroll", update, {passive:true, capture:true});
     return () => {
-      root.removeEventListener("scroll", update);
+      root.removeEventListener("scroll", update, true);
       observer.disconnect();
     };
   }, []);
@@ -40,6 +45,8 @@ export function BoardReturn({ slot, count }: { slot: HTMLElement; count: number 
     const board = list?.closest<HTMLElement>(".board");
     if (!head || !board) return;
     board.scrollTop = 0;
+    const column = list?.querySelector(".bcol-body");
+    if (column) column.scrollTop = 0;
     head.focus({preventScroll:true});
     head.scrollIntoView?.({block:"nearest"});
     if (!reducedMotion()) head.animate?.(

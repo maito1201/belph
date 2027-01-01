@@ -188,3 +188,70 @@ export async function checkQuietReturn(page, id) {
   const problem = await page.evaluate(() => window.boardRestored);
   if (problem) throw new Error(problem);
 }
+
+// 仕事の少ない日も、詳細や会話を開いたままでも同じ状態列を保つ。
+export async function checkBoardContext(page, overview = false, attention = true) {
+  const problem = await page.locator(".board-content").evaluate((root, [full, waiting]) => {
+    const q = s => root.querySelector(s);
+    const lanes = [q(".attention-list, .bcols > .bcol-needs_you"),q(".bcols > .bcol-todo"),q(".bcols > :is(.bcol-running,.bcol-stack)"),
+      q(".bcols > .bcol-blocked"),q(".bcols > .bcol-done")];
+    const counts = waiting ? [1,0,0,0,8] : [0,0,1,0,8];
+    function check() {
+      if (full && !root.closest(".has-composer")) return "背景処理でボードが閉じた";
+      if (!lanes.every(Boolean)) return "空の工程が消えた";
+      const rects = lanes.map(lane => lane.getBoundingClientRect());
+      for (const [i,lane] of lanes.entries()) {
+        const r = rects[i];
+        if (r.width < 120 || r.height < 150 || Math.abs(r.top - rects[0].top)>1 ||
+            (i > (full ? 0 : 1) && r.left < rects[i-1].right-1)) return "カンバンの列が崩れた";
+        // 併用時は要対応の右隣だけを横送りする。表示される二列の重なりは下で別途判定。
+        const title = lane.querySelector(".bcol-title");
+        if (title.innerText !== ["要対応","新着","実行中","ブロック","完了"][i] ||
+            title.getBoundingClientRect().right > r.right+1) return "状態名を読み比べられない";
+        if (Number(lane.querySelector(".bcol-count").innerText) !== counts[i]) return "工程の枚数が違う";
+      }
+      const b = root.closest(".board").getBoundingClientRect();
+      if (full && rects[4].right > b.right+1) return "完了列が画面外に押し出された";
+      if (rects[0].x < b.x-1 || rects[4].right > b.right+1 || rects[4].left < rects[0].right-1)
+        return "要対応と完了の仕事を同時に見られない";
+      for (const [i,id] of [[waiting ? 0 : 2,9],[4,101]]) {
+        const card = lanes[i].querySelector('[data-ticket="' + id + '"]');
+        if (!card) return "工程と実際のカードが違う";
+        const box = card.getBoundingClientRect();
+        if (box.width < 100 || box.height < 20 || box.top < rects[i].top ||
+            box.left < rects[i].left-1 || box.right > rects[i].right+1 || box.bottom > b.bottom+1)
+          return "仕事が列から見えなくなった";
+      }
+    }
+    const initial = check();
+    if (initial) return initial;
+    if (full) {
+      const panel = root.closest(".has-composer");
+      panel.classList.remove("has-composer");
+      try {
+        if (check() !== "背景処理でボードが閉じた") return "併用への勝手な移行を見逃した";
+      } finally {panel.classList.add("has-composer");}
+    }
+    const first = lanes[4].querySelector('[data-ticket="101"]');
+    const oldCard = first.style.translate;
+    try {
+      first.style.translate = "0 100vh";
+      if (check() !== "仕事が列から見えなくなった") return "見出しだけ残った列を見逃した";
+    } finally {first.style.translate = oldCard;}
+    const lane = lanes[1], old = lane.style.translate;
+    try {
+      lane.style.translate = "0 100px";
+      if (check() !== "カンバンの列が崩れた") return "空の列の縦落ちを見逃した";
+    } finally {lane.style.translate = old;}
+    if (full) {
+      const end = lanes[4];
+      const oldEnd = end.style.translate;
+      try {
+        end.style.translate = "100vw 0";
+        if (check() !== "完了列が画面外に押し出された") return "完了列の見切れを見逃した";
+      } finally {end.style.translate = oldEnd;}
+    }
+    return check();
+  }, [overview, attention]);
+  if (problem) throw new Error(problem);
+}

@@ -50,11 +50,14 @@ export async function checkApprovalReturn({ page, open, check, ticket, button })
         }
         if (issue()) return issue();
       }
-      const y = board.scrollTop;
+      const list = next.querySelector(".bcol-body");
+      const height = list.style.maxHeight;
+      const y = list.scrollTop;
       try {
-        board.scrollTop = 110;
+        list.style.maxHeight = "96px";
+        list.scrollTop = 110;
         if (issue() !== "確認したら次の要対応が動いた") return "完了欄への自動スクロールを見逃した";
-      } finally { board.scrollTop = y; }
+      } finally { list.style.maxHeight = height; list.scrollTop = y; }
     }, {before, motion});
     if (issue) throw new Error(issue);
     if (motion) await page.emulateMedia({reducedMotion:"reduce"});
@@ -352,7 +355,9 @@ export async function checkApprovalReturn({ page, open, check, ticket, button })
       await page.locator(".bcol-done [data-ticket]").nth(4).waitFor();
       if (Math.abs((await current.boundingBox()).y - place.y) > 1) throw new Error("完了欄を広げると今の行が動く");
       await current.focus();
-      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Home");
+      await page.locator('.attention-list [data-ticket="9"]:focus').waitFor();
+      await page.keyboard.press("ArrowDown");
       await page.locator('.attention-list [data-ticket="35"]:focus').waitFor();
       await page.keyboard.press("Enter");
       await page.locator('.drawer[aria-label^="#35 "]').waitFor();

@@ -251,7 +251,6 @@ export default function ObFlow({ snapshot, level, selected, changed, play, direc
       const aw = scroll.clientWidth - parseFloat(getComputedStyle(scroll).paddingLeft || "0") - 32;
       const ah = scroll.clientHeight - 20 - (under ? under.offsetHeight + 6 : 0);
       const z = Math.max(0.3, Math.min(1, aw / width, ah / fitH));
-      canvas.dataset.zoom = z < 0.47 ? "small" : z < 1 ? "compact" : "normal";
       canvas.style.setProperty("--inv", String(1 / z));
       box.style.width = `${width * z}px`;
       box.style.height = `${fitH * z}px`;

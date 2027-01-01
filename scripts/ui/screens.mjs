@@ -1,9 +1,10 @@
 import { checkWorktree, checkMiniWorktree } from "./worktree.mjs";
+import { checkEngine, checkNodeZoom } from "./engine.mjs";
 import { checkWorkspace } from "./workspace.mjs";
 import { checkDiff } from "./diff.mjs";
 import { checkQuotes } from "./quotes.mjs";
 import { checkReservations } from "./reservations.mjs";
-import { checkColumns, checkInitialBoard, checkQuietReturn } from "./kanban.mjs";
+import { checkBoardContext, checkColumns, checkInitialBoard, checkQuietReturn } from "./kanban.mjs";
 import { checkDevelopment, checkDevelopmentEdges } from "./development.mjs";
 import { checkPriority } from "./priority.mjs";
 import { checkComposition } from "./ime.mjs";
@@ -158,6 +159,23 @@ export async function visit(group, {page, open, check}) {
     }
   }
   if (group === "board") {
+    await open("no-intervention");
+    await checkBoardContext(page, true, false);
+    await open("few-busy");
+    await checkBoardContext(page, true);
+    await ticket(9);
+    await checkBoardContext(page);
+    await page.keyboard.press("Escape");
+    await button("アシスタント");
+    await checkBoardContext(page);
+    await button("アシスタント");
+    await checkBoardContext(page, true);
+    await ticket(9);
+    await button("ボード");
+    await checkBoardContext(page, true);
+    await button("アシスタント");
+    await button("ボード");
+    await checkBoardContext(page, true);
     await open();
     await check("board", ".attention-list .tcard-answer");
     await checkInitialBoard(page, "board");
@@ -624,17 +642,22 @@ export async function visit(group, {page, open, check}) {
         (await page.locator('[data-ticket="15"]').innerText()).includes("未送信")) throw new Error("送信後も要対応に残る");
     const remaining = () => page.locator(".attention-list [data-ticket]").evaluateAll(nodes => nodes.map(e => e.dataset.ticket).join(","));
     if (await remaining() !== "12,9,35") throw new Error("再開した結果を確認すると他の要対応が消える");
-    // 詳細を開いたときだけ、左は縦一列の一覧になる。今見ているチケットを変えずに先頭へ戻れる。
+    // 詳細で新着のチケットを読んだまま、要対応列だけのスクロールから先頭に戻れる。
     await ticket(16);
     const selected = page.locator('.drawer[aria-label^="#16 "]');
     await selected.waitFor();
-    await page.locator('.bcol-todo [data-ticket="16"][aria-current=true]').evaluate(row =>
-      row.scrollIntoView({block:"start", behavior:"instant"}));
-    await page.waitForFunction(() => document.querySelector(".attention-list .bcol-head").getBoundingClientRect().bottom
-      <= document.querySelector(".board").getBoundingClientRect().top);
+    const attention = page.locator(".attention-list .bcol-body");
+    await attention.evaluate(col => {
+      col.style.maxHeight = "140px";
+      col.scrollTop = col.scrollHeight;
+    });
+    await page.waitForFunction(() => document.querySelector(".attention-list [data-ticket]").getBoundingClientRect().bottom
+      <= document.querySelector(".attention-list .bcol-body").getBoundingClientRect().top);
     await check("attention-away",".board-return");
     await button("要対応 3件の先頭へ戻る");
     await page.locator(".board-return").waitFor({state:"detached"});
+    if (await attention.evaluate(col => col.scrollTop)) throw new Error("要対応の先頭に戻れない");
+    await attention.evaluate(col => col.style.removeProperty("max-height"));
     await check("attention-back",".attention-list .bcol-head:focus");
     if (await remaining() !== "12,9,35" || !await selected.isVisible() ||
         await page.locator(".drawer").count() !== 1 || !await page.locator('.bcol-todo [data-ticket="16"][aria-current=true]').count())
@@ -1268,6 +1291,8 @@ export async function visit(group, {page, open, check}) {
     await open("flow");
     await button("オートメーション");
     await check("workflow", ".wf-node-title");
+    await checkEngine(page);
+    await checkNodeZoom(page);
     await button("ノードを追加");
     await check("add-node", ".wf-menu-item");
     await button("ノードを追加");
@@ -1305,14 +1330,31 @@ export async function visit(group, {page, open, check}) {
     }))
       throw new Error("エラーの上に前の実行履歴が残っている");
     if (!await page.locator(".wf-node[data-state=error].on-trace").count()) throw new Error("失敗した実行と図が対応しない");
+    const failedNode = page.locator(".wf-node[data-state=error].on-trace");
+    if (!await failedNode.locator(".wf-node-sub").filter({hasText:"領収書の宛名が空の時の表示"}).count() ||
+        await failedNode.evaluate(el => el.matches(".is-running") || !!el.querySelector(".wf-doing")))
+      throw new Error("過去のエラーに実行中の別件の件名や光が重なった");
     await button("収集の中を開く");
     await check("collect",".wf-crumb.is-here");
+    await checkNodeZoom(page);
     await page.getByRole("button", {name:/^(全体を表示|原寸で表示)$/}).click();
     await check("collect-full",".wf-crumb.is-here");
     for (const [label, name] of [["整理","organize"],["遂行","execute"]]) {
       await click("button.wf-crumb");
       await button(label+"の中を開く");
       await check(name,".wf-crumb.is-here");
+      await checkNodeZoom(page);
+      const size = page.viewportSize();
+      if (name === "organize" && size.width === 1280) {
+        try {
+          for (const [width, height] of [[1100,700],[1366,768]]) {
+            await page.setViewportSize({width, height});
+            await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+            const errors = await checkPriority(page, name);
+            if (errors.length) throw new Error(width + "×" + height + " " + errors.join(", "));
+          }
+        } finally { await page.setViewportSize(size); }
+      }
       await page.getByRole("button", {name:/^(全体を表示|原寸で表示)$/}).click();
       await check(name+"-full",".wf-crumb.is-here");
     }

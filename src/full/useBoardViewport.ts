@@ -63,7 +63,7 @@ export function useBoardViewport(ref: RefObject<HTMLDivElement | null>) {
         fitLane(board);
         return;
       }
-      if (content.matches(".has-composer .board-content:has(.bcols)")) {
+      if (content.matches("[data-view=board] .board-content:has(.bcols)")) {
         board.style.removeProperty("height");
         const visible = content.querySelectorAll<HTMLElement>(".bcol-body");
         for (const lane of visible) {

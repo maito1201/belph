@@ -118,29 +118,6 @@ function optionLabel(spec: KindSpec, key: string, v: string): string {
 }
 
 /** 画面に出す名前。付けていなければ、出来事は選んだ出来事、それ以外は部品の名前 */
-// 既定の工程の縮小表示。名前を変更した場合は既定の意味を流用せず、種類を示す。
-const compactTitles = new Map([
-  ["5分ごとの合図", "定期"], ["チャットで収集を頼まれた", "依頼"],
-  ["GitHub で前回から変わったこと", "差分"], ["チケットの無い PR・Issue の変化？", "未登録"],
-  ["GitHub の変化", "変更"], ["変化が無かった", "変化なし"],
-  ["収集役: 新しい仕事を拾ってチケットにする", "起票"], ["5分ごとの見回り", "巡回"],
-  ["GitHub の変化に応じる", "更新"], ["待っていたことが起きた仕事を再開させる", "再開"],
-  ["新しい仕事を始める（踏む段階を決めてから）", "着手"], ["PR レビューを回す", "PR確認"],
-  ["止まった仕事の次の一手を決める", "判断"], ["エラーで止まった仕事をやり直す", "再試行"],
-  ["推進役に判断させる", "推進役"], ["静かな時に、進められることを探す", "探索"],
-  ["実行役に作業させるチケット", "実行へ"], ["PR の修正が終わったらすぐ見る", "修正後"],
-  ["遂行の条件を満たすまで待つ", "待機"], ["再開の指示に、今の段階と残りの受け入れ要件を添える", "段階"],
-  ["実行役: チケットの会話で作業する", "実行役"],
-]);
-const compactKinds: Record<NodeCategory, string> = {
-  trigger: "起点", data: "データ", condition: "条件", ai: "AI", action: "操作", structure: "工程",
-};
-
-export function compactName(name: string, spec: KindSpec): string {
-  return compactTitles.get(name) ?? (name.length <= 3 && !/^\d+$/.test(name) ? name :
-    spec.label.length <= 3 ? spec.label : compactKinds[spec.category]);
-}
-
 export const nameOf = (n: WorkflowNode, spec: KindSpec) =>
   n.title.trim() || (n.kind === "event" ? optionLabel(spec, "event", str(n, spec, "event")) : spec.label);
 
@@ -435,12 +412,13 @@ export function ruleText(r: Rule, catalog: Catalog): string {
 const noteLine = (node: WorkflowNode) => (typeof node.config.note === "string" ? node.config.note.trim().split("\n")[0] : "");
 
 /** ノードの設定を1行に縮める（カードに出す）。名前と同じになる時は後ろに渡す一言を出す */
-export function summarize(wf: Workflow, node: WorkflowNode, spec: KindSpec, catalog: Catalog): string {
+export function summarize(wf: Workflow, node: WorkflowNode, spec: KindSpec, catalog: Catalog, format: "full" | "card" = "full"): string {
   switch (node.kind) {
     case "function": {
       // 中にきっかけがあれば、外から線が来なくても中から流れが始まる
       const inside = descendants(wf, node.id).filter((n) => !isStructure(n.kind));
       const triggers = inside.filter((n) => n.kind === "schedule" || n.kind === "event").length;
+      if (format === "card") return `${inside.length}ノード${triggers ? ` · 起点${triggers}` : ""}`;
       return `ノード ${inside.length}個${triggers ? ` · きっかけ ${triggers}つ` : ""}`;
     }
     case "fn_input":
@@ -464,9 +442,16 @@ export function summarize(wf: Workflow, node: WorkflowNode, spec: KindSpec, cata
     case "filter": {
       const rules = value(node, spec.fields.find((f) => f.key === "rules")!) as Rule[];
       if (!rules.length) return "ルールなし（すべて満たす）";
-      return rules.map((r) => ruleText(r, catalog)).join(str(node, spec, "match") === "any" ? " または " : " かつ ");
+      const any = str(node, spec, "match") === "any";
+      // 条件の一部だけを切り出すと否定や除外が落ち、意味が反転する。
+      if (format === "card") return `${rules.length}条件の${any ? "いずれか" : "すべて"}に一致`;
+      return rules.map((r) => ruleText(r, catalog)).join(any ? " または " : " かつ ");
     }
     case "agent": {
+      if (format === "card") {
+        const tools = list(node, spec, "tools").length;
+        return str(node, spec, "session") === "task" ? "チケットの会話で作業" : `道具 ${tools}つ`;
+      }
       const first = str(node, spec, "prompt").trim().split("\n")[0];
       if (str(node, spec, "session") === "task") return `チケットの会話で作業させる · ${first || "Belph の最初の指示"}`;
       return `道具 ${list(node, spec, "tools").length}つ · ${first || "指示なし"}`;

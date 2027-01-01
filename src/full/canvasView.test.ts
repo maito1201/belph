@@ -1,7 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { fitView, revealView, wheelFactor, ZOOM_MAX, ZOOM_MIN, zoomAt } from "./canvasView";
+import { fitRows, fitView, revealView, wheelFactor, ZOOM_MAX, ZOOM_MIN, zoomAt } from "./canvasView";
 
 const area = { w: 1000, h: 600 };
+
+describe("fitRows", () => {
+  const rows = [
+    { id: "b", x: 10, y: 260, w: 120, h: 80 },
+    { id: "a", x: 0, y: 20, w: 120, h: 80 },
+    { id: "c", x: 180, y: 20, w: 120, h: 80 },
+  ];
+  it("全体が収まれば配置を変えない", () => {
+    expect(fitRows(rows, 320).size).toBe(0);
+  });
+  it("重なる列の間隔を必要な分だけ詰めて保存座標を保つ", () => {
+    const offsets = fitRows(rows, 240);
+    expect(offsets.get("a")).toBe(0);
+    expect(offsets.get("b")).toBe(-80);
+    expect(offsets.get("c")).toBe(0);
+    expect(fitRows(rows, 100).get("b")).toBe(-150);
+    expect(rows[0].y).toBe(260);
+  });
+});
 
 describe("fitView", () => {
   it("広い図は、縮めて全体を枠の中央に出す", () => {

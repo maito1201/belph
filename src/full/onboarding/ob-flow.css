@@ -270,3 +270,14 @@
     animation: none;
   }
 }
+
+/* 初回説明用の図は編集画面と独立した、操作のない見本。 */
+.ob-flow .wf-canvas :is(.wf-port-in-label,.wf-port-out-label,.wf-node-sub) { display: none; }
+.ob-flow .wf-canvas .wf-node {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 4px 12px;
+}
+.ob-flow .wf-canvas :is(.wf-chip,.wf-kind) { font-size: calc(11px * var(--inv)); }
+.ob-flow .wf-canvas .wf-node-title { font-size: calc(12px * var(--inv)); margin: 0; }
